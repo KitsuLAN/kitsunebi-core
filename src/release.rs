@@ -11,6 +11,10 @@
 //!   сервера, а из нескольких верных берут больший номер. Отозванный релиз — указатель без манифеста.
 //!   Доверять ли издателю, решает проверяющий: издатель приходит в ссылке на релиз.
 //!
+//! - **Источники** (Р307, В3) — подписанный издателем список адресов, откуда ещё можно взять
+//!   публичное неймспейса: узел инстанса и зеркала (`typ:` [`SOURCES_TYPE`]). Меняется без перевыпуска
+//!   релизов; из нескольких верных берут больший номер.
+//!
 //! Подписывает ядро KitsuLAN (Elixir), проверяют узел Kitsunebi и клиенты; совпадение форматов
 //! держат общие векторы (`docs/contracts/` в KitsuLAN).
 
@@ -23,6 +27,12 @@ use serde::Deserialize;
 pub const MANIFEST_FORMAT: &str = "kitsunebi-release/1";
 /// `typ` заголовка указателя: подпись указателя не спутать с паспортом (`typ: JWT`).
 pub const POINTER_TYPE: &str = "kitsunebi-release";
+/// `typ` заголовка списка источников неймспейса.
+pub const SOURCES_TYPE: &str = "kitsunebi-sources";
+/// Сколько источников в списке.
+pub const MAX_SOURCES: usize = 16;
+/// Длина адреса источника.
+pub const MAX_SOURCE_URL: usize = 512;
 
 /// Сколько файлов в манифесте: игровой клиент — десятки тысяч.
 pub const MAX_FILES: usize = 200_000;
@@ -168,27 +178,7 @@ impl Pointer {
     /// Проверить подпись указателя ключом из его `iss` и разобрать его. Доверие издателю — на
     /// вызывающем: сравнить [`Pointer::issuer`] с ожидаемым.
     pub fn verify(token: &str) -> Result<Pointer, String> {
-        let mut parts = token.split('.');
-        let (Some(header64), Some(claims64), Some(signature64), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err("указатель — не JWS из трёх частей".into());
-        };
-        let header: Header = json(header64)?;
-        if header.alg != "EdDSA" || header.typ != POINTER_TYPE {
-            return Err(format!("заголовок указателя {}/{}", header.alg, header.typ));
-        }
-        let claims: Claims = json(claims64)?;
-        let key = issuer_key(&claims.iss)?;
-        let signature = URL_SAFE_NO_PAD
-            .decode(signature64)
-            .ok()
-            .and_then(|bytes| Signature::from_slice(&bytes).ok())
-            .ok_or("подпись указателя — не Ed25519")?;
-        let signed = &token[..header64.len() + 1 + claims64.len()];
-        key.verify_strict(signed.as_bytes(), &signature)
-            .map_err(|_| "подпись указателя не сходится с ключом издателя")?;
-
+        let claims: Claims = signed(token, POINTER_TYPE)?;
         check_name(&claims.name)?;
         if claims.namespace.is_empty() || claims.seq == 0 {
             return Err("у указателя нет неймспейса или номера".into());
@@ -211,6 +201,101 @@ impl Pointer {
             issued_at: claims.iat,
         })
     }
+}
+
+/// Проверенный список источников неймспейса.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sources {
+    pub issuer: String,
+    pub namespace: String,
+    /// Адреса API узлов без `/` в конце: к ним добавляют `/v1/public/…`.
+    pub sources: Vec<String>,
+    pub seq: u64,
+    pub issued_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourcesClaims {
+    iss: String,
+    namespace: String,
+    sources: Vec<String>,
+    seq: u64,
+    iat: i64,
+}
+
+impl Sources {
+    /// Проверить подпись списка ключом из его `iss` и адреса в нём. Доверие издателю — на вызывающем.
+    pub fn verify(token: &str) -> Result<Sources, String> {
+        let claims: SourcesClaims = signed(token, SOURCES_TYPE)?;
+        if claims.namespace.is_empty() || claims.seq == 0 {
+            return Err("у списка источников нет неймспейса или номера".into());
+        }
+        if claims.sources.len() > MAX_SOURCES {
+            return Err(format!("источников больше {MAX_SOURCES}"));
+        }
+        for source in &claims.sources {
+            check_source(source)?;
+        }
+        Ok(Sources {
+            issuer: claims.iss,
+            namespace: claims.namespace,
+            sources: claims.sources,
+            seq: claims.seq,
+            issued_at: claims.iat,
+        })
+    }
+}
+
+/// Адрес источника: `http://` или `https://` и хост, без запроса, фрагмента, пробелов, управляющих
+/// символов и `/` в конце — к нему добавляют пути API.
+fn check_source(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    let ok = url.len() <= MAX_SOURCE_URL
+        && rest.is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+        && !url.ends_with('/')
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("источник {url:?} — не адрес узла"))
+    }
+}
+
+/// JWS `typ` доверенного по `iss` формата: заголовок, подпись ключом из `iss`, затем поля целиком.
+fn signed<T: for<'de> Deserialize<'de>>(token: &str, typ: &str) -> Result<T, String> {
+    #[derive(Deserialize)]
+    struct Issuer {
+        iss: String,
+    }
+    let mut parts = token.split('.');
+    let (Some(header64), Some(claims64), Some(signature64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(format!("{typ}: не JWS из трёх частей"));
+    };
+    let header: Header = json(header64)?;
+    if header.alg != "EdDSA" || header.typ != typ {
+        return Err(format!(
+            "заголовок {}/{}, ждём EdDSA/{typ}",
+            header.alg, header.typ
+        ));
+    }
+    let issuer: Issuer = json(claims64)?;
+    let key = issuer_key(&issuer.iss)?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(signature64)
+        .ok()
+        .and_then(|bytes| Signature::from_slice(&bytes).ok())
+        .ok_or_else(|| format!("{typ}: подпись — не Ed25519"))?;
+    let signed = &token[..header64.len() + 1 + claims64.len()];
+    key.verify_strict(signed.as_bytes(), &signature)
+        .map_err(|_| format!("{typ}: подпись не сходится с ключом издателя"))?;
+    json(claims64)
 }
 
 fn json<T: for<'de> Deserialize<'de>>(part: &str) -> Result<T, String> {
@@ -384,6 +469,66 @@ mod tests {
             pointer.manifest.map(|m| hex(&m)).as_deref(),
             Some("5a8be2ec56f9f24c7c1a4cd55a5a8e3a8a1c3a2be1e53e1bd3a0b6dbe7e58c22")
         );
+    }
+
+    pub(crate) const SOURCES_CLAIMS: &str = r#"{"iat":1796083200,"iss":"kitsulan:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","namespace":"kitsulan:public:1","seq":2,"sources":["https://chat.example/files","https://mirror.example"]}"#;
+
+    pub(crate) const SOURCES_TOKEN: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6ImtpdHN1bmViaS1zb3VyY2VzIn0.eyJpYXQiOjE3OTYwODMyMDAsImlzcyI6ImtpdHN1bGFuOmVhNGE2YzYzZTI5YzUyMGFiZWY1NTA3YjEzMmVjNWY5OTU0Nzc2YWViZWJlN2I5MjQyMWVlYTY5MTQ0NmQyMmMiLCJuYW1lc3BhY2UiOiJraXRzdWxhbjpwdWJsaWM6MSIsInNlcSI6Miwic291cmNlcyI6WyJodHRwczovL2NoYXQuZXhhbXBsZS9maWxlcyIsImh0dHBzOi8vbWlycm9yLmV4YW1wbGUiXX0.OB37PKng5KgQPv4fOHG1HGV8M5DcJiOXBQpTYU3auQXzbZJDMGPfpxgCf5EO_IkElRc61a3QSu-kQPv1x5XKBw";
+    const SOURCES_HEADER: &str = r#"{"alg":"EdDSA","typ":"kitsunebi-sources"}"#;
+
+    #[test]
+    fn the_sources_vector_is_signed_and_read_the_same_way() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        assert_eq!(sign(&key, SOURCES_HEADER, SOURCES_CLAIMS), SOURCES_TOKEN);
+        let sources = Sources::verify(SOURCES_TOKEN).unwrap();
+        assert_eq!(sources.issuer, issuer(&key));
+        assert_eq!(
+            (sources.namespace.as_str(), sources.seq),
+            ("kitsulan:public:1", 2)
+        );
+        assert_eq!(
+            sources.sources,
+            ["https://chat.example/files", "https://mirror.example"]
+        );
+        // Указатель не выдать за список источников и наоборот.
+        assert!(Sources::verify(VECTOR_TOKEN).is_err());
+        assert!(Pointer::verify(SOURCES_TOKEN).is_err());
+    }
+
+    #[test]
+    fn a_source_is_the_address_of_a_node() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let claims = |source: &str| {
+            format!(
+                r#"{{"iss":"{}","namespace":"kitsulan:public:1","sources":["{source}"],"seq":1,"iat":1}}"#,
+                issuer(&key)
+            )
+        };
+        for good in [
+            "https://mirror.example",
+            "http://10.0.0.5:4200",
+            "https://chat.example/files",
+        ] {
+            assert!(
+                Sources::verify(&sign(&key, SOURCES_HEADER, &claims(good))).is_ok(),
+                "{good}"
+            );
+        }
+        for bad in [
+            "ftp://x",
+            "https://",
+            "https:///x",
+            "https://x/",
+            "https://x?y",
+            "https://x#y",
+            "https://a b",
+            "x",
+        ] {
+            assert!(
+                Sources::verify(&sign(&key, SOURCES_HEADER, &claims(bad))).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     fn manifest(files: &str) -> String {
