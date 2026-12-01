@@ -11,16 +11,16 @@
 //! - **План** (`plan`) — что отдать на запрос диапазона: пары узлов из дерева и целые группы данных
 //!   в порядке обхода pre-order, как их кодирует `bao-tree` (`io::sync::encode_ranges`). Диапазон
 //!   округляется до целых групп — тогда внутри групп кодировать нечего.
-//! - **Разбор** (`decode`) — проверка ответа по корню: что пришло не то — ошибка. Ответ начинается с
-//!   размера файла (u64, младший байт первым), как у iroh-blobs.
+//! - **Разбор** (`Decoder`, `decode`) — проверка ответа по корню: что пришло не то — ошибка. Ответ
+//!   начинается с размера файла (u64, младший байт первым), как у iroh-blobs. `Decoder` берёт байты
+//!   кусками, как они приходят из сети, и отдаёт каждую группу, как только она проверена (Р304).
 //!
 //! Слияние узлов — `blake3::hazmat` по образцу эталонного потокового хешера BLAKE3; что строитель
 //! совпадает с `bao-tree` байт в байт, проверяют тесты внизу.
 
-use bao_tree::io::sync::DecodeResponseIter;
-use bao_tree::io::{BaoContentItem, round_up_to_chunks, round_up_to_chunks_groups};
-use bao_tree::iter::BaoChunk;
-use bao_tree::{BaoTree, BlockSize, ByteRanges, ChunkRanges};
+use bao_tree::io::{round_up_to_chunks, round_up_to_chunks_groups};
+use bao_tree::iter::{BaoChunk, ResponseIter};
+use bao_tree::{BaoTree, BlockSize, ByteRanges, ChunkNum, ChunkRanges};
 use blake3::hazmat::{
     ChainingValue, HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root,
 };
@@ -128,12 +128,18 @@ pub enum Step {
     Leaf(u64, usize),
 }
 
-/// Группы, покрывающие байты `start..end` файла размера `size`.
+/// Группы, покрывающие байты `start..end` файла размера `size`. Диапазон до конца файла — открытый
+/// (`a..`), как его приводит `bao-tree` (`truncate_ranges`): иначе последняя неполная группа
+/// разбиралась бы по фрагментам, а не целиком.
 pub fn ranges(size: u64, start: u64, end: u64) -> ChunkRanges {
     let end = end.min(size);
     let start = start.min(end);
     let bytes = ByteRanges::from(start..end);
-    round_up_to_chunks_groups(round_up_to_chunks(&bytes), BLOCK)
+    let groups = round_up_to_chunks_groups(round_up_to_chunks(&bytes), BLOCK);
+    match groups.boundaries() {
+        [from, to] if *to >= ChunkNum::chunks(size) => ChunkRanges::from(*from..),
+        _ => groups,
+    }
 }
 
 /// План ответа на запрос байтов `start..end`: границы округлённого диапазона и шаги.
@@ -184,31 +190,153 @@ pub fn decode(
     end: u64,
     encoded: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let (prefix, encoded) = encoded
-        .split_at_checked(8)
-        .ok_or("нет размера в начале ответа")?;
-    if u64::from_le_bytes(prefix.try_into().expect("8 байтов")) != size {
-        return Err("размер в ответе не тот".into());
+    let mut decoder = Decoder::new(root, size, start, end);
+    let pieces = decoder.push(encoded)?;
+    if !decoder.finished() {
+        return Err("ответ кончился раньше".into());
     }
-    let tree = BaoTree::new(size, BLOCK);
-    let ranges = ranges(size, start, end);
-    let mut data = Vec::new();
+    Ok(pieces.into_iter().flat_map(|piece| piece.data).collect())
+}
 
-    for item in DecodeResponseIter::new(blake3::Hash::from_bytes(root), tree, encoded, &ranges) {
-        match item.map_err(|error| error.to_string())? {
-            BaoContentItem::Parent(_) => {}
-            BaoContentItem::Leaf(leaf) => data.extend_from_slice(&leaf.data),
+/// Проверенная группа ответа: данные с байта `offset` файла.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+/// Потоковая проверка ответа на запрос байтов `start..end`: байты подаются кусками любой длины,
+/// каждая группа отдаётся, как только сошлась с деревом. Ход — как у `DecodeResponseIter` из
+/// `bao-tree` (стек ожидаемых хешей, обход pre-order), только без блокирующего чтения: в браузере
+/// ответ приходит потоком, и загрузчик видит ход каждые 16 КиБ, а не по концу запроса.
+///
+/// После ошибки разбор не продолжают: ответ отбрасывается.
+pub struct Decoder {
+    size: u64,
+    items: ResponseIter,
+    /// Что ждём следующим; `None` — ответ разобран.
+    next: Option<BaoChunk>,
+    /// Ожидаемые хеши: пара узла снимает свой и кладёт хеши нужных детей.
+    stack: Vec<blake3::Hash>,
+    buf: Vec<u8>,
+    /// Размер в начале ответа уже сверен.
+    sized: bool,
+}
+
+impl Decoder {
+    pub fn new(root: [u8; 32], size: u64, start: u64, end: u64) -> Self {
+        let mut items = ResponseIter::new(BaoTree::new(size, BLOCK), ranges(size, start, end));
+        let next = items.next();
+        Decoder {
+            size,
+            items,
+            next,
+            stack: vec![blake3::Hash::from_bytes(root)],
+            buf: Vec::new(),
+            sized: false,
         }
     }
 
-    Ok(data)
+    /// Ещё байты ответа: проверенные за этот вызов группы по порядку или ошибка.
+    pub fn push(&mut self, mut bytes: &[u8]) -> Result<Vec<Piece>, String> {
+        let mut pieces = Vec::new();
+        loop {
+            let need = match (&self.next, self.sized) {
+                (_, false) => 8,
+                (Some(BaoChunk::Parent { .. }), true) => 64,
+                (Some(BaoChunk::Leaf { size, .. }), true) => *size,
+                (None, true) if bytes.is_empty() => return Ok(pieces),
+                (None, true) => return Err("лишние байты после ответа".into()),
+            };
+            let take = (need - self.buf.len()).min(bytes.len());
+            self.buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buf.len() < need {
+                return Ok(pieces);
+            }
+            if let Err(reason) = self.step(&mut pieces) {
+                self.next = None;
+                self.stack.clear();
+                return Err(reason);
+            }
+            self.buf.clear();
+        }
+    }
+
+    /// Пришёл весь ответ.
+    pub fn finished(&self) -> bool {
+        self.sized && self.next.is_none() && self.buf.is_empty()
+    }
+
+    fn step(&mut self, pieces: &mut Vec<Piece>) -> Result<(), String> {
+        if !self.sized {
+            let size = u64::from_le_bytes(self.buf[..8].try_into().expect("8 байтов"));
+            if size != self.size {
+                return Err("размер в ответе не тот".into());
+            }
+            self.sized = true;
+            return Ok(());
+        }
+
+        let expected = self.stack.pop().ok_or("ответ длиннее дерева")?;
+        match self.next.take().expect("ждём часть ответа") {
+            BaoChunk::Parent {
+                is_root,
+                left,
+                right,
+                ..
+            } => {
+                let l: ChainingValue = self.buf[..32].try_into().expect("32 байта");
+                let r: ChainingValue = self.buf[32..].try_into().expect("32 байта");
+                let actual = if is_root {
+                    merge_subtrees_root(&l, &r, Mode::Hash)
+                } else {
+                    blake3::Hash::from(merge_subtrees_non_root(&l, &r, Mode::Hash))
+                };
+                if actual != expected {
+                    return Err("пара узлов не сходится с деревом".into());
+                }
+                if right {
+                    self.stack.push(blake3::Hash::from(r));
+                }
+                if left {
+                    self.stack.push(blake3::Hash::from(l));
+                }
+            }
+            BaoChunk::Leaf {
+                start_chunk,
+                is_root,
+                ..
+            } => {
+                let offset = start_chunk.to_bytes();
+                let actual = if is_root {
+                    blake3::hash(&self.buf)
+                } else {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.set_input_offset(offset);
+                    hasher.update(&self.buf);
+                    blake3::Hash::from(hasher.finalize_non_root())
+                };
+                if actual != expected {
+                    return Err("группа данных не сходится с деревом".into());
+                }
+                pieces.push(Piece {
+                    offset,
+                    data: std::mem::take(&mut self.buf),
+                });
+            }
+        }
+        self.next = self.items.next();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bao_tree::io::BaoContentItem;
     use bao_tree::io::outboard::PostOrderMemOutboard;
-    use bao_tree::io::sync::encode_ranges;
+    use bao_tree::io::sync::{DecodeResponseIter, encode_ranges};
 
     fn bytes(len: usize) -> Vec<u8> {
         (0..len)
@@ -317,15 +445,76 @@ mod tests {
                     "кодирование, размер {size}, {start}..{end}"
                 );
 
-                let decoded = decode(root, len, start, end, &encoded).unwrap();
+                let decoded = decode(root, len, start, end, &encoded)
+                    .unwrap_or_else(|e| panic!("{e}: размер {size}, {start}..{end}"));
                 assert_eq!(
                     decoded,
                     data[first as usize..last as usize],
                     "размер {size}, {start}..{end}"
                 );
                 assert!(first <= start.min(len) && last >= end.min(len));
+
+                // Эталонный разбор `bao-tree` даёт те же группы.
+                let mut reference_data = Vec::new();
+                for item in DecodeResponseIter::new(
+                    blake3::Hash::from_bytes(root),
+                    BaoTree::new(len, BLOCK),
+                    &encoded[8..],
+                    &ranges(len, start, end),
+                ) {
+                    if let BaoContentItem::Leaf(leaf) = item.unwrap() {
+                        reference_data.extend_from_slice(&leaf.data);
+                    }
+                }
+                assert_eq!(
+                    decoded, reference_data,
+                    "эталон, размер {size}, {start}..{end}"
+                );
+
+                // Потоком, кусками любой длины — те же группы, по порядку и без пропусков.
+                for piece in [1, 7, 64, 1000, GROUP + 3] {
+                    let mut decoder = Decoder::new(root, len, start, end);
+                    let mut at = first;
+                    for part in encoded.chunks(piece) {
+                        for got in decoder.push(part).unwrap() {
+                            assert_eq!(got.offset, at, "размер {size}, куски {piece}");
+                            at += got.data.len() as u64;
+                            assert_eq!(got.data, data[got.offset as usize..at as usize]);
+                        }
+                    }
+                    assert!(decoder.finished(), "размер {size}, куски {piece}");
+                    assert_eq!(at, last.max(first));
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_short_or_long_answer_is_not_finished() {
+        let data = bytes(5 * GROUP + 3);
+        let len = data.len() as u64;
+        let (root, outboard) = build(&data, 4096);
+        let (_, _, steps) = plan(len, 0, len);
+        let mut encoded = len.to_le_bytes().to_vec();
+        for step in &steps {
+            match *step {
+                Step::Parent(at) => {
+                    encoded.extend_from_slice(&outboard[at as usize..at as usize + 64])
+                }
+                Step::Leaf(from, n) => {
+                    encoded.extend_from_slice(&data[from as usize..from as usize + n])
+                }
+            }
+        }
+
+        let mut decoder = Decoder::new(root, len, 0, len);
+        let pieces = decoder.push(&encoded[..encoded.len() - 1]).unwrap();
+        assert!(!decoder.finished());
+        assert_eq!(pieces.len(), 5, "целые группы уже отданы");
+        assert!(decode(root, len, 0, len, &encoded[..encoded.len() - 1]).is_err());
+
+        encoded.push(0);
+        assert!(decode(root, len, 0, len, &encoded).is_err());
     }
 
     #[test]

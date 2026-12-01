@@ -200,7 +200,9 @@ impl Fetch {
         self.schedule(now);
     }
 
-    /// Источник прислал проверенные группы `first..end`.
+    /// Источник прислал проверенные группы `first..end`. Запрос источника остаётся открытым, пока
+    /// драйвер не скажет `finished`, даже если всё его уже пришло: следующий запрос тому же источнику
+    /// — только после конца ответа на этот.
     pub fn verified(&mut self, id: SourceId, first: u64, end: u64, now: u64) {
         let end = end.min(self.groups);
         let mut added = false;
@@ -224,13 +226,6 @@ impl Fetch {
             {
                 lane.next = end;
                 lane.last_progress = now;
-            }
-            if source
-                .lane
-                .as_ref()
-                .is_some_and(|lane| lane.next >= lane.end)
-            {
-                source.lane = None;
             }
         }
         self.schedule(now);
@@ -440,9 +435,13 @@ mod tests {
         fetch.add_source(1, 0);
         assert_eq!(requests(&fetch.poll()), vec![(1, 0, 256)]);
 
+        // Следующий запрос — только после конца ответа на этот.
         fetch.verified(1, 0, 256, 10);
+        assert_eq!(requests(&fetch.poll()), vec![]);
+        fetch.finished(1, 10);
         assert_eq!(requests(&fetch.poll()), vec![(1, 256, 512)]);
         fetch.verified(1, 256, 512, 20);
+        fetch.finished(1, 20);
         assert_eq!(requests(&fetch.poll()), vec![(1, 512, 641)]);
         assert_eq!(fetch.verified_bytes(), 512 * G);
 
@@ -479,6 +478,7 @@ mod tests {
         // Быстрый второй кончил; у первого — 200 групп остатка: забирает хвост.
         fetch.verified(1, 0, 56, 10);
         fetch.verified(2, 256, 300, 10);
+        fetch.finished(2, 10);
         let actions = fetch.poll();
         assert!(actions.contains(&Action::Shorten {
             source: 1,
@@ -489,6 +489,7 @@ mod tests {
         // Остаток меньше 64 групп — не делится.
         fetch.verified(1, 56, 120, 20);
         fetch.verified(2, 156, 256, 20);
+        fetch.finished(2, 20);
         assert_eq!(requests(&fetch.poll()), vec![]);
         fetch.verified(1, 120, 156, 30);
         assert_eq!(fetch.poll(), vec![Action::Done]);
@@ -503,6 +504,7 @@ mod tests {
         fetch.poll();
         fetch.verified(1, 0, 10, 1_000);
         fetch.verified(2, 256, 400, 1_000);
+        fetch.finished(2, 1_000);
         fetch.poll();
 
         // Второй взял хвост у первого; оба встали, но первый — дольше сторожа.
