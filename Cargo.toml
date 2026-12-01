@@ -1,6 +1,6 @@
 # Общий Rust-код хранилища Kitsunebi (Р302): им пользуются NIF узла Kitsunebi и ядро клиента KitsuLAN
-# (в том числе в WASM). Сейчас — дерево BLAKE3 для проверяемой раздачи (Р301), дальше — протокол
-# обмена диапазонами («Б»).
+# (в том числе в WASM): дерево BLAKE3 для проверяемой раздачи (Р301), доказательство размера (Р303),
+# планировщик загрузок (Р304), релизы публичных неймспейсов (Р307).
 [package]
 name = "kitsunebi-core"
 version = "0.1.0"
@@ -15,3 +15,8 @@ publish = false
 blake3 = "1.8"
 # Формат дерева, обход и разбор ответа — bao-tree (n0, MIT/Apache-2.0); зависимостью, не форком.
 bao-tree = { version = "0.17", default-features = false }
+# Релизы публичных неймспейсов (Р307): манифест в JSON и указатель с подписью Ed25519 (только проверка).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ed25519-dalek = { version = "2", default-features = false }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
