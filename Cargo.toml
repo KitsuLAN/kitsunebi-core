@@ -1,0 +1,17 @@
+# Общий Rust-код хранилища Kitsunebi (Р302): им пользуются NIF узла Kitsunebi и ядро клиента KitsuLAN
+# (в том числе в WASM). Сейчас — дерево BLAKE3 для проверяемой раздачи (Р301), дальше — протокол
+# обмена диапазонами («Б»).
+[package]
+name = "kitsunebi-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+description = "Kitsunebi storage core: BLAKE3 trees in 16 KiB chunk groups and verified ranges"
+repository = "https://github.com/KitsuLAN/kitsunebi-core"
+publish = false
+
+[dependencies]
+blake3 = "1.8"
+# Формат дерева, обход и разбор ответа — bao-tree (n0, MIT/Apache-2.0); зависимостью, не форком.
+bao-tree = { version = "0.17", default-features = false }
