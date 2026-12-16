@@ -12,3 +12,6 @@ pub mod fetch;
 pub mod release;
 pub mod size;
 pub mod tree;
+
+/// Версия API библиотеки из манифеста Cargo.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

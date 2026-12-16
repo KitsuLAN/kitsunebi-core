@@ -48,3 +48,12 @@ CC0/Apache-2.0; их код сюда не скопирован.
 Доказательство размера (`src/size.rs`) переписано по образцу `crates/bao-range/src/size_proof.rs`
 из [deCDN](https://github.com/decdn/decdn) (© авторы deCDN, MIT OR Apache-2.0).
 Планировщик (`src/fetch.rs`) устроен по `adr/039-multi-source-parallel-fetch.md` оттуда же.
+
+## Версии
+
+Источник версии API — `Cargo.toml`. После обновления версии выполнить
+`cargo test`, обновить [историю изменений](CHANGELOG.md) и проверить
+`cargo test --locked`. Тег — `v` и версия Cargo. Для отображения добавить
+четвёртым числом `git rev-list --count HEAD` из полной истории с дополнением
+нулями до четырёх цифр, затем короткий хеш из `git rev-parse --short=8 HEAD`.
+Потребители закрепляют полный SHA тега и проверяют версию через Cargo.
