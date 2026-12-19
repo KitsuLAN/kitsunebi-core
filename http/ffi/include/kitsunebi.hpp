@@ -4,6 +4,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -22,6 +23,9 @@ class Error : public std::runtime_error {
         case KN_WITHDRAWN: return "Release withdrawn at sequence " + std::to_string(r.sequence);
         case KN_STALE: return "Stale release";
         case KN_CANCELLED: return "Download cancelled";
+        case KN_CONFLICT: return "Conflict at revision " + std::to_string(r.sequence);
+        case KN_OPERATION_REUSED: return "Operation key already used";
+        case KN_PUBLIC_NAMESPACE: return "Namespace is public";
         case KN_IO: return "Local I/O failed";
         default: return "Internal Kitsunebi error";
         }
@@ -51,7 +55,31 @@ struct Manifest {
 struct Access { std::string issuer, owner, ns, scope, passport; };
 using Progress = std::function<bool(uint64_t, uint64_t)>;
 
+struct Branch { std::string branch; uint64_t revision; };
+struct Snapshot {
+    std::string branch, author;
+    kn_hash manifest;
+    uint64_t revision, created_at;
+    std::optional<uint64_t> restored_from;
+};
+struct Publication { Snapshot snapshot; bool replayed; };
+template<class T, class Cursor>
+struct Page { std::vector<T> items; std::optional<Cursor> next; };
+
 class Client {
+    static Snapshot copy(const kn_snapshot& s) {
+        return {s.branch, std::string(s.author, s.author_len), s.manifest, s.revision,
+                s.created_at, s.restored_from ? std::optional<uint64_t>(s.restored_from) : std::nullopt};
+    }
+
+    Publication write(const std::string& ns, const std::string& passport, const std::string& branch,
+                      uint64_t expected, const std::string& operation, const kn_hash* root, uint64_t rev) const {
+        kn_publication p{};
+        detail::check(kn_publish(client_.get(), detail::text(ns), detail::text(passport),
+                                 detail::text(branch), expected, detail::text(operation), root, rev, &p));
+        return {copy(p.snapshot), p.replayed != 0};
+    }
+
     std::unique_ptr<kn_client, decltype(&kn_client_free)> client_{nullptr, kn_client_free};
 
     static Manifest unpack(kn_manifest* raw) {
@@ -99,6 +127,63 @@ public:
         kn_client* raw = nullptr;
         detail::check(kn_client_new(detail::text(base), cache.empty() ? nullptr : detail::text(cache), &raw));
         client_.reset(raw);
+    }
+
+    kn_hash upload(const std::string& ns, const std::string& passport,
+                   const std::vector<uint8_t>& data) const {
+        kn_hash hash{};
+        detail::check(kn_upload(client_.get(), detail::text(ns), detail::text(passport),
+                                data.data(), data.size(), &hash));
+        return hash;
+    }
+
+    Manifest private_manifest(const std::string& ns, const std::string& passport, const kn_hash& hash) const {
+        kn_manifest* raw = nullptr;
+        detail::check(kn_private_manifest(client_.get(), detail::text(ns), detail::text(passport), &hash, &raw));
+        return unpack(raw);
+    }
+
+    Page<Branch, std::string> branches(const std::string& ns, const std::string& passport,
+                                       const std::optional<std::string>& after = {}) const {
+        kn_branch_page page{};
+        detail::check(kn_branches(client_.get(), detail::text(ns), detail::text(passport),
+                                  after ? detail::text(*after) : nullptr, &page));
+        Page<Branch, std::string> result;
+        for (size_t i = 0; i < page.count; ++i)
+            result.items.push_back({page.items[i].branch, page.items[i].revision});
+        if (page.next[0]) result.next = page.next;
+        return result;
+    }
+
+    Snapshot snapshot(const std::string& ns, const std::string& passport, const std::string& branch,
+                      std::optional<uint64_t> revision = {}) const {
+        if (revision == 0) throw Error({KN_INVALID, 0, 0});
+        kn_snapshot s{};
+        detail::check(kn_snapshot_get(client_.get(), detail::text(ns), detail::text(passport),
+                                      detail::text(branch), revision.value_or(0), &s));
+        return copy(s);
+    }
+
+    Page<Snapshot, uint64_t> history(const std::string& ns, const std::string& passport,
+                                     const std::string& branch, std::optional<uint64_t> before = {}) const {
+        if (before == 0) throw Error({KN_INVALID, 0, 0});
+        kn_history_page page{};
+        detail::check(kn_history(client_.get(), detail::text(ns), detail::text(passport),
+                                 detail::text(branch), before.value_or(0), &page));
+        Page<Snapshot, uint64_t> result;
+        for (size_t i = 0; i < page.count; ++i) result.items.push_back(copy(page.items[i]));
+        if (page.next) result.next = page.next;
+        return result;
+    }
+
+    Publication publish(const std::string& ns, const std::string& passport, const std::string& branch,
+                        uint64_t expected, const std::string& operation, const kn_hash& root) const {
+        return write(ns, passport, branch, expected, operation, &root, 0);
+    }
+
+    Publication restore(const std::string& ns, const std::string& passport, const std::string& branch,
+                        uint64_t expected, const std::string& operation, uint64_t revision) const {
+        return write(ns, passport, branch, expected, operation, nullptr, revision);
     }
 
     Manifest release(const std::string& issuer, const std::string& ns,

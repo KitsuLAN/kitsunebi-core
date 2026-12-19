@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "kitsunebi-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "kitsunebi-core",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "kitsunebi-http-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kitsunebi-core",
  "kitsunebi-http",

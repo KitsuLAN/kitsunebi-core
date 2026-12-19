@@ -43,6 +43,30 @@ class Access(c.Structure):
     _fields_ = [(name, c.c_char_p) for name in ("issuer", "owner", "ns", "scope", "passport")]
 
 
+class Snapshot(c.Structure):
+    _fields_ = [
+        ("manifest", Hash), ("revision", c.c_uint64), ("created_at", c.c_uint64),
+        ("restored_from", c.c_uint64), ("branch", c.c_char * 129),
+        ("author", c.c_uint8 * 128), ("author_len", c.c_size_t),
+    ]
+
+
+class Branch(c.Structure):
+    _fields_ = [("branch", c.c_char * 129), ("revision", c.c_uint64)]
+
+
+class BranchPage(c.Structure):
+    _fields_ = [("items", Branch * 100), ("count", c.c_size_t), ("next", c.c_char * 129)]
+
+
+class HistoryPage(c.Structure):
+    _fields_ = [("items", Snapshot * 100), ("count", c.c_size_t), ("next", c.c_uint64)]
+
+
+class Publication(c.Structure):
+    _fields_ = [("snapshot", Snapshot), ("replayed", c.c_uint32)]
+
+
 def load(path):
     if path is None:
         path = os.environ.get("KITSUNEBI_HTTP_LIBRARY")
@@ -70,4 +94,14 @@ def load(path):
     blob = (Handle, c.POINTER(Blob), c.POINTER(Access))
     bind("read", Result, *blob, c.c_uint64, c.POINTER(c.c_uint8), c.c_size_t)
     bind("download", Result, *blob, text, Progress, Handle)
+    if not hasattr(lib, "kn_snapshot_get"):
+        raise RuntimeError("Rebuild kitsunebi-http-ffi with snapshot support")
+    auth = (Handle, text, text)
+    bind("upload", Result, *auth, c.c_char_p, c.c_size_t, c.POINTER(Hash))
+    bind("private_manifest", Result, *auth, c.POINTER(Hash), out)
+    bind("branches", Result, *auth, text, c.POINTER(BranchPage))
+    bind("snapshot_get", Result, *auth, text, c.c_uint64, c.POINTER(Snapshot))
+    bind("history", Result, *auth, text, c.c_uint64, c.POINTER(HistoryPage))
+    bind("publish", Result, *auth, text, c.c_uint64, text, c.POINTER(Hash),
+         c.c_uint64, c.POINTER(Publication))
     return lib

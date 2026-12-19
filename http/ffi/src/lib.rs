@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! C ABI v1. The caller follows the lifetime and aliasing contract in kitsunebi.h.
+mod snapshots;
 use kitsunebi_core::release::Manifest;
 use kitsunebi_http::{Access, Client, Error};
 use std::{
@@ -41,6 +42,19 @@ fn run(f: impl FnOnce() -> Result<(), Error>) -> Status {
             Error::Stale => 8,
             Error::Cancelled => 9,
             Error::Io(_) => 10,
+            Error::Conflict(n) => {
+                status.http_status = 409;
+                status.sequence = n;
+                12
+            }
+            Error::OperationReused => {
+                status.http_status = 409;
+                13
+            }
+            Error::PublicNamespace => {
+                status.http_status = 409;
+                14
+            }
         },
         Err(_) => 11,
     };

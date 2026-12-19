@@ -16,9 +16,10 @@ typedef struct kn_manifest kn_manifest;
 enum {
     KN_OK = 0, KN_INVALID = 1, KN_TRANSPORT = 2, KN_HTTP = 3, KN_LIMIT = 4,
     KN_INTEGRITY = 5, KN_NO_RELEASE = 6, KN_WITHDRAWN = 7, KN_STALE = 8,
-    KN_CANCELLED = 9, KN_IO = 10, KN_PANIC = 11
+    KN_CANCELLED = 9, KN_IO = 10, KN_PANIC = 11,
+    KN_CONFLICT = 12, KN_OPERATION_REUSED = 13, KN_PUBLIC_NAMESPACE = 14
 };
-/* http_status for KN_HTTP, sequence for KN_WITHDRAWN. Other fields zero. */
+/* http_status for KN_HTTP and 409 errors, sequence for KN_WITHDRAWN and KN_CONFLICT. */
 typedef struct { uint32_t code, http_status; uint64_t sequence; } kn_result;
 typedef struct { uint8_t bytes[32]; } kn_hash;
 typedef struct { kn_hash root; uint64_t size; } kn_blob;
@@ -57,6 +58,37 @@ kn_result kn_read(const kn_client *, const kn_blob *, const kn_access *access,
    Never throw or longjmp across this boundary. */
 kn_result kn_download(const kn_client *, const kn_blob *, const kn_access *access,
                       const char *destination, kn_progress progress, void *context);
+
+/* Snapshot calls use bearer passports. Branches are NUL-terminated.
+   Author is UTF-8 of length author_len. Zero restored_from means absent.
+   Pages are caller-owned values, next is empty or zero at the end. */
+typedef struct {
+    kn_hash manifest;
+    uint64_t revision, created_at, restored_from;
+    char branch[129], author[128];
+    size_t author_len;
+} kn_snapshot;
+typedef struct { char branch[129]; uint64_t revision; } kn_branch;
+typedef struct { kn_branch items[100]; size_t count; char next[129]; } kn_branch_page;
+typedef struct { kn_snapshot items[100]; size_t count; uint64_t next; } kn_history_page;
+typedef struct { kn_snapshot snapshot; uint32_t replayed; } kn_publication;
+
+/* data must be readable for len bytes. NULL allowed only for zero bytes. */
+kn_result kn_upload(const kn_client *, const char *ns, const char *passport,
+                    const uint8_t *data, size_t len, kn_hash *out);
+kn_result kn_private_manifest(const kn_client *, const char *ns, const char *passport,
+                              const kn_hash *root, kn_manifest **out);
+kn_result kn_branches(const kn_client *, const char *ns, const char *passport,
+                      const char *after_or_null, kn_branch_page *out);
+kn_result kn_snapshot_get(const kn_client *, const char *ns, const char *passport,
+                          const char *branch, uint64_t revision_or_zero_for_head, kn_snapshot *out);
+kn_result kn_history(const kn_client *, const char *ns, const char *passport,
+                     const char *branch, uint64_t before_or_zero, kn_history_page *out);
+/* Supply (root, 0) or (NULL, positive restore revision).
+   KN_CONFLICT reports the current revision in kn_result.sequence. */
+kn_result kn_publish(const kn_client *, const char *ns, const char *passport,
+                     const char *branch, uint64_t expected, const char *operation,
+                     const kn_hash *root, uint64_t restore, kn_publication *out);
 #ifdef __cplusplus
 }
 #endif

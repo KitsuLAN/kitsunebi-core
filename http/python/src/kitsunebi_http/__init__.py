@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Synchronous verified downloads via Kitsunebi HTTP ABI v1."""
+"""Synchronous verified downloads and private snapshots via Kitsunebi HTTP ABI v1."""
 from __future__ import annotations
 
 import ctypes as c
@@ -10,10 +10,12 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
+from typing import Generic, TypeVar
 
 from . import _abi as abi
 
-__all__ = ["Access", "Blob", "Client", "Code", "Error", "File", "Manifest"]
+__all__ = ["Access", "Blob", "Client", "Code", "Error", "File", "Manifest",
+           "Branch", "Snapshot", "Publication", "Page"]
 _Path = str | os.PathLike[str]
 
 
@@ -29,6 +31,9 @@ class Code(IntEnum):
     CANCELLED = 9
     IO = 10
     PANIC = 11
+    CONFLICT = 12
+    OPERATION_REUSED = 13
+    PUBLIC_NAMESPACE = 14
 
 
 class Error(Exception):
@@ -36,7 +41,8 @@ class Error(Exception):
         self.code = Code(result.code)
         self.http_status = result.http_status
         self.sequence = result.sequence
-        detail = self.http_status or self.sequence
+        self.current = result.sequence if self.code == Code.CONFLICT else None
+        detail = self.current if self.current is not None else self.http_status or self.sequence
         super().__init__(self.code.name + (f" {detail}" if detail else ""))
 
 
@@ -121,6 +127,49 @@ def _copy_manifest(lib, handle):
                     info.sequence, bytes(info.root.data), tuple(files), tuple(includes))
 
 
+@dataclass(frozen=True)
+class Branch:
+    branch: str
+    revision: int
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    branch: str
+    revision: int
+    manifest: bytes
+    author: str
+    created_at: int
+    restored_from: int | None
+
+
+@dataclass(frozen=True)
+class Publication:
+    snapshot: Snapshot
+    replayed: bool
+
+
+_T = TypeVar("_T")
+_C = TypeVar("_C")
+
+
+@dataclass(frozen=True)
+class Page(Generic[_T, _C]):
+    items: tuple[_T, ...]
+    next: _C | None
+
+
+def _snapshot(s):
+    return Snapshot(s.branch.decode(), s.revision, bytes(s.manifest.data),
+                    bytes(s.author[:s.author_len]).decode(), s.created_at, s.restored_from or None)
+
+
+def _revision(n):
+    if not _uint(n, 2**63 - 1):
+        raise ValueError("Revision numbers start at one")
+    return n
+
+
 class Client:
     """One synchronous operation per client. Use a context manager for cleanup."""
 
@@ -184,6 +233,49 @@ class Client:
 
     def manifest(self, root: bytes) -> Manifest:
         return self._document(self._lib.kn_manifest_get, _hash(root))
+
+    def _request(self, fn, result, namespace, passport, *args):
+        with self._operation() as client:
+            _check(fn(client, _text(namespace), _text(passport), *args, c.byref(result)))
+        return result
+
+    def upload(self, namespace: str, passport: str, data: bytes) -> bytes:
+        if not isinstance(data, bytes):
+            raise TypeError("Expected bytes")
+        return bytes(self._request(self._lib.kn_upload, abi.Hash(), namespace, passport,
+                                   data, len(data)).data)
+
+    def private_manifest(self, namespace: str, passport: str, root: bytes) -> Manifest:
+        return self._document(self._lib.kn_private_manifest, _text(namespace), _text(passport), _hash(root))
+
+    def branches(self, namespace: str, passport: str, after: str | None = None) -> Page[Branch, str]:
+        page = self._request(self._lib.kn_branches, abi.BranchPage(), namespace, passport,
+                             None if after is None else _text(after))
+        return Page(tuple(Branch(b.branch.decode(), b.revision) for b in page.items[:page.count]),
+                    page.next.decode() or None)
+
+    def snapshot(self, namespace: str, passport: str, branch: str, revision: int | None = None) -> Snapshot:
+        return _snapshot(self._request(self._lib.kn_snapshot_get, abi.Snapshot(), namespace, passport,
+                                       _text(branch), 0 if revision is None else _revision(revision)))
+
+    def history(self, namespace: str, passport: str, branch: str,
+                before: int | None = None) -> Page[Snapshot, int]:
+        page = self._request(self._lib.kn_history, abi.HistoryPage(), namespace, passport,
+                             _text(branch), 0 if before is None else _revision(before))
+        return Page(tuple(_snapshot(s) for s in page.items[:page.count]), page.next or None)
+
+    def _write(self, namespace, passport, branch, expected, operation, root, revision):
+        p = self._request(self._lib.kn_publish, abi.Publication(), namespace, passport,
+                          _text(branch), _uint(expected, 2**63 - 2), _text(operation), root, revision)
+        return Publication(_snapshot(p.snapshot), bool(p.replayed))
+
+    def publish(self, namespace: str, passport: str, branch: str, expected: int,
+                operation: str, root: bytes) -> Publication:
+        return self._write(namespace, passport, branch, expected, operation, _hash(root), 0)
+
+    def restore(self, namespace: str, passport: str, branch: str, expected: int,
+                operation: str, revision: int) -> Publication:
+        return self._write(namespace, passport, branch, expected, operation, None, _revision(revision))
 
     def read(self, blob: Blob, offset: int, length: int, *, access: Access | None = None) -> bytes:
         """Read exactly length verified bytes, up to 1 MiB."""

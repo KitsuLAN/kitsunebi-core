@@ -273,3 +273,42 @@ fn no_redirects_or_oversized_metadata() {
     let requests = log.join().unwrap();
     assert!(!requests[1].contains("authorization"));
 }
+
+#[test]
+fn private_metadata_is_checked_before_returning_to_the_caller() {
+    let bad = serde_json::json!({
+        "branch":"other", "revision":1, "author":"a", "created_at":1,
+        "manifest": "00".repeat(32)
+    });
+    let (base, handle) = server(vec![
+        (200, serde_json::to_vec(&bad).unwrap()),
+        (
+            200,
+            br#"{"items":[{"branch":"main","revision":1}],"next":"other"}"#.to_vec(),
+        ),
+        (200, br#"{"items":[],"next":3}"#.to_vec()),
+        (200, include_bytes!("release.json").to_vec()),
+    ]);
+    let client = Client::new(&base).unwrap();
+    let token = "test-token";
+    assert!(matches!(
+        client.snapshot("ns", token, "main", None),
+        Err(Error::Integrity)
+    ));
+    assert!(matches!(
+        client.branches("ns", token, None),
+        Err(Error::Integrity)
+    ));
+    assert!(matches!(
+        client.history("ns", token, "main", None),
+        Err(Error::Integrity)
+    ));
+    assert!(matches!(
+        client.private_manifest("ns", token, [0; 32]),
+        Err(Error::Integrity)
+    ));
+    for headers in handle.join().unwrap() {
+        assert!(headers.contains("authorization: bearer test-token\r\n"));
+        assert!(!headers.lines().next().unwrap().contains(token));
+    }
+}

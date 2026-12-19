@@ -5,7 +5,9 @@ use std::{io::Read, path::PathBuf, time::Duration};
 use ureq::{Agent, http::Uri};
 
 mod download;
+mod snapshots;
 pub use download::{Access, Blob};
+pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -15,6 +17,12 @@ pub enum Error {
     Transport,
     #[error("HTTP {0}")]
     Status(u16),
+    #[error("revision conflict, current revision {0}")]
+    Conflict(u64),
+    #[error("operation key already used")]
+    OperationReused,
+    #[error("namespace is public")]
+    PublicNamespace,
     #[error("response exceeds limit")]
     Limit,
     #[error("verification failed")]
@@ -99,19 +107,20 @@ impl Client {
     ) -> Result<Vec<u8>> {
         let mut req = self.agent.get(format!("{}/v1/{path}", self.base));
         if let Some(t) = token {
-            let mut auth = ureq::http::HeaderValue::from_str(&format!("Bearer {t}"))
-                .map_err(|_| Error::Invalid)?;
-            auth.set_sensitive(true);
-            req = req.header("Authorization", auth);
+            req = req.header("Authorization", bearer(t)?);
         }
         if let Some(r) = range {
             req = req.header("Range", r);
         }
-        let mut response = req.call().map_err(|_| Error::Transport)?;
+        let response = req.call().map_err(|_| Error::Transport)?;
         let status = response.status().as_u16();
         if status != 200 {
             return Err(Error::Status(status));
         }
+        Self::body(response, limit)
+    }
+
+    fn body(mut response: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         response
             .body_mut()
@@ -178,9 +187,23 @@ impl Client {
     pub fn manifest(&self, root: [u8; 32]) -> Result<Manifest> {
         let path = format!("public/{}", blake3::Hash::from(root));
         let raw = self.get(&path, None, None, 32 * 1024 * 1024)?;
-        if blake3::hash(&raw).as_bytes() != &root {
+        Self::verify_manifest(root, &raw)
+    }
+
+    fn verify_manifest(root: [u8; 32], raw: &[u8]) -> Result<Manifest> {
+        if blake3::hash(raw).as_bytes() != &root {
             return Err(Error::Integrity);
         }
-        Manifest::parse(&raw).map_err(|_| Error::Integrity)
+        Manifest::parse(raw).map_err(|_| Error::Integrity)
     }
+}
+
+fn bearer(token: &str) -> Result<ureq::http::HeaderValue> {
+    if token.trim().is_empty() {
+        return Err(Error::Invalid);
+    }
+    let mut auth = ureq::http::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| Error::Invalid)?;
+    auth.set_sensitive(true);
+    Ok(auth)
 }
