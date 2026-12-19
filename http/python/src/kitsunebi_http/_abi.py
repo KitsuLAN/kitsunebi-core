@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Private declarations matching http/ffi/include/kitsunebi.h."""
+import ctypes as c
+import os
+from pathlib import Path
+
+Handle = c.c_void_p
+Progress = c.CFUNCTYPE(c.c_int32, Handle, c.c_uint64, c.c_uint64)
+
+
+class Result(c.Structure):
+    _fields_ = [("code", c.c_uint32), ("http_status", c.c_uint32), ("sequence", c.c_uint64)]
+
+
+class Hash(c.Structure):
+    _fields_ = [("data", c.c_uint8 * 32)]
+
+
+class Blob(c.Structure):
+    _fields_ = [("root", Hash), ("size", c.c_uint64)]
+
+
+class Text(c.Structure):
+    _fields_ = [("data", c.c_void_p), ("length", c.c_size_t)]
+
+    def copy(self):
+        return c.string_at(self.data, self.length).decode("utf-8")
+
+
+class Info(c.Structure):
+    _fields_ = [
+        ("name", Text), ("version", Text), ("notes", Text),
+        ("sequence", c.c_uint64), ("files", c.c_size_t), ("includes", c.c_size_t),
+        ("root", Hash),
+    ]
+
+
+class File(c.Structure):
+    _fields_ = [("path", Text), ("blob", Blob)]
+
+
+class Access(c.Structure):
+    _fields_ = [(name, c.c_char_p) for name in ("issuer", "owner", "ns", "scope", "passport")]
+
+
+def load(path):
+    if path is None:
+        path = os.environ.get("KITSUNEBI_HTTP_LIBRARY")
+    if not path or not Path(path).is_absolute():
+        raise ValueError("Provide an absolute library path or set KITSUNEBI_HTTP_LIBRARY")
+    lib = c.CDLL(os.fspath(path))
+
+    def bind(name, result, *args):
+        fn = getattr(lib, "kn_" + name)
+        fn.argtypes = args
+        fn.restype = result
+        return fn
+
+    if bind("abi_version", c.c_uint32)() != 1:
+        raise RuntimeError("Expected Kitsunebi HTTP ABI v1")
+    text, out = c.c_char_p, c.POINTER(Handle)
+    bind("client_new", Result, text, text, out)
+    bind("client_free", None, Handle)
+    bind("release", Result, Handle, text, text, text, c.c_uint64, out)
+    bind("manifest_get", Result, Handle, c.POINTER(Hash), out)
+    bind("manifest_free", None, Handle)
+    bind("manifest_info", Result, Handle, c.POINTER(Info))
+    bind("manifest_file", Result, Handle, c.c_size_t, c.POINTER(File))
+    bind("manifest_include", Result, Handle, c.c_size_t, c.POINTER(Hash))
+    blob = (Handle, c.POINTER(Blob), c.POINTER(Access))
+    bind("read", Result, *blob, c.c_uint64, c.POINTER(c.c_uint8), c.c_size_t)
+    bind("download", Result, *blob, text, Progress, Handle)
+    return lib

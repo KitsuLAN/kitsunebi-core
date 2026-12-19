@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Synchronous verified downloads via Kitsunebi HTTP ABI v1."""
+from __future__ import annotations
+
+import ctypes as c
+import os
+import threading
+import weakref
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import IntEnum
+
+from . import _abi as abi
+
+__all__ = ["Access", "Blob", "Client", "Code", "Error", "File", "Manifest"]
+_Path = str | os.PathLike[str]
+
+
+class Code(IntEnum):
+    INVALID = 1
+    TRANSPORT = 2
+    HTTP = 3
+    LIMIT = 4
+    INTEGRITY = 5
+    NO_RELEASE = 6
+    WITHDRAWN = 7
+    STALE = 8
+    CANCELLED = 9
+    IO = 10
+    PANIC = 11
+
+
+class Error(Exception):
+    def __init__(self, result: abi.Result):
+        self.code = Code(result.code)
+        self.http_status = result.http_status
+        self.sequence = result.sequence
+        detail = self.http_status or self.sequence
+        super().__init__(self.code.name + (f" {detail}" if detail else ""))
+
+
+def _check(result):
+    if result.code:
+        raise Error(result)
+
+
+def _text(value: str) -> bytes:
+    if not isinstance(value, str) or "\0" in value:
+        raise ValueError("Expected a string without NUL")
+    return value.encode("utf-8")
+
+
+def _uint(value: int, maximum: int = 2**64 - 1) -> int:
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ValueError(f"Expected an integer in [0, {maximum}]")
+    return value
+
+
+def _hash(root: bytes) -> abi.Hash:
+    if not isinstance(root, bytes) or len(root) != 32:
+        raise ValueError("Expected 32 bytes of BLAKE3 digest")
+    return abi.Hash.from_buffer_copy(root)
+
+
+@dataclass(frozen=True)
+class Blob:
+    root: bytes
+    size: int
+
+    def _native(self):
+        return abi.Blob(_hash(self.root), _uint(self.size))
+
+
+@dataclass(frozen=True)
+class File:
+    path: str
+    blob: Blob
+
+
+@dataclass(frozen=True)
+class Manifest:
+    name: str
+    version: str
+    notes: str
+    sequence: int
+    root: bytes
+    files: tuple[File, ...]
+    includes: tuple[bytes, ...]
+
+
+@dataclass(frozen=True)
+class Access:
+    issuer: str
+    owner: str
+    namespace: str
+    scope: str
+    passport: str = field(repr=False)
+
+
+def _credentials(access):
+    if access is None:
+        return None
+    return abi.Access(_text(access.issuer), _text(access.owner), _text(access.namespace),
+                      _text(access.scope), _text(access.passport))
+
+
+def _copy_manifest(lib, handle):
+    info = abi.Info()
+    _check(lib.kn_manifest_info(handle, c.byref(info)))
+    files, includes = [], []
+    for i in range(info.files):
+        item = abi.File()
+        _check(lib.kn_manifest_file(handle, i, c.byref(item)))
+        files.append(File(item.path.copy(), Blob(bytes(item.blob.root.data), item.blob.size)))
+    for i in range(info.includes):
+        digest = abi.Hash()
+        _check(lib.kn_manifest_include(handle, i, c.byref(digest)))
+        includes.append(bytes(digest.data))
+    return Manifest(info.name.copy(), info.version.copy(), info.notes.copy(),
+                    info.sequence, bytes(info.root.data), tuple(files), tuple(includes))
+
+
+class Client:
+    """One synchronous operation per client. Use a context manager for cleanup."""
+
+    def __init__(self, base: str, *, cache: _Path | None = None, library: _Path | None = None):
+        if hasattr(self, "_lock"):
+            raise RuntimeError("Client already initialized")
+        self._lib = abi.load(library)
+        self._lock = threading.Lock()
+        self._handle = abi.Handle()
+        directory = None if cache is None else _text(os.fspath(cache))
+        _check(self._lib.kn_client_new(_text(base), directory, c.byref(self._handle)))
+        self._free = weakref.finalize(self, self._lib.kn_client_free, self._handle)
+        # A daemon thread may still be inside a GIL-free native call at exit.
+        self._free.atexit = False
+
+    def __copy__(self):
+        raise TypeError("Create a separate Client instead")
+
+    def __enter__(self) -> Client:
+        if not self._free.alive:
+            raise RuntimeError("Client is closed")
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    @contextmanager
+    def _exclusive(self):
+        # CDLL releases the GIL. Reject concurrent close and callback reentry.
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("Client is busy")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def close(self) -> None:
+        with self._exclusive():
+            self._free()
+
+    @contextmanager
+    def _operation(self):
+        with self._exclusive():
+            if not self._free.alive:
+                raise RuntimeError("Client is closed")
+            yield self._handle
+
+    def _document(self, fn, *args):
+        with self._operation() as client:
+            handle = abi.Handle()
+            try:
+                _check(fn(client, *args, c.byref(handle)))
+                return _copy_manifest(self._lib, handle)
+            finally:
+                self._lib.kn_manifest_free(handle)
+
+    def release(self, issuer: str, namespace: str, name: str, minimum: int) -> Manifest:
+        """Pass the highest sequence already observed for this publisher, namespace and name."""
+        return self._document(self._lib.kn_release, _text(issuer), _text(namespace),
+                              _text(name), _uint(minimum))
+
+    def manifest(self, root: bytes) -> Manifest:
+        return self._document(self._lib.kn_manifest_get, _hash(root))
+
+    def read(self, blob: Blob, offset: int, length: int, *, access: Access | None = None) -> bytes:
+        """Read exactly length verified bytes, up to 1 MiB."""
+        buffer = (c.c_uint8 * _uint(length, 1024 * 1024))()
+        with self._operation() as client:
+            _check(self._lib.kn_read(client, blob._native(), _credentials(access),
+                                     _uint(offset), buffer, length))
+        return bytes(buffer)
+
+    def download(self, blob: Blob, destination: _Path, *, access: Access | None = None,
+                 progress: Callable[[int, int], bool | None] | None = None) -> None:
+        """Return False from progress to cancel. Callback exceptions propagate after Rust returns."""
+        failure = None
+
+        def invoke(_, done, total):
+            nonlocal failure
+            try:
+                return int(progress(done, total) is not False)
+            except BaseException as exc:
+                failure = exc
+                return 0
+
+        callback = abi.Progress() if progress is None else abi.Progress(invoke)
+        with self._operation() as client:
+            result = self._lib.kn_download(client, blob._native(), _credentials(access),
+                                           _text(os.fspath(destination)), callback, None)
+        if failure is not None:
+            raise failure
+        _check(result)
