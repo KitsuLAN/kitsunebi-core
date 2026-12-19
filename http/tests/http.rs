@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use kitsunebi_core::tree::{self, Step, TreeBuilder};
+use kitsunebi_http::{Access, Client, Error};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    thread,
+};
+use tempfile::tempdir;
+const M: usize = 1024 * 1024;
+
+fn server(replies: Vec<(u16, Vec<u8>)>) -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        let mut requests = vec![];
+        for (status, body) in replies {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).unwrap() > 0);
+            }
+            requests.push(headers.to_ascii_lowercase());
+            let length = body.len() + usize::from(status == 0);
+            let status = if status == 0 { 200 } else { status };
+            let redirect = if status == 302 {
+                "Location: /other\r\n"
+            } else {
+                ""
+            };
+            write!(
+                socket,
+                "HTTP/1.1 {status} Test\r\n{redirect}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            socket.write_all(&body).unwrap();
+        }
+        requests
+    });
+    (base, handle)
+}
+
+fn answer(data: &[u8], start: usize, end: usize) -> Vec<u8> {
+    let mut builder = TreeBuilder::new();
+    let mut out = builder.update(data);
+    out.extend(builder.finish().1);
+    let size = data.len() as u64;
+    let mut body = size.to_le_bytes().to_vec();
+    for step in tree::plan(size, start as u64, end as u64).2 {
+        match step {
+            Step::Parent(at) => body.extend(&out[at as usize..at as usize + 64]),
+            Step::Leaf(at, n) => body.extend(&data[at as usize..at as usize + n]),
+        }
+    }
+    body
+}
+
+#[test]
+fn signed_release() {
+    // Публичная часть контрольного примера Kitsunebi docs/contracts/v1.json.
+    let sample: serde_json::Value = serde_json::from_str(include_str!("release.json")).unwrap();
+    let issuer = sample["issuer"].as_str().unwrap();
+    let list = serde_json::json!({"pointers":["bad",sample["pointer"]]})
+        .to_string()
+        .into_bytes();
+    let revoked = serde_json::json!({"pointers":[sample["withdrawal"],sample["pointer"]]})
+        .to_string()
+        .into_bytes();
+    let (base, log) = server(
+        vec![(200, list.clone()); 5]
+            .into_iter()
+            .chain([
+                (200, b"bad".to_vec()),
+                (200, list),
+                (
+                    200,
+                    sample["manifest"].as_str().unwrap().as_bytes().to_vec(),
+                ),
+                (200, revoked),
+            ])
+            .collect(),
+    );
+    let client = Client::new(&base).unwrap();
+    let release = |id, ns, name, min| client.release(id, ns, name, min);
+    for (id, ns, name) in [
+        ("wrong", "pagucha:demo", "demo"),
+        (issuer, "other", "demo"),
+        (issuer, "pagucha:demo", "other"),
+    ] {
+        assert!(matches!(release(id, ns, name, 0), Err(Error::NoRelease)));
+    }
+    let demo = |min| release(issuer, "pagucha:demo", "demo", min);
+    assert!(matches!(demo(2), Err(Error::Stale)));
+    assert!(matches!(demo(1), Err(Error::Integrity)));
+    assert_eq!(demo(1).unwrap().1.files[0].path, "demo.txt");
+    assert!(matches!(demo(1), Err(Error::Withdrawn(2))));
+    assert!(log.join().unwrap()[0].starts_with("get /v1/public/releases/pagucha:demo/demo "));
+}
+
+#[test]
+fn resume_and_repair() {
+    let data = vec![42u8; M + 100];
+    let first = answer(&data, 0, M);
+    let tail = answer(&data, M, data.len());
+    let (base, log) = server(vec![
+        (200, first.clone()),
+        (0, tail.clone()),
+        (200, tail),
+        (200, first),
+    ]);
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let dest = dir.path().join("out");
+    fs::write(&dest, "old").unwrap();
+    let client = Client::new(&base).unwrap().with_cache(&cache);
+    let blob = client
+        .blob(
+            *blake3::hash(&data).as_bytes(),
+            data.len() as u64,
+            Access::Public,
+        )
+        .unwrap();
+    assert!(matches!(
+        blob.download(&dest, |done, _| done == 0),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        blob.download(&dest, |_, _| true),
+        Err(Error::Transport)
+    ));
+    assert_eq!(fs::read(&dest).unwrap(), b"old");
+    let block = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    blob.download(&dest, |_, _| true).unwrap();
+    fs::write(block, b"broken").unwrap();
+    blob.download(&dest, |_, _| true).unwrap();
+    assert_eq!(fs::read(dest).unwrap(), data);
+    let requests = log.join().unwrap();
+    for (i, start) in [0, M, M, 0].iter().enumerate() {
+        assert!(requests[i].contains(&format!("range: bytes={start}-")));
+    }
+}
+
+#[test]
+fn private_access_and_unaligned_range() {
+    let data: Vec<_> = (0..70000).map(|i| (i % 251) as u8).collect();
+    let proof = answer(&data, 17000, 35000);
+    let mut bad = proof.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let (base, log) = server(vec![(200, proof), (403, vec![]), (200, bad)]);
+    let dir = tempdir().unwrap();
+    let client = Client::new(&base).unwrap().with_cache(dir.path());
+    let access = Access::Private {
+        issuer: "a",
+        namespace: "demo",
+        owner: "b",
+        scope: "c",
+        passport: "secret",
+    };
+    let blob = client
+        .blob(*blake3::hash(&data).as_bytes(), data.len() as u64, access)
+        .unwrap();
+    assert_eq!(blob.read(17000..35000).unwrap(), data[17000..35000]);
+    assert!(matches!(blob.read(17000..35000), Err(Error::Status(403))));
+    assert!(matches!(blob.read(17000..35000), Err(Error::Integrity)));
+    assert!(matches!(blob.read(0..70001), Err(Error::Invalid)));
+    for req in log.join().unwrap() {
+        assert!(req.contains("authorization: bearer secret"));
+        assert!(!req.lines().next().unwrap().contains("secret"));
+    }
+}
+
+#[test]
+fn isolated_private_cache() {
+    let data = vec![23; M + 2];
+    let first = answer(&data, 0, M);
+    let tail = answer(&data, M, data.len());
+    let (base, log) = server(vec![
+        (200, first.clone()),
+        (200, tail.clone()),
+        (200, first.clone()),
+        (200, first.clone()),
+        (200, tail.clone()),
+        (200, first),
+        (200, tail),
+        (401, vec![]),
+    ]);
+    let dir = tempdir().unwrap();
+    let client = Client::new(&base)
+        .unwrap()
+        .with_cache(dir.path().join("cache"));
+    let run = |owner, scope| {
+        let blob = client
+            .blob(
+                *blake3::hash(&data).as_bytes(),
+                data.len() as u64,
+                Access::Private {
+                    issuer: "a",
+                    owner,
+                    scope,
+                    namespace: "demo",
+                    passport: "test",
+                },
+            )
+            .unwrap();
+        blob.download(&dir.path().join("out"), |_, _| true)
+    };
+    run("a", "chat").unwrap();
+    run("a", "chat").unwrap();
+    run("b", "chat").unwrap();
+    run("b", "guild").unwrap();
+    assert!(matches!(run("a", "chat"), Err(Error::Status(401))));
+    assert_eq!(log.join().unwrap().len(), 8);
+}
+
+#[test]
+fn endpoint_and_empty_blob() {
+    for url in [
+        "http://example.org",
+        "https://user@host",
+        "https://host?q",
+        "https://host/#x",
+        "file:///tmp",
+    ] {
+        assert!(Client::new(url).is_err());
+    }
+    let (base, log) = server(vec![(200, vec![0; 8]), (200, vec![0; 8])]);
+    let client = Client::new(&base).unwrap();
+    assert!(client.release("a", "..", "x", 0).is_err());
+    assert_eq!(
+        client
+            .blob(*blake3::hash(&[]).as_bytes(), 0, Access::Public)
+            .unwrap()
+            .read(0..0)
+            .unwrap(),
+        Vec::<u8>::new()
+    );
+    assert!(matches!(
+        client.blob([0; 32], 0, Access::Public).unwrap().read(0..0),
+        Err(Error::Integrity)
+    ));
+    log.join().unwrap();
+}
+
+#[test]
+fn no_redirects_or_oversized_metadata() {
+    let (base, log) = server(vec![(302, vec![]), (200, vec![0; M + 1])]);
+    let client = Client::new(&base).unwrap();
+    let blob = client
+        .blob(
+            [0; 32],
+            32,
+            Access::Private {
+                issuer: "a",
+                namespace: "demo",
+                owner: "b",
+                scope: "c",
+                passport: "secret",
+            },
+        )
+        .unwrap();
+    assert!(matches!(blob.read(0..32), Err(Error::Status(302))));
+    assert!(matches!(
+        client.release("a", "ns", "n", 0),
+        Err(Error::Limit)
+    ));
+    let requests = log.join().unwrap();
+    assert!(!requests[1].contains("authorization"));
+}

@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use super::{Client, Error, Result, segment};
+use kitsunebi_core::{release::File, tree};
+use std::{
+    fs,
+    io::{Read, Write},
+    ops::Range,
+    path::Path,
+};
+use tempfile::NamedTempFile;
+
+const BLOCK: u64 = 1024 * 1024;
+// Допуск на округление до групп Bao и пары дерева.
+const LIMIT: u64 = BLOCK + 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub enum Access<'a> {
+    Public,
+    /// Идентификаторы задаёт приложение. Паспорт отправляется только узлу.
+    Private {
+        issuer: &'a str,
+        owner: &'a str,
+        namespace: &'a str,
+        scope: &'a str,
+        passport: &'a str,
+    },
+}
+
+pub struct Blob<'a> {
+    client: &'a Client,
+    root: [u8; 32],
+    size: u64,
+    path: String,
+    token: Option<&'a str>,
+    cache_key: blake3::Hasher,
+}
+
+impl Client {
+    pub fn file(&self, file: &File) -> Result<Blob<'_>> {
+        self.blob(file.blake3, file.size, Access::Public)
+    }
+
+    /// Корень и размер должны поступить из доверенного источника.
+    pub fn blob<'a>(&'a self, root: [u8; 32], size: u64, access: Access<'a>) -> Result<Blob<'a>> {
+        if size > i64::MAX as u64 {
+            return Err(Error::Invalid);
+        }
+        let hex = blake3::Hash::from(root);
+        let mut key = blake3::Hasher::new();
+        key.update(b"kitsunebi-http/1")
+            .update(&root)
+            .update(&size.to_le_bytes());
+        let (path, token) = match access {
+            Access::Public => (format!("public/{hex}/verified"), None),
+            Access::Private {
+                issuer,
+                owner,
+                namespace,
+                scope,
+                passport,
+            } => {
+                if passport.trim().is_empty() {
+                    return Err(Error::Invalid);
+                }
+                for field in [&self.base[..], issuer, owner, namespace, scope] {
+                    if field.trim().is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    key.update(&(field.len() as u64).to_le_bytes())
+                        .update(field.as_bytes());
+                }
+                (
+                    format!("ns/{}/blob/{hex}/verified", segment(namespace)?),
+                    Some(passport),
+                )
+            }
+        };
+        Ok(Blob {
+            client: self,
+            root,
+            size,
+            path,
+            token,
+            cache_key: key,
+        })
+    }
+}
+
+impl Blob<'_> {
+    /// До 1 МиБ за вызов. Возвращает ровно запрошенные байты.
+    pub fn read(&self, range: Range<u64>) -> Result<Vec<u8>> {
+        if range.start > range.end || range.end > self.size || range.end - range.start > BLOCK {
+            return Err(Error::Invalid);
+        }
+        if range.is_empty() && self.size != 0 {
+            return Ok(Vec::new());
+        }
+        self.block(range, true)
+    }
+
+    /// Возобновление из проверенных блоков. false из progress отменяет
+    /// загрузку до замены целевого файла. Путь задаёт приложение.
+    pub fn download(
+        &self,
+        destination: &Path,
+        mut progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<()> {
+        if !progress(0, self.size) {
+            return Err(Error::Cancelled);
+        }
+        let mut temp = NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))?;
+        let mut hash = blake3::Hasher::new();
+        let mut start = 0;
+        loop {
+            let end = (start + BLOCK).min(self.size);
+            let bytes = self.block(start..end, start == 0)?;
+            temp.write_all(&bytes)?;
+            hash.update(&bytes);
+            if !progress(end, self.size) {
+                return Err(Error::Cancelled);
+            }
+            if end == self.size {
+                break;
+            }
+            start = end;
+        }
+        if hash.finalize().as_bytes() != &self.root {
+            return Err(Error::Integrity);
+        }
+        temp.persist(destination).map_err(|e| Error::Io(e.error))?;
+        Ok(())
+    }
+
+    fn decode(&self, r: &Range<u64>, body: &[u8]) -> Result<Vec<u8>> {
+        if self.size == 0 {
+            return if body == [0; 8] && blake3::hash(&[]).as_bytes() == &self.root {
+                Ok(Vec::new())
+            } else {
+                Err(Error::Integrity)
+            };
+        }
+        let bytes = tree::decode(self.root, self.size, r.start, r.end, body)
+            .map_err(|_| Error::Integrity)?;
+        let offset = (r.start % tree::GROUP as u64) as usize;
+        bytes
+            .get(offset..offset + (r.end - r.start) as usize)
+            .map(|slice| slice.to_vec())
+            .ok_or(Error::Integrity)
+    }
+
+    fn block(&self, r: Range<u64>, first: bool) -> Result<Vec<u8>> {
+        // Каждая закрытая операция начинается с проверки доступа на узле.
+        let cache = self
+            .client
+            .cache
+            .as_ref()
+            .filter(|_| !(first && self.token.is_some()));
+        let mut key = self.cache_key.clone();
+        let digest = key
+            .update(&r.start.to_le_bytes())
+            .update(&r.end.to_le_bytes())
+            .finalize();
+        let entry = cache.map(|dir| dir.join(digest.to_string()));
+        if let Some(path) = &entry {
+            match fs::File::open(path) {
+                Ok(file) => {
+                    let mut data = Vec::new();
+                    file.take(LIMIT + 1).read_to_end(&mut data)?;
+                    if let Ok(bytes) = self.decode(&r, &data) {
+                        return Ok(bytes);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let header = (!r.is_empty()).then(|| format!("bytes={}-{}", r.start, r.end - 1));
+        let body = self
+            .client
+            .get(&self.path, self.token, header.as_deref(), LIMIT)?;
+        let bytes = self.decode(&r, &body)?;
+        if let (Some(dir), Some(path)) = (cache, entry) {
+            fs::create_dir_all(dir)?;
+            let mut tmp = NamedTempFile::new_in(dir)?;
+            tmp.write_all(&body)?;
+            tmp.persist(path).map_err(|e| Error::Io(e.error))?;
+        }
+        Ok(bytes)
+    }
+}
