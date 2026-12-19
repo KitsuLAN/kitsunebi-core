@@ -32,6 +32,18 @@
 
 ## Проверка
 
+[Пример check_release](examples/check_release.rs) проверяет публичную часть
+[вектора Kitsunebi v1](https://github.com/KitsuLAN/kitsunebi/tree/main/docs/contracts)
+или пакет, полученный в автономном примере узла. Передайте путь к файлу
+и ожидаемого издателя отдельно. Для постоянного вектора из соседнего клона узла
+
+```sh
+cargo run --locked --example check_release -- ../kitsunebi/docs/contracts/v1.json kitsulan:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c
+```
+
+Проверяющий пример читает файл локально. Библиотека по-прежнему не выполняет
+ввод-вывод и собирается без исходников сервера.
+
 ```sh
 cargo test --release
 cargo build --release --target wasm32-unknown-unknown
