@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! C ABI v1. The caller follows the lifetime and aliasing contract in kitsunebi.h.
+mod batch;
 mod snapshots;
 use kitsunebi_core::release::Manifest;
 use kitsunebi_http::{Access, Client, Error};

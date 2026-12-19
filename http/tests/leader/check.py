@@ -2,10 +2,31 @@
 from concurrent.futures import ThreadPoolExecutor
 from os import environ as env
 
-from kitsunebi_http import Access, Client, Code, Error
+from kitsunebi_http import Access, BatchError, Client, Code, Error
 
 ns, read, url = env["KN_NS"], env["KN_READ"], env["KN_URL"]
 with Client(url) as c:
+    token = env["KN_UPLOAD"]
+    assert c.upload_batch(ns, token, []) == c.download_batch(ns, read, []) == ()
+    values = [b"a\0b", b"", b"private"] + [i.to_bytes(2, "big") for i in range(129)]
+    up = c.upload_batch(ns, token, iter(values), max_bytes=1_000_000)
+    assert len(up) == len(values) and all(item.status == 201 for item in up)
+    files = c.download_batch(ns, env["KN_DOWNLOAD"], (item.hash for item in up))
+    assert [item.data for item in files] == values and all(item.ok for item in files)
+    scoped = c.download_batch(ns, read, [up[0].hash, up[2].hash, up[0].hash])
+    assert [item.status for item in scoped] == [200, 403, 200]
+    retry = c.download_batch(ns, env["KN_DOWNLOAD"], [i.hash for i in scoped if not i.ok])
+    assert len(retry) == 1 and retry[0].data == b"private"
+    block = bytes(65536)
+    big = c.upload_batch(ns, token, [block, block + b"x", block], max_bytes=1_000_000)
+    assert [i.status for i in big] == [201, 413, 201]
+    filled = c.download_batch(ns, env["KN_DOWNLOAD"], [big[0].hash] * 34)
+    assert len(filled) == 34 and all(i.data == block for i in filled)
+    try:
+        c.upload_batch(ns, env["KN_TINY"], [b"abc", b"1234"], max_bytes=4)
+        raise AssertionError("Expected HTTP 413")
+    except BatchError as e:
+        assert e.http_status == 413 and len(e.completed) == 1 and e.completed[0].ok
     assert [b.branch for b in c.branches(ns, env["KN_ALL"]).items] == ["draft", "main"]
     assert c.branches(ns, env["KN_ALL"], "draft").items == c.branches(ns, read).items
     try:
@@ -52,4 +73,22 @@ with Client(url) as c:
     tail = c.history(ns, read, "main", page.next)
     assert tail.items == (original,) and tail.next is None
 
-print("Rust, C, C++, Python: snapshot interoperability OK")
+print("Rust, C, C++, Python: snapshots and batches OK")
+
+if env.get("KN_BATCH_BENCH") == "1":
+    from time import perf_counter
+
+    values = [(i.to_bytes(8, "big") + (1).to_bytes(8, "big")) * 16 for i in range(1, 100_001)]
+    with Client(url) as c:
+        start = perf_counter()
+        up = c.upload_batch(ns, token, values, max_bytes=1_000_000)
+        written = perf_counter()
+        assert len(up) == len(values) and all(item.status == 201 for item in up)
+        hashes = [item.hash for item in up]
+        assert len(set(hashes)) == len(values)
+        before = perf_counter()
+        received = c.download_batch(ns, env["KN_DOWNLOAD"], hashes)
+        end = perf_counter()
+        assert len(received) == len(values)
+        assert all(item.status == 200 and item.data == value for item, value in zip(received, values))
+        print(f"100000 objects: upload {written-start:.3f}s, download {end-before:.3f}s")

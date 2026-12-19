@@ -4,8 +4,10 @@ use kitsunebi_core::release::{Manifest, Pointer};
 use std::{io::Read, path::PathBuf, time::Duration};
 use ureq::{Agent, http::Uri};
 
+mod batch;
 mod download;
 mod snapshots;
+pub use batch::{BatchError, BatchItem, BatchResult};
 pub use download::{Access, Blob};
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 

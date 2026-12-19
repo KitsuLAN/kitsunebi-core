@@ -6,7 +6,7 @@ import ctypes as c
 import os
 import threading
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -15,7 +15,7 @@ from typing import Generic, TypeVar
 from . import _abi as abi
 
 __all__ = ["Access", "Blob", "Client", "Code", "Error", "File", "Manifest",
-           "Branch", "Snapshot", "Publication", "Page"]
+           "Branch", "Snapshot", "Publication", "Page", "BatchItem", "BatchError"]
 _Path = str | os.PathLike[str]
 
 
@@ -44,6 +44,23 @@ class Error(Exception):
         self.current = result.sequence if self.code == Code.CONFLICT else None
         detail = self.current if self.current is not None else self.http_status or self.sequence
         super().__init__(self.code.name + (f" {detail}" if detail else ""))
+
+
+@dataclass(frozen=True)
+class BatchItem:
+    hash: bytes
+    status: int
+    data: bytes = field(repr=False)
+
+    @property
+    def ok(self) -> bool:
+        return self.status in (200, 201)
+
+
+class BatchError(Error):
+    def __init__(self, result: abi.Result, completed: tuple[BatchItem, ...]):
+        super().__init__(result)
+        self.completed = completed
 
 
 def _check(result):
@@ -238,6 +255,44 @@ class Client:
         with self._operation() as client:
             _check(fn(client, _text(namespace), _text(passport), *args, c.byref(result)))
         return result
+
+    def _batch(self, fn, namespace, passport, inputs, *extra):
+        with self._operation() as client:
+            handle = abi.Handle()
+            try:
+                result = fn(client, _text(namespace), _text(passport), inputs, len(inputs),
+                            *extra, c.byref(handle))
+                items = []
+                for i in range(self._lib.kn_batch_count(handle)):
+                    row = abi.BatchItem()
+                    _check(self._lib.kn_batch_get(handle, i, c.byref(row)))
+                    data = c.string_at(row.bytes.data, row.bytes.len) if row.bytes.len else b""
+                    items.append(BatchItem(bytes(row.hash.data), row.status, data))
+                if result.code:
+                    raise BatchError(result, tuple(items))
+                return tuple(items)
+            finally:
+                self._lib.kn_batch_free(handle)
+
+    def upload_batch(self, namespace: str, passport: str, data: Iterable[bytes], *,
+                     max_bytes: int = 2**21) -> tuple[BatchItem, ...]:
+        """Pass the per-request byte limit granted by the upload passport."""
+        buffers = tuple(data)
+        if not all(type(buf) is bytes for buf in buffers):
+            raise TypeError("Expected bytes for each upload")
+        inputs = (abi.Bytes * len(buffers))()
+        for i, buf in enumerate(buffers):
+            # buffers owns the original byte strings until the native call returns.
+            inputs[i] = abi.Bytes(c.cast(c.c_char_p(buf), c.c_void_p), len(buf))
+        return self._batch(self._lib.kn_upload_batch, namespace, passport, inputs,
+                           _uint(max_bytes, c.c_size_t(-1).value))
+
+    def download_batch(self, namespace: str, passport: str,
+                       hashes: Iterable[bytes]) -> tuple[BatchItem, ...]:
+        """Read full objects, preserving the order and duplicates in hashes."""
+        roots = [_hash(h) for h in hashes]
+        return self._batch(self._lib.kn_download_batch, namespace, passport,
+                           (abi.Hash * len(roots))(*roots))
 
     def upload(self, namespace: str, passport: str, data: bytes) -> bytes:
         if not isinstance(data, bytes):

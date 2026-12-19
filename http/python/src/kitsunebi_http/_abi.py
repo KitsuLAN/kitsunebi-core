@@ -16,6 +16,14 @@ class Hash(c.Structure):
     _fields_ = [("data", c.c_uint8 * 32)]
 
 
+class Bytes(c.Structure):
+    _fields_ = [("data", c.c_void_p), ("len", c.c_size_t)]
+
+
+class BatchItem(c.Structure):
+    _fields_ = [("hash", Hash), ("status", c.c_uint16), ("bytes", Bytes)]
+
+
 class Blob(c.Structure):
     _fields_ = [("root", Hash), ("size", c.c_uint64)]
 
@@ -104,4 +112,11 @@ def load(path):
     bind("history", Result, *auth, text, c.c_uint64, c.POINTER(HistoryPage))
     bind("publish", Result, *auth, text, c.c_uint64, text, c.POINTER(Hash),
          c.c_uint64, c.POINTER(Publication))
+    if not hasattr(lib, "kn_upload_batch"):
+        raise RuntimeError("Rebuild kitsunebi-http-ffi with batch support (0.3.0+)")
+    bind("upload_batch", Result, *auth, c.POINTER(Bytes), c.c_size_t, c.c_size_t, out)
+    bind("download_batch", Result, *auth, c.POINTER(Hash), c.c_size_t, out)
+    bind("batch_count", c.c_size_t, Handle)
+    bind("batch_get", Result, Handle, c.c_size_t, c.POINTER(BatchItem))
+    bind("batch_free", None, Handle)
     return lib

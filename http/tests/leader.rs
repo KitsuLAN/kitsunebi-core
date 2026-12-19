@@ -10,7 +10,20 @@ fn initialise() {
     let c = Client::new(&env("KN_URL")).unwrap();
     let ns = &env("KN_NS");
     let upload = &env("KN_UPLOAD");
-    c.upload(ns, upload, b"a\0b").unwrap();
+    let values: &[&[u8]] = &[b"a\0b", b"", b"private"];
+    let receipts = c.upload_batch(ns, upload, values, 1_000_000).unwrap();
+    assert!(receipts.iter().all(|i| i.status == 201));
+    let hashes: Vec<_> = receipts.iter().map(|i| i.hash).collect();
+    let files = c.download_batch(ns, &env("KN_DOWNLOAD"), &hashes).unwrap();
+    for (item, expected) in files.iter().zip(values) {
+        assert!(item.ok());
+        assert_eq!(item.data, *expected);
+    }
+    let partial = c
+        .upload_batch(ns, &env("KN_TINY"), &[b"abc", b"1234"], 4)
+        .unwrap_err();
+    assert!(matches!(partial.source, Error::Status(413)));
+    assert_eq!(partial.completed.len(), 1);
     let root = c.upload(ns, upload, env("KN_FIRST").as_bytes()).unwrap();
     let target = Target::Manifest(root);
     let p = c

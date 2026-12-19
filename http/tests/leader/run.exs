@@ -43,6 +43,8 @@ env = [
   {"KN_NS", ns},
   {"KN_ISSUER", issuer},
   {"KN_UPLOAD", sign.("cas:upload", %{"max_bytes" => 1_000_000})},
+  {"KN_DOWNLOAD", sign.("cas:download", %{"resource" => "*"})},
+  {"KN_TINY", sign.("cas:upload", %{"max_bytes" => 3})},
   {"KN_READ", sign.("snapshot:read", %{"branch" => "main"})},
   {"KN_ALL", sign.("snapshot:read", %{"branch" => "*"})},
   {"KN_FIRST", first},

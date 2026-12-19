@@ -66,7 +66,37 @@ struct Publication { Snapshot snapshot; bool replayed; };
 template<class T, class Cursor>
 struct Page { std::vector<T> items; std::optional<Cursor> next; };
 
+struct BatchItem {
+    kn_hash hash;
+    uint16_t status;
+    std::vector<uint8_t> data;
+    bool ok() const noexcept { return status == 200 || status == 201; }
+};
+
+class BatchError : public Error {
+public:
+    std::vector<BatchItem> completed;
+    BatchError(kn_result result, std::vector<BatchItem> items)
+        : Error(result), completed(std::move(items)) {}
+};
+
 class Client {
+    static std::vector<BatchItem> unpack_batch(kn_result result, kn_batch* raw) {
+        std::unique_ptr<kn_batch, decltype(&kn_batch_free)> handle(raw, kn_batch_free);
+        std::vector<BatchItem> items;
+        const auto count = kn_batch_count(raw);
+        items.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            kn_batch_item item{};
+            detail::check(kn_batch_get(raw, i, &item));
+            items.push_back({item.hash, item.status, {}});
+            if (item.bytes.len)
+                items.back().data.assign(item.bytes.data, item.bytes.data + item.bytes.len);
+        }
+        if (result.code != KN_OK) throw BatchError(result, std::move(items));
+        return items;
+    }
+
     static Snapshot copy(const kn_snapshot& s) {
         return {s.branch, std::string(s.author, s.author_len), s.manifest, s.revision,
                 s.created_at, s.restored_from ? std::optional<uint64_t>(s.restored_from) : std::nullopt};
@@ -127,6 +157,26 @@ public:
         kn_client* raw = nullptr;
         detail::check(kn_client_new(detail::text(base), cache.empty() ? nullptr : detail::text(cache), &raw));
         client_.reset(raw);
+    }
+
+    std::vector<BatchItem> upload_batch(const std::string& ns, const std::string& passport,
+                                        const std::vector<std::vector<uint8_t>>& data,
+                                        size_t max_bytes = 2097152) const {
+        std::vector<kn_bytes> inputs;
+        inputs.reserve(data.size());
+        for (const auto& buf : data) inputs.push_back({buf.data(), buf.size()});
+        kn_batch* raw = nullptr;
+        const auto result = kn_upload_batch(client_.get(), detail::text(ns), detail::text(passport),
+                                            inputs.data(), inputs.size(), max_bytes, &raw);
+        return unpack_batch(result, raw);
+    }
+
+    std::vector<BatchItem> download_batch(const std::string& ns, const std::string& passport,
+                                          const std::vector<kn_hash>& hashes) const {
+        kn_batch* raw = nullptr;
+        const auto result = kn_download_batch(client_.get(), detail::text(ns), detail::text(passport),
+                                              hashes.data(), hashes.size(), &raw);
+        return unpack_batch(result, raw);
     }
 
     kn_hash upload(const std::string& ns, const std::string& passport,

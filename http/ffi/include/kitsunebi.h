@@ -35,9 +35,9 @@ typedef struct { const char *issuer, *owner, *ns, *scope, *passport; } kn_access
 typedef int32_t (*kn_progress)(void *context, uint64_t done, uint64_t total);
 
 /* Synchronous. Input strings are NUL-terminated UTF-8, borrowed for the call.
-   Outputs must be writable and must not overlap inputs. On failure handles
+   Outputs must be writable and must not overlap inputs. Except for batches, on failure handles
    are set to NULL. Release each handle once, after all calls using it return.
-   Passing NULL to either free function is allowed. */
+   Passing NULL to any free function is allowed. */
 kn_result kn_client_new(const char *base, const char *cache_or_null, kn_client **out);
 void kn_client_free(kn_client *);
 kn_result kn_release(const kn_client *, const char *issuer, const char *ns,
@@ -89,6 +89,23 @@ kn_result kn_history(const kn_client *, const char *ns, const char *passport,
 kn_result kn_publish(const kn_client *, const char *ns, const char *passport,
                      const char *branch, uint64_t expected, const char *operation,
                      const kn_hash *root, uint64_t restore, kn_publication *out);
+
+/* KNB1. Input arrays are borrowed for the call, NULL only for zero length.
+   Each upload buffer must be readable for len bytes. max_bytes is the
+   passport budget per request. Output is NULL for zero completed items.
+   IMPORTANT: on error *out may still own the completed prefix. Inspect and
+   free it even on failure. Item bytes are borrowed until kn_batch_free.
+   A 200 download may have zero bytes. 201 is a successful upload. */
+typedef struct kn_batch kn_batch;
+typedef struct { const uint8_t *data; size_t len; } kn_bytes;
+typedef struct { kn_hash hash; uint16_t status; kn_bytes bytes; } kn_batch_item;
+kn_result kn_upload_batch(const kn_client *, const char *ns, const char *passport,
+                          const kn_bytes *items, size_t count, size_t max_bytes, kn_batch **out);
+kn_result kn_download_batch(const kn_client *, const char *ns, const char *passport,
+                            const kn_hash *hashes, size_t count, kn_batch **out);
+size_t kn_batch_count(const kn_batch *); /* NULL yields 0 */
+kn_result kn_batch_get(const kn_batch *, size_t index, kn_batch_item *out);
+void kn_batch_free(kn_batch *); /* NULL allowed */
 #ifdef __cplusplus
 }
 #endif
