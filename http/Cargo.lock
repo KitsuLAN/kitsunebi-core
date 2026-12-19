@@ -301,6 +301,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitsunebi-http-ffi"
+version = "0.1.0"
+dependencies = [
+ "kitsunebi-core",
+ "kitsunebi-http",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

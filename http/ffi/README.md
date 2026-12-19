@@ -1,0 +1,86 @@
+# Kitsunebi HTTP для C11 и C++17
+
+[Заголовок C](include/kitsunebi.h) определяет ABI v1. [Обёртка C++17](include/kitsunebi.hpp)
+использует тот же ABI и требует поддержки исключений. Вызовы синхронные.
+Для интерфейса Pagucha запускайте их в рабочем потоке.
+
+## Сборка
+
+Из каталога `http` выполните
+
+```sh
+cargo build --release --locked -p kitsunebi-http-ffi
+cargo test --locked --workspace
+sh ffi/tests/run.sh
+```
+
+Библиотеки Rust `cdylib` и `staticlib` находятся в `target/release` либо в настроенном
+каталоге Cargo. Для теста нужны C11, C++17, Python 3 и локальные сокеты.
+Сценарий компилирует [C](tests/client.c) и [C++](tests/client.cpp) с динамической
+библиотекой и проверяет их на контрольном примере v1 через HTTP на loopback.
+Python используется только при проверке.
+
+Пример подключения в CMake для локальной сборки macOS или Linux, где
+`KN_HTTP_DIR` указывает на абсолютный путь к каталогу `http`
+
+```cmake
+add_library(Kitsunebi::http SHARED IMPORTED)
+set_target_properties(Kitsunebi::http PROPERTIES
+    IMPORTED_LOCATION "${KN_HTTP_DIR}/target/release/${CMAKE_SHARED_LIBRARY_PREFIX}kitsunebi_http_ffi${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    INTERFACE_INCLUDE_DIRECTORIES "${KN_HTTP_DIR}/ffi/include")
+target_compile_features(my_app PRIVATE cxx_std_17)
+target_link_libraries(my_app PRIVATE Kitsunebi::http)
+```
+
+При поставке приложения включите динамическую библиотеку в пакет и настройте
+путь загрузки для целевой ОС. Для статической линковки получите системные
+зависимости через `cargo rustc --release --locked -p kitsunebi-http-ffi -- --print native-static-libs`.
+
+## Пример C++
+
+```cpp
+#include <kitsunebi.hpp>
+#include <atomic>
+
+void fetch(const std::string& base, const std::string& issuer,
+           const std::string& destination, uint64_t minimum,
+           const std::atomic<bool>& cancelled) {
+    kitsunebi::Client client(base);
+    auto release = client.release(issuer, "pagucha:demo", "demo", minimum);
+    for (const auto& file : release.files) {
+        if (file.path != "demo.txt") continue;
+        client.download(file.blob, destination, [&](uint64_t, uint64_t) {
+            return !cancelled.load();
+        });
+        return;
+    }
+    throw std::runtime_error("demo.txt missing");
+}
+```
+
+Храните максимальный принятый номер для тройки издатель, пространство и имя.
+Номер успешного ответа доступен в `Manifest::sequence`, номер отзыва в
+`Error::result.sequence` при `KN_WITHDRAWN`. Передавайте это значение как
+minimum при следующей проверке. Для вложенных манифестов используйте
+`client.manifest(hash)` с адресом из `includes`. Приложение ограничивает
+глубину и исключает циклы. Путь назначения задавайте самостоятельно.
+
+## Память и ошибки
+
+- Перед первым вызовом C сравните `kn_abi_version()` и `KN_ABI_VERSION`.
+  Для каждой операции проверяйте `kn_result.code`. Код HTTP доступен в
+  `http_status` при `KN_HTTP`. В C++ поля сохранены в `kitsunebi::Error::result`.
+- C передаёт строки UTF-8 с завершающим нулём. Память входов должна оставаться
+  доступной весь вызов. Представления `kn_text` принадлежат манифесту и задаются
+  указателем и длиной в байтах. Скопируйте нужные данные до `kn_manifest_free`.
+  `kn_blob` и `kn_hash` копируются по значению. Клиент освободите через
+  `kn_client_free`. В C++ клиент допускает перемещение, манифест владеет копиями.
+- `kn_read` заполняет буфер вызывающей стороны длиной до 1 МиБ.
+  `kn_download` вызывает функцию прогресса на том же потоке между запросами.
+  Ноль отменяет загрузку с `KN_CANCELLED`. Обёртка повторно выбрасывает
+  исключение обработчика после возврата из Rust. В C запрещены выход через
+  longjmp и освобождение активного клиента из обработчика.
+- Для закрытого файла передайте `kn_access` или `kitsunebi::Access`.
+  Нулевой указатель означает публичный доступ. Не сохраняйте паспорт в логах.
+  Дисковый кеш включается вторым аргументом клиента. Учитывайте
+  [изоляцию кеша, проверку прав и ограничения HTTP](../README.md).

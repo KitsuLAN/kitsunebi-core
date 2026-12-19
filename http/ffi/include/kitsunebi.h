@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#ifndef KITSUNEBI_HTTP_H
+#define KITSUNEBI_HTTP_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KN_ABI_VERSION 1
+#define KN_MAX_READ 1048576u
+uint32_t kn_abi_version(void);
+
+typedef struct kn_client kn_client;
+typedef struct kn_manifest kn_manifest;
+enum {
+    KN_OK = 0, KN_INVALID = 1, KN_TRANSPORT = 2, KN_HTTP = 3, KN_LIMIT = 4,
+    KN_INTEGRITY = 5, KN_NO_RELEASE = 6, KN_WITHDRAWN = 7, KN_STALE = 8,
+    KN_CANCELLED = 9, KN_IO = 10, KN_PANIC = 11
+};
+/* http_status for KN_HTTP, sequence for KN_WITHDRAWN. Other fields zero. */
+typedef struct { uint32_t code, http_status; uint64_t sequence; } kn_result;
+typedef struct { uint8_t bytes[32]; } kn_hash;
+typedef struct { kn_hash root; uint64_t size; } kn_blob;
+typedef struct { const char *data; size_t len; } kn_text;
+typedef struct {
+    kn_text name, version, notes;
+    uint64_t sequence; /* zero for a manifest requested by hash */
+    size_t files, includes;
+    kn_hash root;
+} kn_info;
+typedef struct { kn_text path; kn_blob blob; } kn_file;
+typedef struct { const char *issuer, *owner, *ns, *scope, *passport; } kn_access;
+typedef int32_t (*kn_progress)(void *context, uint64_t done, uint64_t total);
+
+/* Synchronous. Input strings are NUL-terminated UTF-8, borrowed for the call.
+   Outputs must be writable and must not overlap inputs. On failure handles
+   are set to NULL. Release each handle once, after all calls using it return.
+   Passing NULL to either free function is allowed. */
+kn_result kn_client_new(const char *base, const char *cache_or_null, kn_client **out);
+void kn_client_free(kn_client *);
+kn_result kn_release(const kn_client *, const char *issuer, const char *ns,
+                     const char *name, uint64_t minimum, kn_manifest **out);
+kn_result kn_manifest_get(const kn_client *, const kn_hash *, kn_manifest **out);
+void kn_manifest_free(kn_manifest *);
+/* kn_text views are valid until kn_manifest_free, not NUL-terminated.
+   Indices are zero-based. Only use value outputs after KN_OK. */
+kn_result kn_manifest_info(const kn_manifest *, kn_info *out);
+kn_result kn_manifest_file(const kn_manifest *, size_t index, kn_file *out);
+kn_result kn_manifest_include(const kn_manifest *, size_t index, kn_hash *out);
+
+/* NULL access selects public data. Read exactly len bytes (<= KN_MAX_READ).
+   The caller owns dst; NULL is valid for len == 0. */
+kn_result kn_read(const kn_client *, const kn_blob *, const kn_access *access,
+                  uint64_t offset, uint8_t *dst, size_t len);
+/* Optional callback runs on the calling thread. Return 0 to cancel.
+   Never throw or longjmp across this boundary. */
+kn_result kn_download(const kn_client *, const kn_blob *, const kn_access *access,
+                      const char *destination, kn_progress progress, void *context);
+#ifdef __cplusplus
+}
+#endif
+#endif

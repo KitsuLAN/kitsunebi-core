@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include "kitsunebi.hpp"
+#include <cassert>
+#include <fstream>
+#include <cstdlib>
+#include <type_traits>
+using namespace kitsunebi;
+
+int main(int argc, char **argv) {
+    static_assert(!std::is_copy_constructible_v<Client>);
+    assert(argc == 5);
+    Client original(argv[1]);
+    Client client(std::move(original));
+    if (std::string(argv[3]) == "private") {
+        const char* token = std::getenv("KN_TEST_TICKET");
+        assert(token);
+        Access access{argv[2], "1", "pagucha:demo", "demo.txt", token};
+        kn_blob blob{};
+        blob.size = 13;
+        const std::string hex(argv[4]);
+        assert(hex.size() == 64);
+        for (size_t i = 0; i < 32; ++i)
+            blob.root.bytes[i] = static_cast<uint8_t>(std::stoul(hex.substr(2*i, 2), nullptr, 16));
+        auto bytes = client.read(blob, 0, 13, &access);
+        assert(std::string(bytes.begin(), bytes.end()) == "Kitsunebi v1\n");
+        return 0;
+    }
+    try {
+        auto release = client.release(argv[2], "pagucha:demo", "demo", 1);
+        assert(std::string(argv[3]) == "live");
+        auto doc = client.manifest(release.root);
+        assert(release.sequence == 1 && doc.sequence == 0);
+        assert(doc.files.at(0).path == "demo.txt");
+        auto blob = doc.files.at(0).blob;
+        auto bytes = client.read(blob, 1, 4);
+        assert(std::string(bytes.begin(), bytes.end()) == "itsu");
+        std::ofstream(argv[4]) << "old";
+        try {
+            client.download(blob, argv[4], [](auto done, auto) { return done == 0; });
+            assert(false);
+        } catch (const Error& e) { assert(e.result.code == KN_CANCELLED); }
+        struct Stop {};
+        try {
+            client.download(blob, argv[4], [](auto, auto) -> bool { throw Stop{}; });
+            assert(false);
+        } catch (const Stop&) {}
+        std::string old;
+        std::ifstream(argv[4]) >> old;
+        assert(old == "old");
+        client.download(blob, argv[4]);
+        try {
+            client.download(blob, std::string("abc\0xyz", 7));
+            assert(false);
+        } catch (const Error& e) { assert(e.result.code == KN_INVALID); }
+        Access invalid{"issuer", "owner", "pagucha:demo", "scope", "bad"};
+        try {
+            client.read(blob, 0, 4, &invalid);
+            assert(false);
+        } catch (const Error& e) {
+            assert(e.result.code == KN_HTTP && e.result.http_status == 401);
+        }
+    } catch (const Error& e) {
+        assert(std::string(argv[3]) == "withdrawn");
+        assert(e.result.code == KN_WITHDRAWN && e.result.sequence == 2);
+    }
+}

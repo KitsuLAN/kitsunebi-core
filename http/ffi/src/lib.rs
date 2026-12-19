@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! C ABI v1. The caller follows the lifetime and aliasing contract in kitsunebi.h.
+use kitsunebi_core::release::Manifest;
+use kitsunebi_http::{Access, Client, Error};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    ptr,
+};
+
+#[repr(C)]
+struct Status {
+    code: u32,
+    http_status: u32,
+    sequence: u64,
+}
+
+fn run(f: impl FnOnce() -> Result<(), Error>) -> Status {
+    let mut status = Status {
+        code: 0,
+        http_status: 0,
+        sequence: 0,
+    };
+    status.code = match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => match err {
+            Error::Invalid => 1,
+            Error::Transport => 2,
+            Error::Status(s) => {
+                status.http_status = s.into();
+                3
+            }
+            Error::Limit => 4,
+            Error::Integrity => 5,
+            Error::NoRelease => 6,
+            Error::Withdrawn(n) => {
+                status.sequence = n;
+                7
+            }
+            Error::Stale => 8,
+            Error::Cancelled => 9,
+            Error::Io(_) => 10,
+        },
+        Err(_) => 11,
+    };
+    status
+}
+
+struct Document {
+    manifest: Manifest,
+    seq: u64,
+    root: Hash,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Hash {
+    bytes: [u8; 32],
+}
+#[repr(C)]
+struct Blob {
+    root: Hash,
+    size: u64,
+}
+#[repr(C)]
+struct Text {
+    data: *const c_char,
+    len: usize,
+}
+impl From<&String> for Text {
+    fn from(s: &String) -> Self {
+        Self {
+            data: s.as_ptr().cast(),
+            len: s.len(),
+        }
+    }
+}
+#[repr(C)]
+struct Info {
+    name: Text,
+    version: Text,
+    notes: Text,
+    sequence: u64,
+    files: usize,
+    includes: usize,
+    root: Hash,
+}
+#[repr(C)]
+struct File {
+    path: Text,
+    blob: Blob,
+}
+#[repr(C)]
+struct Credentials {
+    issuer: *const c_char,
+    owner: *const c_char,
+    ns: *const c_char,
+    scope: *const c_char,
+    passport: *const c_char,
+}
+type Progress = extern "C" fn(*mut c_void, u64, u64) -> i32;
+
+// Only used for input pointers borrowed for the duration of a native call.
+unsafe fn string<'a>(p: *const c_char) -> Result<&'a str, Error> {
+    if p.is_null() {
+        return Err(Error::Invalid);
+    }
+    unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .map_err(|_| Error::Invalid)
+}
+
+unsafe fn access(c: Option<&Credentials>) -> Result<Access<'_>, Error> {
+    let Some(c) = c else {
+        return Ok(Access::Public);
+    };
+    // SAFETY: all five fields are borrowed C strings under the kn_access contract.
+    unsafe {
+        Ok(Access::Private {
+            issuer: string(c.issuer)?,
+            owner: string(c.owner)?,
+            namespace: string(c.ns)?,
+            scope: string(c.scope)?,
+            passport: string(c.passport)?,
+        })
+    }
+}
+
+// A nullable C output may point to uninitialized storage.
+type Out<'a, T> = Option<&'a mut std::mem::MaybeUninit<T>>;
+fn output<T>(out: Out<'_, T>, f: impl FnOnce() -> Result<T, Error>) -> Status {
+    run(|| {
+        out.ok_or(Error::Invalid)?.write(f()?);
+        Ok(())
+    })
+}
+fn handle<T>(out: Out<'_, *mut T>, f: impl FnOnce() -> Result<T, Error>) -> Status {
+    run(|| {
+        let slot = out.ok_or(Error::Invalid)?;
+        slot.write(ptr::null_mut());
+        slot.write(Box::into_raw(Box::new(f()?)));
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_abi_version() -> u32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_new(
+    base: *const c_char,
+    cache: *const c_char,
+    out: Out<'_, *mut Client>,
+) -> Status {
+    handle(out, || {
+        let client = Client::new(unsafe { string(base)? })?;
+        if cache.is_null() {
+            return Ok(client);
+        }
+        let dir = unsafe { string(cache)? };
+        if dir.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Ok(client.with_cache(dir))
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_free(p: *mut Client) {
+    if !p.is_null() {
+        let _ = run(|| {
+            drop(unsafe { Box::from_raw(p) });
+            Ok(())
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_manifest_free(p: *mut Document) {
+    if !p.is_null() {
+        let _ = run(|| {
+            drop(unsafe { Box::from_raw(p) });
+            Ok(())
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_release(
+    client: Option<&Client>,
+    issuer: *const c_char,
+    ns: *const c_char,
+    name: *const c_char,
+    minimum: u64,
+    out: Out<'_, *mut Document>,
+) -> Status {
+    handle(out, || {
+        let client = client.ok_or(Error::Invalid)?;
+        let (p, manifest) =
+            unsafe { client.release(string(issuer)?, string(ns)?, string(name)?, minimum)? };
+        Ok(Document {
+            manifest,
+            seq: p.seq,
+            root: Hash {
+                bytes: p.manifest.ok_or(Error::Integrity)?,
+            },
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_manifest_get(
+    client: Option<&Client>,
+    root: Option<&Hash>,
+    out: Out<'_, *mut Document>,
+) -> Status {
+    handle(out, || {
+        let root = *root.ok_or(Error::Invalid)?;
+        Ok(Document {
+            manifest: client.ok_or(Error::Invalid)?.manifest(root.bytes)?,
+            seq: 0,
+            root,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_manifest_info(doc: Option<&Document>, out: Out<'_, Info>) -> Status {
+    output(out, || {
+        let doc = doc.ok_or(Error::Invalid)?;
+        let m = &doc.manifest;
+        Ok(Info {
+            name: (&m.name).into(),
+            version: (&m.version).into(),
+            notes: (&m.notes).into(),
+            sequence: doc.seq,
+            files: m.files.len(),
+            includes: m.includes.len(),
+            root: doc.root,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_manifest_file(doc: Option<&Document>, index: usize, out: Out<'_, File>) -> Status {
+    output(out, || {
+        let f = doc
+            .ok_or(Error::Invalid)?
+            .manifest
+            .files
+            .get(index)
+            .ok_or(Error::Invalid)?;
+        Ok(File {
+            path: (&f.path).into(),
+            blob: Blob {
+                root: Hash { bytes: f.blake3 },
+                size: f.size,
+            },
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_manifest_include(
+    doc: Option<&Document>,
+    index: usize,
+    out: Out<'_, Hash>,
+) -> Status {
+    output(out, || {
+        let bytes = *doc
+            .ok_or(Error::Invalid)?
+            .manifest
+            .includes
+            .get(index)
+            .ok_or(Error::Invalid)?;
+        Ok(Hash { bytes })
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_read(
+    client: Option<&Client>,
+    blob: Option<&Blob>,
+    credentials: Option<&Credentials>,
+    offset: u64,
+    dst: *mut u8,
+    len: usize,
+) -> Status {
+    run(|| {
+        if len > 0 && dst.is_null() {
+            return Err(Error::Invalid);
+        }
+        let b = blob.ok_or(Error::Invalid)?;
+        let end = offset.checked_add(len as u64).ok_or(Error::Invalid)?;
+        let bytes = client
+            .ok_or(Error::Invalid)?
+            .blob(b.root.bytes, b.size, unsafe { access(credentials)? })?
+            .read(offset..end)?;
+        if len != bytes.len() {
+            return Err(Error::Integrity);
+        }
+        // SAFETY: destination has len writable bytes and cannot overlap the new Vec.
+        if len > 0 {
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len) };
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_download(
+    client: Option<&Client>,
+    blob: Option<&Blob>,
+    credentials: Option<&Credentials>,
+    destination: *const c_char,
+    cb: Option<Progress>,
+    context: *mut c_void,
+) -> Status {
+    run(|| {
+        let dest = unsafe { string(destination)? };
+        if dest.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let b = blob.ok_or(Error::Invalid)?;
+        client
+            .ok_or(Error::Invalid)?
+            .blob(b.root.bytes, b.size, unsafe { access(credentials)? })?
+            .download(Path::new(dest), |done, total| {
+                cb.is_none_or(|f| f(context, done, total) != 0)
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::MaybeUninit;
+
+    #[test]
+    fn included_manifest_and_embedded_nul() {
+        let json = format!(
+            r#"{{"format":"kitsunebi-release/1","name":"test","version":"1","notes":"a\u0000b","files":[],"includes":["{}"]}}"#,
+            "ab".repeat(32)
+        );
+        let doc = Document {
+            manifest: Manifest::parse(json.as_bytes()).unwrap(),
+            seq: 0,
+            root: Hash { bytes: [0; 32] },
+        };
+        let mut info = MaybeUninit::uninit();
+        assert_eq!(kn_manifest_info(Some(&doc), Some(&mut info)).code, 0);
+        // SAFETY: KN_OK initialized both output structures.
+        let info = unsafe { info.assume_init() };
+        assert_eq!((info.notes.len, info.includes), (3, 1));
+        let mut hash = MaybeUninit::uninit();
+        assert_eq!(kn_manifest_include(Some(&doc), 0, Some(&mut hash)).code, 0);
+        assert_eq!(unsafe { hash.assume_init() }.bytes, [0xab; 32]);
+    }
+
+    #[test]
+    fn panic_and_invalid_input_leave_no_handle() {
+        let mut slot = MaybeUninit::uninit();
+        let status = handle::<Client>(Some(&mut slot), || panic!("test"));
+        assert_eq!(status.code, 11);
+        // SAFETY: handle clears the slot before calling the closure.
+        assert!(unsafe { slot.assume_init() }.is_null());
+        let invalid = [0xffu8, 0];
+        let status =
+            unsafe { kn_client_new(invalid.as_ptr().cast(), ptr::null(), Some(&mut slot)) };
+        assert_eq!(status.code, 1);
+        assert!(unsafe { slot.assume_init() }.is_null());
+    }
+}
