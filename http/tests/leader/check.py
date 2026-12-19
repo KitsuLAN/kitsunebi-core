@@ -34,6 +34,24 @@ with Client(url) as c:
         raise AssertionError("Wrong branch accepted")
     except Error as e:
         assert e.http_status == 403
+    with c.subscribe(ns, read, "draft", after=2) as stream:
+        try:
+            stream.poll(3000)
+            raise AssertionError("Wrong scope")
+        except Error as e:
+            assert e.http_status == 403
+        stream.renew(env["KN_ALL"])
+        event = stream.poll(3000)
+        assert event.reset and event.revision == 1 and stream.cursor == 2
+        assert stream.poll(0) == event
+        stream.ack(1)
+        assert stream.cursor == 1
+    with c.subscribe(ns, read, "main", after=0) as stream:
+        for i in [1, 2]:
+            event = stream.poll(3000)
+            assert not event.reset and event.snapshot == c.snapshot(ns, read, "main", i)
+            stream.ack(event.revision)
+        assert stream.poll(10) is None
     original = c.snapshot(ns, read, "main", 1)
     assert original.author == "автор"
     doc = c.private_manifest(ns, read, original.manifest)
@@ -73,7 +91,7 @@ with Client(url) as c:
     tail = c.history(ns, read, "main", page.next)
     assert tail.items == (original,) and tail.next is None
 
-print("Rust, C, C++, Python: snapshots and batches OK")
+print("Rust, C, C++, Python: snapshots, batches and SSE OK")
 
 if env.get("KN_BATCH_BENCH") == "1":
     from time import perf_counter

@@ -32,6 +32,14 @@ fn initialise() {
     assert!(!p.replayed);
     assert_eq!(p.snapshot.revision, 1);
     let read = &env("KN_READ");
+    let mut sub = c.subscribe(ns, read, "main", Some(0)).unwrap();
+    let item = sub
+        .poll(std::time::Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.snapshot.as_ref(), Some(&p.snapshot));
+    sub.ack(1).unwrap();
+    assert_eq!(sub.cursor(), Some(1));
     assert_eq!(c.snapshot(ns, read, "main", None).unwrap(), p.snapshot);
     assert_eq!(
         c.history(ns, read, "main", None).unwrap().items,

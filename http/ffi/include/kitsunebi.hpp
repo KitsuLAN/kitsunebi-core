@@ -80,7 +80,46 @@ public:
         : Error(result), completed(std::move(items)) {}
 };
 
+namespace detail {
+inline Snapshot copy(const kn_snapshot& s) {
+        return {s.branch, std::string(s.author, s.author_len), s.manifest, s.revision,
+                s.created_at, s.restored_from ? std::optional<uint64_t>(s.restored_from) : std::nullopt};
+    }
+} // namespace detail
+
+struct SnapshotEvent {
+    bool reset;
+    std::optional<Snapshot> snapshot;
+    uint64_t revision() const { return snapshot ? snapshot->revision : 0; }
+};
+
+class Subscription {
+    friend class Client;
+    std::unique_ptr<kn_subscription, decltype(&kn_subscription_free)> stream_;
+    explicit Subscription(kn_subscription* p) : stream_(p, kn_subscription_free) {}
+public:
+    std::optional<SnapshotEvent> poll(uint32_t timeout_ms) {
+        kn_event e{};
+        detail::check(kn_subscription_poll(stream_.get(), timeout_ms, &e));
+        if (e.kind == KN_EVENT_TIMEOUT) return std::nullopt;
+        SnapshotEvent event{e.kind == KN_EVENT_RESET, std::nullopt};
+        if (e.snapshot.revision) event.snapshot = detail::copy(e.snapshot);
+        return event;
+    }
+    void ack(uint64_t revision) { detail::check(kn_subscription_ack(stream_.get(), revision)); }
+    void renew(const std::string& passport) {
+        detail::check(kn_subscription_renew(stream_.get(), detail::text(passport)));
+    }
+    std::optional<uint64_t> cursor() const {
+        uint64_t n;
+        detail::check(kn_subscription_cursor(stream_.get(), &n));
+        return n == KN_HEAD ? std::nullopt : std::optional<uint64_t>(n);
+    }
+    void close() { stream_.reset(); }
+};
+
 class Client {
+
     static std::vector<BatchItem> unpack_batch(kn_result result, kn_batch* raw) {
         std::unique_ptr<kn_batch, decltype(&kn_batch_free)> handle(raw, kn_batch_free);
         std::vector<BatchItem> items;
@@ -97,17 +136,12 @@ class Client {
         return items;
     }
 
-    static Snapshot copy(const kn_snapshot& s) {
-        return {s.branch, std::string(s.author, s.author_len), s.manifest, s.revision,
-                s.created_at, s.restored_from ? std::optional<uint64_t>(s.restored_from) : std::nullopt};
-    }
-
     Publication write(const std::string& ns, const std::string& passport, const std::string& branch,
                       uint64_t expected, const std::string& operation, const kn_hash* root, uint64_t rev) const {
         kn_publication p{};
         detail::check(kn_publish(client_.get(), detail::text(ns), detail::text(passport),
                                  detail::text(branch), expected, detail::text(operation), root, rev, &p));
-        return {copy(p.snapshot), p.replayed != 0};
+        return {detail::copy(p.snapshot), p.replayed != 0};
     }
 
     std::unique_ptr<kn_client, decltype(&kn_client_free)> client_{nullptr, kn_client_free};
@@ -205,13 +239,22 @@ public:
         return result;
     }
 
+    Subscription subscribe(const std::string& ns, const std::string& passport, const std::string& branch,
+                           std::optional<uint64_t> after = std::nullopt) const {
+        if (after == KN_HEAD) throw Error({KN_INVALID, 0, 0});
+        kn_subscription* stream = nullptr;
+        detail::check(kn_subscribe(client_.get(), detail::text(ns), detail::text(passport),
+                                   detail::text(branch), after.value_or(KN_HEAD), &stream));
+        return Subscription(stream);
+    }
+
     Snapshot snapshot(const std::string& ns, const std::string& passport, const std::string& branch,
                       std::optional<uint64_t> revision = {}) const {
         if (revision == 0) throw Error({KN_INVALID, 0, 0});
         kn_snapshot s{};
         detail::check(kn_snapshot_get(client_.get(), detail::text(ns), detail::text(passport),
                                       detail::text(branch), revision.value_or(0), &s));
-        return copy(s);
+        return detail::copy(s);
     }
 
     Page<Snapshot, uint64_t> history(const std::string& ns, const std::string& passport,
@@ -221,7 +264,7 @@ public:
         detail::check(kn_history(client_.get(), detail::text(ns), detail::text(passport),
                                  detail::text(branch), before.value_or(0), &page));
         Page<Snapshot, uint64_t> result;
-        for (size_t i = 0; i < page.count; ++i) result.items.push_back(copy(page.items[i]));
+        for (size_t i = 0; i < page.count; ++i) result.items.push_back(detail::copy(page.items[i]));
         if (page.next) result.next = page.next;
         return result;
     }

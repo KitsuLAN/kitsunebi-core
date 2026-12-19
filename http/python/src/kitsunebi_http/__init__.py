@@ -15,7 +15,7 @@ from typing import Generic, TypeVar
 from . import _abi as abi
 
 __all__ = ["Access", "Blob", "Client", "Code", "Error", "File", "Manifest",
-           "Branch", "Snapshot", "Publication", "Page", "BatchItem", "BatchError"]
+           "Branch", "Snapshot", "SnapshotEvent", "Subscription", "Publication", "Page", "BatchItem", "BatchError"]
 _Path = str | os.PathLike[str]
 
 
@@ -187,27 +187,13 @@ def _revision(n):
     return n
 
 
-class Client:
-    """One synchronous operation per client. Use a context manager for cleanup."""
-
-    def __init__(self, base: str, *, cache: _Path | None = None, library: _Path | None = None):
-        if hasattr(self, "_lock"):
-            raise RuntimeError("Client already initialized")
-        self._lib = abi.load(library)
-        self._lock = threading.Lock()
-        self._handle = abi.Handle()
-        directory = None if cache is None else _text(os.fspath(cache))
-        _check(self._lib.kn_client_new(_text(base), directory, c.byref(self._handle)))
-        self._free = weakref.finalize(self, self._lib.kn_client_free, self._handle)
-        # A daemon thread may still be inside a GIL-free native call at exit.
-        self._free.atexit = False
-
+class _Owner:
     def __copy__(self):
-        raise TypeError("Create a separate Client instead")
+        raise TypeError("Native handles cannot be copied")
 
-    def __enter__(self) -> Client:
+    def __enter__(self):
         if not self._free.alive:
-            raise RuntimeError("Client is closed")
+            raise RuntimeError("Handle is closed")
         return self
 
     def __exit__(self, *_):
@@ -217,7 +203,7 @@ class Client:
     def _exclusive(self):
         # CDLL releases the GIL. Reject concurrent close and callback reentry.
         if not self._lock.acquire(blocking=False):
-            raise RuntimeError("Client is busy")
+            raise RuntimeError("Handle is busy")
         try:
             yield
         finally:
@@ -231,8 +217,74 @@ class Client:
     def _operation(self):
         with self._exclusive():
             if not self._free.alive:
-                raise RuntimeError("Client is closed")
+                raise RuntimeError("Handle is closed")
             yield self._handle
+
+
+@dataclass(frozen=True)
+class SnapshotEvent:
+    reset: bool
+    snapshot: Snapshot | None
+
+    @property
+    def revision(self) -> int:
+        return self.snapshot.revision if self.snapshot else 0
+
+
+class Subscription(_Owner):
+    """Call ack after applying an event. Close between polls to cancel."""
+
+    def __init__(self, client: Client, namespace: str, passport: str, branch: str, after: int | None):
+        if hasattr(self, "_lock"):
+            raise RuntimeError("Subscription already initialized")
+        self._lib = client._lib
+        self._lock = threading.Lock()
+        self._handle = abi.Handle()
+        cursor = 2**64 - 1 if after is None else _uint(after, 2**63 - 1)
+        with client._operation() as handle:
+            _check(self._lib.kn_subscribe(handle, _text(namespace), _text(passport),
+                                         _text(branch), cursor, c.byref(self._handle)))
+        self._free = weakref.finalize(self, self._lib.kn_subscription_free, self._handle)
+        self._free.atexit = False
+
+    def poll(self, timeout_ms: int = 1000) -> SnapshotEvent | None:
+        event = abi.Event()
+        with self._operation() as handle:
+            _check(self._lib.kn_subscription_poll(handle, _uint(timeout_ms, 2**32 - 1), c.byref(event)))
+        if not event.kind:
+            return None
+        return SnapshotEvent(event.kind == 2, _snapshot(event.snapshot) if event.snapshot.revision else None)
+
+    def ack(self, revision: int) -> None:
+        with self._operation() as handle:
+            _check(self._lib.kn_subscription_ack(handle, _uint(revision, 2**63 - 1)))
+
+    def renew(self, passport: str) -> None:
+        with self._operation() as handle:
+            _check(self._lib.kn_subscription_renew(handle, _text(passport)))
+
+    @property
+    def cursor(self) -> int | None:
+        out = c.c_uint64()
+        with self._operation() as handle:
+            _check(self._lib.kn_subscription_cursor(handle, c.byref(out)))
+        return None if out.value == 2**64 - 1 else out.value
+
+
+class Client(_Owner):
+    """One synchronous operation per client. Use a context manager for cleanup."""
+
+    def __init__(self, base: str, *, cache: _Path | None = None, library: _Path | None = None):
+        if hasattr(self, "_lock"):
+            raise RuntimeError("Client already initialized")
+        self._lib = abi.load(library)
+        self._lock = threading.Lock()
+        self._handle = abi.Handle()
+        directory = None if cache is None else _text(os.fspath(cache))
+        _check(self._lib.kn_client_new(_text(base), directory, c.byref(self._handle)))
+        self._free = weakref.finalize(self, self._lib.kn_client_free, self._handle)
+        # A daemon thread may still be inside a GIL-free native call at exit.
+        self._free.atexit = False
 
     def _document(self, fn, *args):
         with self._operation() as client:
@@ -308,6 +360,10 @@ class Client:
                              None if after is None else _text(after))
         return Page(tuple(Branch(b.branch.decode(), b.revision) for b in page.items[:page.count]),
                     page.next.decode() or None)
+
+    def subscribe(self, namespace: str, passport: str, branch: str,
+                  after: int | None = None) -> Subscription:
+        return Subscription(self, namespace, passport, branch, after)
 
     def snapshot(self, namespace: str, passport: str, branch: str, revision: int | None = None) -> Snapshot:
         return _snapshot(self._request(self._lib.kn_snapshot_get, abi.Snapshot(), namespace, passport,

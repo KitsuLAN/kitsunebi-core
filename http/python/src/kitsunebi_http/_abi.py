@@ -71,6 +71,10 @@ class HistoryPage(c.Structure):
     _fields_ = [("items", Snapshot * 100), ("count", c.c_size_t), ("next", c.c_uint64)]
 
 
+class Event(c.Structure):
+    _fields_ = [("snapshot", Snapshot), ("kind", c.c_uint32)]
+
+
 class Publication(c.Structure):
     _fields_ = [("snapshot", Snapshot), ("replayed", c.c_uint32)]
 
@@ -108,6 +112,14 @@ def load(path):
     bind("upload", Result, *auth, c.c_char_p, c.c_size_t, c.POINTER(Hash))
     bind("private_manifest", Result, *auth, c.POINTER(Hash), out)
     bind("branches", Result, *auth, text, c.POINTER(BranchPage))
+    if not hasattr(lib, "kn_subscribe"):
+        raise RuntimeError("Rebuild kitsunebi-http-ffi with subscriptions (0.4.0+)")
+    bind("subscribe", Result, *auth, text, c.c_uint64, out)
+    bind("subscription_free", None, Handle)
+    bind("subscription_poll", Result, Handle, c.c_uint32, c.POINTER(Event))
+    bind("subscription_ack", Result, Handle, c.c_uint64)
+    bind("subscription_cursor", Result, Handle, c.POINTER(c.c_uint64))
+    bind("subscription_renew", Result, Handle, text)
     bind("snapshot_get", Result, *auth, text, c.c_uint64, c.POINTER(Snapshot))
     bind("history", Result, *auth, text, c.c_uint64, c.POINTER(HistoryPage))
     bind("publish", Result, *auth, text, c.c_uint64, text, c.POINTER(Hash),

@@ -27,7 +27,14 @@ int main() {
     }
     auto head = c.snapshot(ns, read, "main");
     assert(head.author == "автор");
+    auto stream = c.subscribe(ns, read, "main", 1);
+    assert(!stream.poll(100));
     auto p = c.publish(ns, b, "main", head.revision, "edit", root);
+    auto event = stream.poll(3000);
+    assert(event && !event->reset && event->snapshot && event->revision() == 2);
+    stream.ack(event->revision());
+    assert(stream.cursor() == 2);
+    stream.close();
     assert(!p.replayed && p.snapshot.revision == 2);
     assert(c.private_manifest(ns, read, root).version == "2");
     assert(c.history(ns, read, "main").items.size() == 2);

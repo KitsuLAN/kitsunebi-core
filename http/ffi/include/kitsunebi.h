@@ -80,6 +80,22 @@ kn_result kn_private_manifest(const kn_client *, const char *ns, const char *pas
                               const kn_hash *root, kn_manifest **out);
 kn_result kn_branches(const kn_client *, const char *ns, const char *passport,
                       const char *after_or_null, kn_branch_page *out);
+/* Independent, single-owner subscription. No concurrent calls or free during
+   poll. Use a short timeout to support cancellation. All inputs are copied.
+   KN_HEAD starts at the latest snapshot, 0 requests the entire replay window.
+   Poll repeats until ack. For an empty reset acknowledge revision 0. */
+typedef struct kn_subscription kn_subscription;
+#define KN_HEAD UINT64_MAX
+enum { KN_EVENT_TIMEOUT = 0, KN_EVENT_SNAPSHOT = 1, KN_EVENT_RESET = 2 };
+typedef struct { kn_snapshot snapshot; uint32_t kind; } kn_event;
+kn_result kn_subscribe(const kn_client *, const char *ns, const char *passport,
+                       const char *branch, uint64_t after, kn_subscription **out);
+kn_result kn_subscription_poll(kn_subscription *, uint32_t timeout_ms, kn_event *out);
+kn_result kn_subscription_ack(kn_subscription *, uint64_t revision);
+kn_result kn_subscription_cursor(const kn_subscription *, uint64_t *out);
+kn_result kn_subscription_renew(kn_subscription *, const char *passport);
+void kn_subscription_free(kn_subscription *);
+
 kn_result kn_snapshot_get(const kn_client *, const char *ns, const char *passport,
                           const char *branch, uint64_t revision_or_zero_for_head, kn_snapshot *out);
 kn_result kn_history(const kn_client *, const char *ns, const char *passport,

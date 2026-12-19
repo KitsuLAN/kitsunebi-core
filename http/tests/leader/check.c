@@ -43,5 +43,18 @@ int main(void) {
     assert(kn_publish(c, ns, a, "main", 1, "oops", &s.manifest, 1, &p).code == KN_INVALID);
     kn_history_page page;
     assert(kn_history(c, ns, read, "main", 0, &page).code == KN_OK && page.count == 1);
+    kn_subscription *sub;
+    kn_event event;
+    uint64_t cursor;
+    assert(kn_subscribe(c, ns, read, "main", KN_HEAD, &sub).code == KN_OK);
+    assert(kn_subscription_cursor(sub, &cursor).code == KN_OK && cursor == KN_HEAD);
+    assert(kn_subscription_poll(sub, 3000, &event).code == KN_OK && event.kind == KN_EVENT_SNAPSHOT);
+    assert(event.snapshot.revision == 1 && event.snapshot.author_len == strlen("автор"));
+    assert(kn_subscription_ack(sub, 2).code == KN_INVALID);
+    assert(kn_subscription_poll(sub, 0, &event).code == KN_OK && event.snapshot.revision == 1);
+    assert(kn_subscription_ack(sub, 1).code == KN_OK);
+    assert(kn_subscription_cursor(sub, &cursor).code == KN_OK && cursor == 1);
+    assert(kn_subscription_poll(sub, 10, &event).code == KN_OK && event.kind == KN_EVENT_TIMEOUT);
+    kn_subscription_free(sub);
     kn_client_free(c);
 }

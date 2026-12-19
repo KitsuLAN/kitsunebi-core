@@ -202,3 +202,71 @@ unsafe extern "C" fn kn_publish(
         })
     })
 }
+
+use kitsunebi_http::Subscription;
+#[repr(C)]
+struct Event {
+    snapshot: Entry,
+    kind: u32,
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_subscribe(
+    c: Option<&Client>,
+    ns: Str,
+    token: Str,
+    branch: Str,
+    after: u64,
+    out: Out<*mut Subscription>,
+) -> Status {
+    handle(out, || unsafe {
+        c.ok_or(Error::Invalid)?.subscribe(
+            string(ns)?,
+            string(token)?,
+            string(branch)?,
+            (after != u64::MAX).then_some(after),
+        )
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_subscription_poll(
+    s: Option<&mut Subscription>,
+    ms: u32,
+    out: Out<Event>,
+) -> Status {
+    output(out, || {
+        let item = s
+            .ok_or(Error::Invalid)?
+            .poll(std::time::Duration::from_millis(ms.into()))?;
+        let kind = match &item {
+            None => 0,
+            Some(e) if e.reset => 2,
+            _ => 1,
+        };
+        // Zero revision denotes an empty reset or a timeout. Entry contains only integers and bytes.
+        let snapshot = item
+            .and_then(|e| e.snapshot)
+            .map(Entry::from)
+            .unwrap_or_else(|| unsafe { std::mem::zeroed() });
+        Ok(Event { snapshot, kind })
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_subscription_ack(s: Option<&mut Subscription>, revision: u64) -> Status {
+    run(|| s.ok_or(Error::Invalid)?.ack(revision))
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_subscription_cursor(s: Option<&Subscription>, out: Out<u64>) -> Status {
+    output(out, || {
+        Ok(s.ok_or(Error::Invalid)?.cursor().unwrap_or(u64::MAX))
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_subscription_renew(s: Option<&mut Subscription>, token: Str) -> Status {
+    run(|| unsafe { s.ok_or(Error::Invalid)?.renew(string(token)?) })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_subscription_free(s: *mut Subscription) {
+    if !s.is_null() {
+        unsafe { drop(Box::from_raw(s)) }
+    }
+}

@@ -3,7 +3,7 @@ use super::{Client, Error, Result, bearer, segment};
 use kitsunebi_core::release::Manifest;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
-const MAX: u64 = i64::MAX as u64;
+pub(crate) const MAX: u64 = i64::MAX as u64;
 const META: u64 = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -12,7 +12,7 @@ pub struct Branch {
     pub revision: u64,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Snapshot {
     pub branch: String,
     pub revision: u64,
@@ -59,7 +59,7 @@ fn valid(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn path(ns: &str, branch: &str) -> Result<String> {
+pub(crate) fn path(ns: &str, branch: &str) -> Result<String> {
     if !valid(branch) {
         return Err(Error::Invalid);
     }
@@ -67,7 +67,7 @@ fn path(ns: &str, branch: &str) -> Result<String> {
 }
 
 impl Snapshot {
-    fn check(&self, branch: &str) -> Result<()> {
+    pub(crate) fn check(&self, branch: &str) -> Result<()> {
         if self.branch != branch
             || !(1..=MAX).contains(&self.revision)
             || !(1..=128).contains(&self.author.len())
