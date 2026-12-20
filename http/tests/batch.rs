@@ -32,6 +32,10 @@ fn fixture(responses: Vec<Vec<u8>>) -> (Client, thread::JoinHandle<Vec<Vec<u8>>>
             let head = head.to_ascii_lowercase();
             assert!(head.starts_with("post /v1/ns/demo/batch/"));
             assert!(head.contains("\r\nauthorization: bearer test-only\r\n"));
+            assert_eq!(
+                head.contains("\r\nkitsunebi-batch-quota: items\r\n"),
+                head.starts_with("post /v1/ns/demo/batch/upload ")
+            );
             let len = head
                 .lines()
                 .find_map(|s| s.strip_prefix("content-length: "))
@@ -85,4 +89,22 @@ fn split_at_byte_limit_and_reject_wrong_order() {
     let requests = task.join().unwrap();
     assert_eq!(requests[0].len(), 6 + 32 * (65536 + 36));
     assert_eq!(&requests[1][..6], b"KNB1\0\x02");
+}
+
+#[test]
+fn quota_is_an_item_status_only_on_upload() {
+    let (client, task) = fixture(vec![
+        reply(&[(b"a", 201), (b"b", 507)]),
+        reply(&[(b"b", 507)]),
+    ]);
+    let items = client
+        .upload_batch("demo", "test-only", &[b"a", b"b"], 10)
+        .unwrap();
+    assert_eq!(items[0].status, 201);
+    assert_eq!(items[1].status, 507);
+    let error = client
+        .download_batch("demo", "test-only", &[items[1].hash])
+        .unwrap_err();
+    assert!(matches!(error.source, Error::Integrity));
+    task.join().unwrap();
 }

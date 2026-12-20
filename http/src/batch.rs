@@ -72,12 +72,18 @@ impl<'a> Endpoint<'a> {
                 body.extend_from_slice(items[i]);
             }
         }
-        let response = self
+        let request = self
             .client
             .agent
             .post(&self.url)
             .header("Authorization", self.auth.clone())
-            .header("Content-Type", MIME)
+            .header("Content-Type", MIME);
+        let request = if uploads.is_some() {
+            request.header("Kitsunebi-Batch-Quota", "items")
+        } else {
+            request
+        };
+        let response = request
             .send(body.as_slice())
             .map_err(|_| Error::Transport)?;
         if response.status() != 200 {
@@ -112,7 +118,7 @@ fn decode(raw: &[u8], hashes: &[Hash], upload: bool) -> Result<Vec<BatchItem>> {
         let status = u16::from_be_bytes([header[32], header[33]]);
         let size = u32::from_be_bytes(header[34..].try_into().unwrap()) as usize;
         let allowed = if upload {
-            matches!(status, 201 | 413 | 422)
+            matches!(status, 201 | 413 | 422 | 507)
         } else {
             matches!(status, 200 | 403 | 404 | 413 | 429 | 503)
         };
