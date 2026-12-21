@@ -517,3 +517,121 @@ fn streamed_cancel_does_not_wait_for_end_of_response() {
     assert!(!dest.exists());
     assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
 }
+
+#[test]
+fn parallel_corrupt_source_hands_off_verified_prefix() {
+    // Smaller than the scheduler's minimum steal size, so the second node
+    // receives work only after the first response fails verification.
+    let data = vec![19; 513 * 1024 + 17];
+    let mut broken = answer(&data, 0, data.len());
+    *broken.last_mut().unwrap() ^= 1;
+    let (a, first) = server(vec![(200, broken)]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mirror = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let copy = data.clone();
+    let second = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut headers).unwrap() > 0);
+        }
+        let headers = headers.to_ascii_lowercase();
+        assert!(!headers.contains("authorization:"));
+        let start: usize = headers
+            .split_once("range: bytes=")
+            .unwrap()
+            .1
+            .split_once('-')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!(start > 0 && start < copy.len());
+        let reply = answer(&copy, start, copy.len());
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reply.len()
+        )
+        .unwrap();
+        socket.write_all(&reply).unwrap();
+        start
+    });
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("result");
+    let report = Client::new(&a)
+        .unwrap()
+        .download_parallel(
+            &[mirror],
+            *blake3::hash(&data).as_bytes(),
+            data.len() as u64,
+            &path,
+            |_, _| true,
+        )
+        .unwrap();
+    assert!(report.sources[0].failed);
+    assert_eq!(report.sources[0].payload_bytes, data.len() as u64);
+    assert_eq!(
+        report.sources[1].payload_bytes,
+        report.sources[1].unique_bytes
+    );
+    assert_eq!(
+        report.sources[0].unique_bytes,
+        second.join().unwrap() as u64
+    );
+    assert_eq!(report.duplicate_bytes, 0);
+    assert_eq!(fs::read(path).unwrap(), data);
+    assert!(first.join().unwrap()[0].starts_with("get /v1/public/"));
+}
+
+#[test]
+fn parallel_total_failure_and_cancellation_keep_destination() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("result");
+    fs::write(&path, b"old").unwrap();
+    let data = vec![42; 32000];
+    let root = *blake3::hash(&data).as_bytes();
+    let size = data.len() as u64;
+    let (a, ta) = server(vec![(404, vec![]), (200, answer(&data, 0, data.len()))]);
+    let (b, tb) = server(vec![(403, vec![])]);
+    let client = Client::new(&a).unwrap();
+    assert!(matches!(
+        client.download_parallel(&[Client::new(&b).unwrap()], root, size, &path, |_, _| true),
+        Err(Error::Status(403))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    assert!(matches!(
+        client.download_parallel(&[], root, size, &path, |n, _| n == 0),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    ta.join().unwrap();
+    tb.join().unwrap();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn parallel_validates_before_connecting() {
+    let client = Client::new("http://127.0.0.1:1").unwrap();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("result");
+    let root = *blake3::hash(&[]).as_bytes();
+    assert!(matches!(
+        client.download_parallel(std::slice::from_ref(&client), root, 1, &path, |_, _| true),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        client.download_parallel(&[], root, u64::MAX, &path, |_, _| true),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        client.download_parallel(&[], [0; 32], 0, &path, |_, _| true),
+        Err(Error::Integrity)
+    ));
+    assert!(!path.exists());
+    client
+        .download_parallel(&[], root, 0, &path, |_, _| true)
+        .unwrap();
+    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+}

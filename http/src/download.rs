@@ -250,7 +250,7 @@ impl Blob<'_> {
         Ok(())
     }
 
-    fn stream(
+    pub(super) fn stream(
         &self,
         range: &Range<u64>,
         mut input: impl Read,

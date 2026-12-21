@@ -6,6 +6,8 @@ use ureq::{Agent, http::Uri};
 
 mod batch;
 mod download;
+mod parallel;
+pub use parallel::{ParallelReport, SourceReport};
 mod events;
 pub use events::{SnapshotEvent, Subscription};
 mod snapshots;
