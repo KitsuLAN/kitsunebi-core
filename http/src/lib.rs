@@ -10,7 +10,7 @@ mod events;
 pub use events::{SnapshotEvent, Subscription};
 mod snapshots;
 pub use batch::{BatchError, BatchItem, BatchResult};
-pub use download::{Access, Blob};
+pub use download::{Access, Blob, DownloadBlock};
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +109,15 @@ impl Client {
         range: Option<&str>,
         limit: u64,
     ) -> Result<Vec<u8>> {
+        Self::body(self.open_get(path, token, range)?, limit)
+    }
+
+    fn open_get(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        range: Option<&str>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut req = self.agent.get(format!("{}/v1/{path}", self.base));
         if let Some(t) = token {
             req = req.header("Authorization", bearer(t)?);
@@ -121,7 +130,7 @@ impl Client {
         if status != 200 {
             return Err(Error::Status(status));
         }
-        Self::body(response, limit)
+        Ok(response)
     }
 
     fn body(mut response: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Vec<u8>> {

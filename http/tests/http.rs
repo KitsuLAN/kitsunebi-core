@@ -312,3 +312,208 @@ fn private_metadata_is_checked_before_returning_to_the_caller() {
         assert!(!headers.lines().next().unwrap().contains(token));
     }
 }
+
+#[test]
+fn streamed_resume_after_disconnect() {
+    use kitsunebi_http::DownloadBlock;
+    let data: Vec<_> = (0..8 * M).map(|i| (i % 251) as u8).collect();
+    let root = *blake3::hash(&data).as_bytes();
+    for (mode, step) in [(DownloadBlock::MiB1, M), (DownloadBlock::MiB4, 4 * M)] {
+        let resume = (5 * M + M / 2) / step * step;
+        let mut replies = Vec::new();
+        for start in (0..resume).step_by(step) {
+            replies.push((200, answer(&data, start, start + step)));
+        }
+        let mut partial = answer(&data, resume, resume + step);
+        // Deliver 5.5 MiB of payload total, including the corresponding proof bytes.
+        let mut offset = 8;
+        let mut delivered = resume;
+        for item in tree::plan(data.len() as u64, resume as u64, (resume + step) as u64).2 {
+            match item {
+                Step::Parent(_) => offset += 64,
+                Step::Leaf(_, n) => {
+                    offset += n;
+                    delivered += n;
+                }
+            }
+            if delivered == 5 * M + M / 2 {
+                break;
+            }
+        }
+        partial.truncate(offset);
+        replies.push((0, partial));
+        let retry = replies.len();
+        for start in (resume..data.len()).step_by(step) {
+            replies.push((200, answer(&data, start, start + step)));
+        }
+        let (base, log) = server(replies);
+        let dir = tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let target = dir.path().join("out");
+        fs::write(&target, b"previous").unwrap();
+        let run = |last: &mut u64| {
+            Client::new(&base)
+                .unwrap()
+                .with_cache(&cache)
+                .blob(root, data.len() as u64, Access::Public)
+                .unwrap()
+                .download_streaming(&target, mode, |done, _| {
+                    *last = done;
+                    true
+                })
+        };
+        let mut last = 0;
+        assert!(matches!(run(&mut last), Err(Error::Transport)));
+        assert_eq!(last as usize, 5 * M + M / 2);
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), resume / step);
+        run(&mut last).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), data);
+        let requests = log.join().unwrap();
+        assert!(requests[retry].contains(&format!("range: bytes={resume}-")));
+        println!(
+            "{mode:?}: retry offset {resume}, repeated payload {}",
+            delivered - resume
+        );
+    }
+}
+
+#[test]
+fn streamed_cache_repair_and_cancellation() {
+    use kitsunebi_http::DownloadBlock::MiB4;
+    let data = vec![42; 4 * M + 193];
+    let full = answer(&data, 0, 4 * M);
+    let tail = answer(&data, 4 * M, data.len());
+    let (base, log) = server(vec![(200, full.clone()), (200, tail), (200, full)]);
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let dest = dir.path().join("out");
+    let client = Client::new(&base).unwrap().with_cache(&cache);
+    let blob = client
+        .blob(
+            *blake3::hash(&data).as_bytes(),
+            data.len() as u64,
+            Access::Public,
+        )
+        .unwrap();
+    blob.download_streaming(&dest, MiB4, |_, _| true).unwrap();
+    fs::write(&dest, b"old").unwrap();
+    assert!(matches!(
+        blob.download_streaming(&dest, MiB4, |n, _| n == 0),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(fs::read(&dest).unwrap(), b"old");
+    let path = fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .find(|f| f.metadata().unwrap().len() > 4 * M as u64)
+        .unwrap()
+        .path();
+    let mut broken = fs::read(&path).unwrap();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(path, broken).unwrap();
+    let mut last = None;
+    blob.download_streaming(&dest, MiB4, |n, _| {
+        assert!(last.is_none_or(|old| n > old));
+        last = Some(n);
+        true
+    })
+    .unwrap();
+    assert_eq!(fs::read(dest).unwrap(), data);
+    assert_eq!(log.join().unwrap().len(), 3);
+}
+
+#[test]
+fn streamed_rejects_bad_end_and_revoked_access() {
+    use kitsunebi_http::DownloadBlock::MiB1;
+    let data = vec![37; M + 1];
+    let first = answer(&data, 0, M);
+    let mut bad = first.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let mut extra = first.clone();
+    extra.push(0);
+    let (base, log) = server(vec![
+        (200, bad),
+        (200, extra),
+        (200, first),
+        (200, answer(&data, M, M + 1)),
+        (403, vec![]),
+    ]);
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("out");
+    let client = Client::new(&base)
+        .unwrap()
+        .with_cache(dir.path().join("cache"));
+    let blob = client
+        .blob(
+            *blake3::hash(&data).as_bytes(),
+            data.len() as u64,
+            Access::Private {
+                issuer: "a",
+                namespace: "demo",
+                owner: "alice",
+                scope: "chat",
+                passport: "test",
+            },
+        )
+        .unwrap();
+    let get = || blob.download_streaming(&dest, MiB1, |_, _| true);
+    for _ in 0..2 {
+        assert!(matches!(get(), Err(Error::Integrity)));
+        assert!(!dest.exists());
+    }
+    get().unwrap();
+    fs::write(&dest, b"old").unwrap();
+    assert!(matches!(get(), Err(Error::Status(403))));
+    assert_eq!(fs::read(&dest).unwrap(), b"old");
+    assert!(
+        log.join()
+            .unwrap()
+            .iter()
+            .all(|r| r.contains("authorization: bearer test"))
+    );
+}
+
+#[test]
+fn streamed_cancel_does_not_wait_for_end_of_response() {
+    use std::{sync::mpsc, time::Duration};
+    let data = vec![1; M];
+    let proof = answer(&data, 0, M);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let (release, wait) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            proof.len()
+        )
+        .unwrap();
+        socket.write_all(&proof[..65536]).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let dest = dir.path().join("out");
+    let client = client.with_cache(&cache);
+    let blob = client
+        .blob(*blake3::hash(&data).as_bytes(), M as u64, Access::Public)
+        .unwrap();
+    let mut seen = 0;
+    let result = blob.download_streaming(&dest, kitsunebi_http::DownloadBlock::MiB1, |n, _| {
+        seen = n;
+        n == 0
+    });
+    release.send(()).unwrap();
+    server.join().unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(seen, tree::GROUP as u64);
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
+}
