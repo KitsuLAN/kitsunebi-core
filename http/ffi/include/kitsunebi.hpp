@@ -118,6 +118,11 @@ public:
     void close() { stream_.reset(); }
 };
 
+struct ParallelReport {
+    std::vector<kn_source_report> sources;
+    uint64_t duplicate_bytes;
+};
+
 class Client {
 
     static std::vector<BatchItem> unpack_batch(kn_result result, kn_batch* raw) {
@@ -301,6 +306,22 @@ public:
         detail::check(kn_read(client_.get(), &blob, access ? &auth : nullptr,
                               offset, bytes.data(), bytes.size()));
         return bytes;
+    }
+
+    ParallelReport download_parallel(const kn_blob& blob, const std::string& destination,
+                                     const std::vector<std::string>& mirrors,
+                                     const Progress& progress = {}) const {
+        if (mirrors.size() >= KN_MAX_SOURCES) throw Error({KN_INVALID, 0, 0});
+        std::vector<const char*> urls;
+        for (const auto& url : mirrors) urls.push_back(detail::text(url));
+        Callback cb{progress, {}};
+        kn_parallel_report report{};
+        auto result = kn_download_parallel(client_.get(), &blob, urls.data(), urls.size(),
+                                           detail::text(destination), progress ? Callback::invoke : nullptr,
+                                           &cb, &report);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(result);
+        return {{report.sources, report.sources + report.source_count}, report.duplicate_bytes};
     }
 
     void download(const kn_blob& blob, const std::string& destination,

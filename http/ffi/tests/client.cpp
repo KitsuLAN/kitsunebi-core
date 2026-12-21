@@ -8,7 +8,7 @@ using namespace kitsunebi;
 
 int main(int argc, char **argv) {
     static_assert(!std::is_copy_constructible_v<Client>);
-    assert(argc == 5);
+    assert(argc == 6);
     Client original(argv[1]);
     Client client(std::move(original));
     if (std::string(argv[3]) == "private") {
@@ -44,6 +44,14 @@ int main(int argc, char **argv) {
             client.download(blob, argv[4], [](auto, auto) -> bool { throw Stop{}; });
             assert(false);
         } catch (const Stop&) {}
+        try {
+            client.download_parallel(blob, argv[4], {argv[5]}, [](auto n, auto) { return !n; });
+            assert(false);
+        } catch (const Error& e) { assert(e.result.code == KN_CANCELLED); }
+        try {
+            client.download_parallel(blob, argv[4], {}, [](auto, auto) -> bool { throw Stop{}; });
+            assert(false);
+        } catch (const Stop&) {}
         std::string old;
         std::ifstream(argv[4]) >> old;
         assert(old == "old");
@@ -52,6 +60,11 @@ int main(int argc, char **argv) {
             client.download(blob, std::string("abc\0xyz", 7));
             assert(false);
         } catch (const Error& e) { assert(e.result.code == KN_INVALID); }
+        Client bad(argv[5]);
+        auto report = bad.download_parallel(blob, argv[4], {argv[1]});
+        assert(report.sources.size() == 2 && !report.duplicate_bytes);
+        assert(report.sources[0].failed && !report.sources[1].failed);
+        assert(report.sources[1].unique_bytes == 13 && report.sources[1].requests == 1);
         Access invalid{"issuer", "owner", "pagucha:demo", "scope", "bad"};
         try {
             client.read(blob, 0, 4, &invalid);

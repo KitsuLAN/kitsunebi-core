@@ -32,6 +32,8 @@ typedef struct {
 } kn_info;
 typedef struct { kn_text path; kn_blob blob; } kn_file;
 typedef struct { const char *issuer, *owner, *ns, *scope, *passport; } kn_access;
+/* Optional callback runs on the calling thread. Return 0 to cancel.
+   Never throw or longjmp across this boundary. */
 typedef int32_t (*kn_progress)(void *context, uint64_t done, uint64_t total);
 
 /* Synchronous. Input strings are NUL-terminated UTF-8, borrowed for the call.
@@ -54,8 +56,24 @@ kn_result kn_manifest_include(const kn_manifest *, size_t index, kn_hash *out);
    The caller owns dst; NULL is valid for len == 0. */
 kn_result kn_read(const kn_client *, const kn_blob *, const kn_access *access,
                   uint64_t offset, uint8_t *dst, size_t len);
-/* Optional callback runs on the calling thread. Return 0 to cancel.
-   Never throw or longjmp across this boundary. */
+#define KN_MAX_SOURCES 8u
+typedef struct {
+    uint64_t requests, body_bytes, payload_bytes, unique_bytes, shortened;
+    uint32_t failed;
+} kn_source_report;
+typedef struct {
+    kn_source_report sources[KN_MAX_SOURCES];
+    uint64_t duplicate_bytes;
+    uint32_t source_count;
+} kn_parallel_report;
+
+/* Public only. Borrow 0..7 mirror base URLs (NULL array allowed for zero).
+   Required out is written only on success. Primary first, then mirrors in order.
+   No allocations to free. Progress runs on the calling thread. */
+kn_result kn_download_parallel(const kn_client *, const kn_blob *, const char *const *mirrors,
+                               size_t count, const char *destination, kn_progress progress,
+                               void *context, kn_parallel_report *out);
+
 kn_result kn_download(const kn_client *, const kn_blob *, const kn_access *access,
                       const char *destination, kn_progress progress, void *context);
 

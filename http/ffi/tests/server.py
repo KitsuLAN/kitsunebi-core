@@ -35,19 +35,27 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-with HTTPServer(("127.0.0.1", 0), Handler) as server:
+class Unavailable(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_error(503)
+
+
+with HTTPServer(("127.0.0.1", 0), Handler) as server, HTTPServer(("127.0.0.1", 0), Unavailable) as bad:
+    threading.Thread(target=bad.serve_forever, daemon=True).start()
+    mirror = f"http://127.0.0.1:{bad.server_port}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         digest = json.loads(sample["manifest"])["files"][0]["blake3"]
         subprocess.run([work / "cpp", f"http://127.0.0.1:{server.server_port}",
-                        sample["issuer"], "private", digest], check=True, timeout=30,
+                        sample["issuer"], "private", digest, mirror], check=True, timeout=30,
                        env=dict(os.environ, KN_TEST_TICKET="fixture"))
         for phase in ("live", "withdrawn"):
             server.token = "pointer" if phase == "live" else "withdrawal"
             for binary in ("c", "cpp"):
                 out = work / (binary + ".bin")
                 subprocess.run([work / binary, f"http://127.0.0.1:{server.server_port}",
-                                sample["issuer"], phase, out], check=True, timeout=30)
+                                sample["issuer"], phase, out, mirror], check=True, timeout=30)
                 assert out.read_bytes() == data
     finally:
         server.shutdown()
+        bad.shutdown()

@@ -90,3 +90,32 @@ minimum при следующей проверке. Для вложенных м
   Нулевой указатель означает публичный доступ. Не сохраняйте паспорт в логах.
   Дисковый кеш включается вторым аргументом клиента. Учитывайте
   [изоляцию кеша, проверку прав и ограничения HTTP](../README.md).
+
+## Параллельное скачивание
+
+Пересоберите библиотеку с дополнительной функцией ABI v1. В C11
+передайте адреса доверенных зеркал и место для отчёта. Используйте
+размер и хеш публичного файла из проверенного манифеста.
+
+```c
+const char *urls[] = {"https://mirror.example.org"};
+kn_parallel_report report;
+kn_result result = kn_download_parallel(client, &blob, urls, 1, "file.bin",
+                                        NULL, NULL, &report);
+if (result.code == KN_OK) {
+    for (uint32_t i = 0; i < report.source_count; ++i)
+        printf("%u: %llu\n", i, (unsigned long long)report.sources[i].unique_bytes);
+}
+```
+
+В C++17 метод возвращает отчёт по значению.
+
+```cpp
+auto report = client.download_parallel(blob, "file.bin", {"https://mirror.example.org"});
+for (const auto& source : report.sources)
+    std::cout << source.unique_bytes << '\n';
+```
+
+При ошибке или отмене C оставляет отчёт без изменений, C++ выбрасывает
+исключение. Основной узел идёт первым, затем до семи зеркал. Для отмены
+верните ноль из обработчика прогресса. [Значения счётчиков и ограничения](../README.md#к46-параллельное-скачивание-публичного-файла).

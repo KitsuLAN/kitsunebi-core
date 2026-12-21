@@ -15,7 +15,7 @@ from typing import Generic, TypeVar
 from . import _abi as abi
 
 __all__ = ["Access", "Blob", "Client", "Code", "Error", "File", "Manifest",
-           "Branch", "Snapshot", "SnapshotEvent", "Subscription", "Publication", "Page", "BatchItem", "BatchError"]
+           "Branch", "Snapshot", "SnapshotEvent", "Subscription", "Publication", "Page", "BatchItem", "BatchError", "SourceReport", "ParallelReport"]
 _Path = str | os.PathLike[str]
 
 
@@ -271,6 +271,22 @@ class Subscription(_Owner):
         return None if out.value == 2**64 - 1 else out.value
 
 
+@dataclass(frozen=True)
+class SourceReport:
+    requests: int
+    body_bytes: int
+    payload_bytes: int
+    unique_bytes: int
+    shortened: int
+    failed: bool
+
+
+@dataclass(frozen=True)
+class ParallelReport:
+    sources: tuple[SourceReport, ...]
+    duplicate_bytes: int
+
+
 class Client(_Owner):
     """One synchronous operation per client. Use a context manager for cleanup."""
 
@@ -399,6 +415,30 @@ class Client(_Owner):
     def download(self, blob: Blob, destination: _Path, *, access: Access | None = None,
                  progress: Callable[[int, int], bool | None] | None = None) -> None:
         """Return False from progress to cancel. Callback exceptions propagate after Rust returns."""
+        self._transfer(self._lib.kn_download, blob, destination, progress, (_credentials(access),))
+
+    def download_parallel(self, blob: Blob, destination: _Path, mirrors: Iterable[str], *,
+                          progress: Callable[[int, int], bool | None] | None = None) -> ParallelReport:
+        """Verified public download. The primary precedes mirrors in the returned report."""
+        if not hasattr(self._lib, "kn_download_parallel"):
+            raise RuntimeError("Rebuild kitsunebi-http-ffi with parallel download support")
+        if isinstance(mirrors, (str, bytes)):
+            raise TypeError("Expected an iterable of mirror URLs")
+        urls = []
+        for url in mirrors:
+            if len(urls) >= 7:
+                raise ValueError("At most seven mirrors")
+            urls.append(_text(url))
+        raw = abi.ParallelReport()
+        array = (c.c_char_p * len(urls))(*urls)
+        self._transfer(self._lib.kn_download_parallel, blob, destination, progress,
+                       (array, len(urls)), c.byref(raw))
+        sources = tuple(SourceReport(s.requests, s.body_bytes, s.payload_bytes, s.unique_bytes,
+                                     s.shortened, bool(s.failed))
+                        for s in raw.sources[:raw.source_count])
+        return ParallelReport(sources, raw.duplicate_bytes)
+
+    def _transfer(self, fn, blob, destination, progress, args, *outputs):
         failure = None
 
         def invoke(_, done, total):
@@ -411,8 +451,8 @@ class Client(_Owner):
 
         callback = abi.Progress() if progress is None else abi.Progress(invoke)
         with self._operation() as client:
-            result = self._lib.kn_download(client, blob._native(), _credentials(access),
-                                           _text(os.fspath(destination)), callback, None)
+            result = fn(client, blob._native(), *args, _text(os.fspath(destination)),
+                        callback, None, *outputs)
         if failure is not None:
             raise failure
         _check(result)

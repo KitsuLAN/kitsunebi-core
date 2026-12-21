@@ -60,6 +60,39 @@ class Tests(unittest.TestCase):
     def release(self, minimum=0):
         return self.client.release(ISSUER, NS, "demo", minimum)
 
+    def test_parallel(self):
+        blob = self.release().files[0].blob
+        self.out.write_bytes(b"old")
+        with self.assertRaises(Error) as err:
+            self.client.download_parallel(blob, self.out, [], progress=lambda n, _: not n)
+        self.assertEqual(err.exception.code, Code.CANCELLED)
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            self.client.download_parallel(blob, self.out, [], progress=lambda *_: self.client.close())
+        with self.assertRaises(ValueError):
+            self.client.download_parallel(blob, self.out, [self.base] * 8)
+        with self.assertRaises(TypeError):
+            self.client.download_parallel(blob, self.out, self.base)
+        self.assertEqual(self.out.read_bytes(), b"old")
+        with HTTPServer(("127.0.0.1", 0), Handler) as bad:
+            bad.requests = []
+            bad.content = b"X" * len(DATA)
+            threading.Thread(target=bad.serve_forever, daemon=True).start()
+            try:
+                events = []
+                with Client(f"http://127.0.0.1:{bad.server_port}") as client:
+                    report = client.download_parallel(blob, self.out, [self.base],
+                                                      progress=lambda n, _: events.append(n))
+            finally:
+                bad.shutdown()
+        self.assertEqual(events, [0, len(DATA)])
+        self.assertEqual(self.out.read_bytes(), DATA)
+        failed, good = report.sources
+        self.assertTrue(failed.failed)
+        self.assertFalse(good.failed)
+        self.assertEqual((failed.unique_bytes, good.unique_bytes), (0, len(DATA)))
+        self.assertEqual((good.requests, good.shortened, report.duplicate_bytes), (1, 0, 0))
+        self.assertEqual((good.body_bytes, good.payload_bytes), (8 + len(DATA), len(DATA)))
+
     def test_release_lifetime_and_cache(self):
         release = self.release()
         self.assertEqual((release.name, release.sequence, release.version), ("demo", 1, "1"))

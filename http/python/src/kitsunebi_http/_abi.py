@@ -8,6 +8,17 @@ Handle = c.c_void_p
 Progress = c.CFUNCTYPE(c.c_int32, Handle, c.c_uint64, c.c_uint64)
 
 
+class SourceReport(c.Structure):
+    _fields_ = [("requests", c.c_uint64), ("body_bytes", c.c_uint64),
+                ("payload_bytes", c.c_uint64), ("unique_bytes", c.c_uint64),
+                ("shortened", c.c_uint64), ("failed", c.c_uint32)]
+
+
+class ParallelReport(c.Structure):
+    _fields_ = [("sources", SourceReport * 8), ("duplicate_bytes", c.c_uint64),
+                ("source_count", c.c_uint32)]
+
+
 class Result(c.Structure):
     _fields_ = [("code", c.c_uint32), ("http_status", c.c_uint32), ("sequence", c.c_uint64)]
 
@@ -106,6 +117,9 @@ def load(path):
     blob = (Handle, c.POINTER(Blob), c.POINTER(Access))
     bind("read", Result, *blob, c.c_uint64, c.POINTER(c.c_uint8), c.c_size_t)
     bind("download", Result, *blob, text, Progress, Handle)
+    if hasattr(lib, "kn_download_parallel"):
+        bind("download_parallel", Result, Handle, c.POINTER(Blob), c.POINTER(text),
+             c.c_size_t, text, Progress, Handle, c.POINTER(ParallelReport))
     if not hasattr(lib, "kn_snapshot_get"):
         raise RuntimeError("Rebuild kitsunebi-http-ffi with snapshot support")
     auth = (Handle, text, text)

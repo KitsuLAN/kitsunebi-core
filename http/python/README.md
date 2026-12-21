@@ -86,3 +86,20 @@ read доступно до 1 МиБ. Для закрытой загрузки п
 - Ошибки ABI представлены `Error` с полями code, http_status и sequence.
   Ошибки аргументов Python вызывают ValueError или TypeError. Повторный
   вход в занятый клиент и работа после закрытия вызывают RuntimeError.
+
+## Параллельное скачивание
+
+Для публичного файла из проверенного манифеста укажите до семи доверенных
+зеркал. Нужна сборка библиотеки с функцией `kn_download_parallel`.
+
+```python
+report = client.download_parallel(blob, "file.bin", ["https://mirror.example.org"])
+for source in report.sources:
+    print(source.unique_bytes, source.requests, source.failed)
+print(report.duplicate_bytes)
+```
+
+Первым идёт основной узел. Следом идут зеркала в переданном порядке.
+Для отмены верните `False` из `progress(done, total)`. Исключения из
+обработчика возвращаются в вызывающий код. При ошибке отчёт не выдаётся.
+[Значения счётчиков и ограничения](../README.md#к46-параллельное-скачивание-публичного-файла).

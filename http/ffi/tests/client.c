@@ -9,8 +9,13 @@ static int32_t progress(void *context, uint64_t done, uint64_t total) {
     return 1;
 }
 
+static int32_t cancel(void *context, uint64_t done, uint64_t total) {
+    progress(context, done, total);
+    return done == 0;
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 5 && KN_ABI_VERSION == kn_abi_version());
+    assert(argc == 6 && KN_ABI_VERSION == kn_abi_version());
     kn_client *c = NULL;
     kn_manifest *m = NULL;
     assert(kn_client_new(NULL, NULL, &c).code == KN_INVALID && !c);
@@ -42,6 +47,24 @@ int main(int argc, char **argv) {
     uint64_t done = 0;
     assert(kn_download(c, &f.blob, NULL, argv[4], progress, &done).code == KN_OK);
     assert(done == 13);
+    kn_parallel_report report = {0};
+    const char *urls[] = {argv[1]};
+    assert(kn_download_parallel(c, &f.blob, NULL, 1, argv[4], NULL, NULL, &report).code == KN_INVALID);
+    assert(kn_download_parallel(c, &f.blob, urls, 8, argv[4], NULL, NULL, &report).code == KN_INVALID);
+    assert(kn_download_parallel(c, &f.blob, urls, 1, argv[4], NULL, NULL, &report).code == KN_INVALID);
+    assert(kn_download_parallel(c, &f.blob, NULL, 0, argv[4], NULL, NULL, NULL).code == KN_INVALID);
+    done = 0;
+    assert(kn_download_parallel(c, &f.blob, NULL, 0, argv[4], cancel, &done, &report).code == KN_CANCELLED);
+    assert(done == 13 && report.source_count == 0);
+    kn_client *bad = NULL;
+    assert(kn_client_new(argv[5], NULL, &bad).code == KN_OK);
+    done = 0;
+    assert(kn_download_parallel(bad, &f.blob, urls, 1, argv[4], progress, &done, &report).code == KN_OK);
+    assert(done == 13 && report.source_count == 2 && !report.duplicate_bytes);
+    assert(report.sources[0].failed && !report.sources[0].unique_bytes);
+    assert(report.sources[1].requests == 1 && report.sources[1].unique_bytes == 13);
+    assert(report.sources[1].body_bytes == 21 && report.sources[1].payload_bytes == 13);
+    kn_client_free(bad);
     kn_client_free(c);
     kn_client_free(NULL);
     kn_manifest_free(NULL);

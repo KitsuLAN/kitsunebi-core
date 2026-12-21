@@ -348,6 +348,74 @@ unsafe extern "C" fn kn_download(
     })
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct SourceReport {
+    requests: u64,
+    body_bytes: u64,
+    payload_bytes: u64,
+    unique_bytes: u64,
+    shortened: u64,
+    failed: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ParallelReport {
+    sources: [SourceReport; 8],
+    duplicate_bytes: u64,
+    source_count: u32,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_download_parallel(
+    client: Option<&Client>,
+    blob: Option<&Blob>,
+    mirrors: *const *const c_char,
+    count: usize,
+    destination: *const c_char,
+    cb: Option<Progress>,
+    context: *mut c_void,
+    out: Out<'_, ParallelReport>,
+) -> Status {
+    output(out, || {
+        let client = client.ok_or(Error::Invalid)?;
+        let b = blob.ok_or(Error::Invalid)?;
+        let dest = unsafe { string(destination)? };
+        if dest.is_empty() || count > 7 || (count != 0 && mirrors.is_null()) {
+            return Err(Error::Invalid);
+        }
+        let mut clients = Vec::with_capacity(count);
+        for i in 0..count {
+            // SAFETY: the caller borrows count UTF-8 string pointers for this call.
+            clients.push(Client::new(unsafe { string(*mirrors.add(i))? })?);
+        }
+        let report = client.download_parallel(
+            &clients,
+            b.root.bytes,
+            b.size,
+            Path::new(dest),
+            |done, total| cb.is_none_or(|f| f(context, done, total) != 0),
+        )?;
+        let mut result = ParallelReport {
+            source_count: report.sources.len() as u32,
+            duplicate_bytes: report.duplicate_bytes,
+            ..Default::default()
+        };
+        for (slot, s) in result.sources.iter_mut().zip(report.sources) {
+            *slot = SourceReport {
+                requests: s.requests,
+                body_bytes: s.body_bytes,
+                payload_bytes: s.payload_bytes,
+                unique_bytes: s.unique_bytes,
+                shortened: s.shortened,
+                failed: s.failed.into(),
+            };
+        }
+        Ok(result)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
