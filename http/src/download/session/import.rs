@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
-use kitsunebi_core::size;
 
 #[derive(Default, Debug, Clone, Copy)]
 #[repr(C)]
@@ -24,6 +23,16 @@ impl Session {
         passport: Option<&str>,
         report: &mut ImportReport,
     ) -> Result<Arc<tree::Outboard>> {
+        self.load_tree(budget, passport, report, true)
+    }
+
+    pub(super) fn load_tree(
+        &self,
+        budget: u64,
+        passport: Option<&str>,
+        report: &mut ImportReport,
+        check_warm: bool,
+    ) -> Result<Arc<tree::Outboard>> {
         self.authorize(passport)?;
         let len = self.outboard_len();
         if len > budget || len > isize::MAX as u64 {
@@ -34,17 +43,8 @@ impl Session {
         if let Some(tree) = slot.as_ref() {
             let tree = tree.clone();
             drop(slot);
-            if self.private {
-                let proof = self.client.get(
-                    &format!("{base}/size-proof"),
-                    passport,
-                    None,
-                    size::MAX_PROOF as u64,
-                )?;
-                self.state.lock().unwrap().stats.response_bytes += proof.len() as u64;
-                if !size::verify(self.root, self.size, &proof) {
-                    return Err(Error::Integrity);
-                }
+            if self.private && check_warm {
+                self.check_proof(&self.path, self.root, self.size, passport)?;
             }
             return Ok(tree);
         }
@@ -71,6 +71,10 @@ impl Session {
         let tree =
             Arc::new(tree::Outboard::new(self.root, self.size, pairs).ok_or(Error::Integrity)?);
         report.verify_ns = start.elapsed().as_nanos() as u64;
+        let mut s = self.state.lock().unwrap();
+        s.reuse.outboard_bytes += report.outboard_bytes;
+        s.reuse.fetch_ns += report.fetch_ns;
+        s.reuse.verify_ns += report.verify_ns;
         *slot = Some(tree.clone());
         Ok(tree)
     }
@@ -156,6 +160,11 @@ impl Session {
         }
         let mut report = ImportReport::default();
         let tree = self.metadata(budget, passport, &mut report)?;
+        if let Some(old) = &self.source {
+            if self.private {
+                old.check_access(self, passport)?;
+            }
+        }
         let mut old = fs::File::open(source)?;
         let available = old.metadata()?.len().min(self.size);
         let mut buf = vec![0; BLOCK as usize];

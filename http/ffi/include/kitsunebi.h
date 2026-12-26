@@ -66,6 +66,21 @@ typedef struct {
 } kn_session_report;
 kn_result kn_session_new(const kn_client *, const kn_blob *, const kn_access *,
                          uint64_t disk_bytes, kn_session **out);
+/* Previous object in the same access context. disk_bytes is its original
+   cache budget. radius 0 checks only equal offsets, maximum 8. */
+typedef struct {
+    kn_blob blob;
+    uint64_t disk_bytes, tree_bytes;
+    uint32_t radius;
+} kn_local_source;
+typedef struct {
+    uint64_t accepted_bytes, rejected_bytes, moved_bytes, probes;
+    uint64_t outboard_bytes, fetch_ns, verify_ns, auth_bytes, required_tree_bytes;
+    uint32_t tree_limit, source_unavailable;
+} kn_reuse_report;
+kn_result kn_session_from(const kn_client *, const kn_blob *, const kn_access *,
+                          uint64_t disk_bytes, const kn_local_source *, kn_session **out);
+kn_result kn_session_reuse_stats(const kn_session *, kn_reuse_report *out);
 void kn_session_free(kn_session *);
 kn_result kn_session_read(const kn_session *, const char *passport, uint64_t offset,
                           uint8_t *dst, size_t len);

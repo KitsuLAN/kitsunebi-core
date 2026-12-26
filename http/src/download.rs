@@ -38,6 +38,7 @@ pub struct Blob<'a> {
     root: [u8; 32],
     size: u64,
     path: String,
+    access: Access<'a>,
     token: Option<&'a str>,
     cache_key: blake3::Hasher,
 }
@@ -87,6 +88,7 @@ impl Client {
             root,
             size,
             path,
+            access,
             token,
             cache_key: key,
         })
@@ -331,4 +333,4 @@ impl Blob<'_> {
     }
 }
 mod session;
-pub use session::{ImportReport, Session, SessionStats};
+pub use session::{ImportReport, LocalSource, ReuseReport, Session, SessionStats};

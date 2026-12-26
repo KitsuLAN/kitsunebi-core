@@ -164,3 +164,47 @@ unsafe extern "C" fn kn_session_repair(
         )
     })
 }
+
+#[repr(C)]
+struct LocalSource {
+    blob: Blob,
+    disk_bytes: u64,
+    tree_bytes: u64,
+    radius: u32,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_session_from(
+    client: Option<&Client>,
+    blob: Option<&Blob>,
+    credentials: Option<&Credentials>,
+    disk_bytes: u64,
+    local: Option<&LocalSource>,
+    out: Out<'_, *mut Session>,
+) -> Status {
+    handle(out, || {
+        let b = blob.ok_or(Error::Invalid)?;
+        let a = local.ok_or(Error::Invalid)?;
+        client
+            .ok_or(Error::Invalid)?
+            .blob(b.root.bytes, b.size, unsafe { access(credentials)? })?
+            .session_from(
+                disk_bytes,
+                kitsunebi_http::LocalSource {
+                    root: a.blob.root.bytes,
+                    size: a.blob.size,
+                    disk_bytes: a.disk_bytes,
+                    tree_bytes: a.tree_bytes,
+                    radius: a.radius,
+                },
+            )
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_session_reuse_stats(
+    session: Option<&Session>,
+    out: Out<'_, kitsunebi_http::ReuseReport>,
+) -> Status {
+    output(out, || Ok(session.ok_or(Error::Invalid)?.reuse_stats()))
+}

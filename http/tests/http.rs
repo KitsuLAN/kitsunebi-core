@@ -1092,3 +1092,152 @@ fn private_import_checks_access_even_with_warm_tree() {
     assert!(requests[1].contains("/size-proof ") && requests[1].contains("bearer current"));
     assert!(requests[2].contains("/size-proof ") && requests[2].contains("bearer expired"));
 }
+
+fn local_source(a: &[u8]) -> kitsunebi_http::LocalSource {
+    kitsunebi_http::LocalSource {
+        root: *blake3::hash(a).as_bytes(),
+        size: a.len() as u64,
+        disk_bytes: 3 * M as u64,
+        tree_bytes: 1 << 20,
+        radius: 0,
+    }
+}
+
+#[test]
+fn shared_reuse_cancel_and_resume() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let a = sample_bytes();
+    let mut b = a.clone();
+    b[7 * G] ^= 1;
+    let replies = vec![
+        (200, answer(&a, 0, M)),
+        (200, outboard(&b)),
+        (200, answer(&b, 7 * G, 8 * G)),
+        (200, answer(&b, M, 2 * M)),
+        (200, answer(&b, 2 * M, SIZE)),
+    ];
+    let (started, wait) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let (base, log) = server_with_hook(replies, move |n| {
+        if n == 3 {
+            started.send(()).unwrap();
+            gate.recv_timeout(timeout).unwrap();
+        }
+    });
+    let dir = tempdir().unwrap();
+    let dst = dir.path().join("active");
+    fs::write(&dst, b"old").unwrap();
+    public_session(&base, dir.path(), &a)
+        .read(0..M as u64, None)
+        .unwrap();
+    let old = local_source(&a);
+    let open = || {
+        Client::new(&base)
+            .unwrap()
+            .with_cache(dir.path())
+            .blob(*blake3::hash(&b).as_bytes(), SIZE as u64, Access::Public)
+            .unwrap()
+            .session_from(old.disk_bytes, old)
+            .unwrap()
+    };
+    let s = open();
+    thread::scope(|scope| {
+        let bg = scope.spawn(|| s.download(&dst, None, |done, _| done == 0));
+        wait.recv_timeout(timeout).unwrap();
+        let same = scope.spawn(|| s.read(7 * G as u64..8 * G as u64, None));
+        let now = Instant::now();
+        while s.stats().active_reads != 1 {
+            assert!(now.elapsed() < timeout);
+            thread::yield_now();
+        }
+        release.send(()).unwrap();
+        assert_eq!(same.join().unwrap().unwrap(), b[7 * G..8 * G]);
+        assert!(matches!(bg.join().unwrap(), Err(Error::Cancelled)));
+    });
+    assert_eq!(fs::read(&dst).unwrap(), b"old");
+    assert_eq!(s.stats().data_bytes, G as u64);
+    assert_eq!(s.stats().repeated_bytes, 0);
+    drop(s);
+    open().download(&dst, None, |_, _| true).unwrap();
+    assert_eq!(fs::read(dst).unwrap(), b);
+    assert_eq!(
+        public_session(&base, dir.path(), &a)
+            .read(0..M as u64, None)
+            .unwrap(),
+        a[..M]
+    );
+    let reqs = log.join().unwrap();
+    assert_eq!(
+        requested(reqs[2..].to_vec()),
+        [(7 * G, 8 * G), (M, 2 * M), (2 * M, SIZE)]
+    );
+}
+
+#[test]
+fn reuse_checks_private_context_and_both_permissions() {
+    let a = sample_bytes();
+    let mut b = a.clone();
+    b[G] ^= 1;
+    let proof = |data: &[u8]| {
+        kitsunebi_core::size::proof_from_answer(
+            *blake3::hash(data).as_bytes(),
+            SIZE as u64,
+            &answer(data, 2 * M, SIZE),
+        )
+        .unwrap()
+    };
+    let (base, log) = server(vec![
+        (200, answer(&a, 0, G)),
+        (200, proof(&b)),
+        (200, proof(&a)),
+        (200, outboard(&b)),
+        (403, vec![]),
+        (200, proof(&b)),
+        (401, vec![]),
+    ]);
+    let dir = tempdir().unwrap();
+    let client = Client::new(&base).unwrap().with_cache(dir.path());
+    let old = local_source(&a);
+    let auth = |owner| Access::Private {
+        issuer: "issuer",
+        owner,
+        namespace: "demo",
+        scope: "scope",
+        passport: "initial",
+    };
+    client
+        .blob(old.root, old.size, auth("alice"))
+        .unwrap()
+        .session(old.disk_bytes)
+        .unwrap()
+        .read(0..1, Some("seed"))
+        .unwrap();
+    let open = |access| {
+        client
+            .blob(*blake3::hash(&b).as_bytes(), old.size, access)
+            .unwrap()
+            .session_from(old.disk_bytes, old)
+            .unwrap()
+    };
+    assert_eq!(open(auth("bob")).reuse_stats().source_unavailable, 1);
+    assert_eq!(open(Access::Public).reuse_stats().source_unavailable, 1);
+    let s = open(auth("alice"));
+    assert_eq!(s.read(0..1, Some("current")).unwrap(), b[..1]);
+    assert_eq!(s.stats().data_bytes, 0);
+    assert!(matches!(
+        s.read(0..1, Some("denied")),
+        Err(Error::Status(403))
+    ));
+    assert!(matches!(
+        s.read(0..1, Some("old-denied")),
+        Err(Error::Status(401))
+    ));
+    let reqs = log.join().unwrap();
+    assert!(reqs[1..].iter().all(|q| !q.contains("/verified ")));
+    assert!(reqs[1..4].iter().all(|q| q.contains("bearer current")));
+    assert!(reqs[6].contains(&blake3::hash(&a).to_string()));
+}

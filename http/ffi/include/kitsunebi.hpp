@@ -250,6 +250,12 @@ public:
 
         void pause(bool paused) const { detail::check(kn_session_pause(handle_.get(), paused)); }
 
+        kn_reuse_report reuse_stats() const {
+            kn_reuse_report report{};
+            detail::check(kn_session_reuse_stats(handle_.get(), &report));
+            return report;
+        }
+
         kn_session_report stats() const {
             kn_session_report report{};
             detail::check(kn_session_stats(handle_.get(), &report));
@@ -261,6 +267,15 @@ public:
         auto auth = credentials(access);
         kn_session* raw = nullptr;
         detail::check(kn_session_new(client_.get(), &blob, access ? &auth : nullptr, disk_bytes, &raw));
+        return Session(raw);
+    }
+
+    Session session_from(const kn_blob& blob, uint64_t disk_bytes,
+                         const kn_local_source& local, const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        kn_session* raw = nullptr;
+        detail::check(kn_session_from(client_.get(), &blob, access ? &auth : nullptr,
+                                      disk_bytes, &local, &raw));
         return Session(raw);
     }
 

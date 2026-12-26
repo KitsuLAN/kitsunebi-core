@@ -40,6 +40,21 @@ int main(int argc, char **argv) {
         auto blob = doc.files.at(0).blob;
         auto bytes = client.read(blob, 1, 4);
         assert(std::string(bytes.begin(), bytes.end()) == "itsu");
+        // The target is the first 12 bytes of the previous 13-byte object.
+        const std::string cache = std::string(argv[4]) + ".cache";
+        {
+            Client seed(argv[1], cache);
+            assert(seed.session(blob, 65536).read(1, 4) == bytes);
+        }
+        kn_blob target{};
+        target.size = 12;
+        const std::string digest = "5b4d7fc1b2c134bcf25b8b6d108e9a1407d3a9ab7be02b42e628d91dae48aa65";
+        for (size_t i = 0; i < 32; ++i)
+            target.root.bytes[i] = static_cast<uint8_t>(std::stoul(digest.substr(2*i, 2), nullptr, 16));
+        Client reopened(argv[1], cache);
+        auto reused = reopened.session_from(target, 65536, {blob, 65536, 0, 0});
+        assert(reused.read(1, 4) == bytes);
+        assert(reused.reuse_stats().accepted_bytes == 12 && reused.stats().response_bytes == 0);
         auto session = client.session(blob, 0);
         session.pause(true);
         assert(session.read(1, 4) == bytes);

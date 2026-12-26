@@ -9,6 +9,8 @@ use std::{
     time::Instant,
 };
 
+mod reuse;
+pub use reuse::{LocalSource, ReuseReport};
 mod import;
 pub use import::ImportReport;
 
@@ -36,6 +38,7 @@ pub struct Session {
     size: u64,
     path: String,
     private: bool,
+    source: Option<reuse::Source>,
     disk: Option<Disk>,
     outboard: Mutex<Option<Arc<tree::Outboard>>>,
     state: Mutex<State>,
@@ -49,6 +52,7 @@ struct State {
     hot: VecDeque<(u64, Arc<[u8]>)>,
     seen: Vec<u64>,
     stats: SessionStats,
+    reuse: ReuseReport,
 }
 
 struct Disk {
@@ -57,6 +61,19 @@ struct Disk {
 }
 
 impl Blob<'_> {
+    fn disk(&self, disk_bytes: u64) -> Option<Disk> {
+        let groups = self.size.div_ceil(G);
+        let slots = (disk_bytes / SLOT).min(groups);
+        self.client
+            .cache
+            .as_ref()
+            .filter(|_| slots > 0)
+            .map(|dir| Disk {
+                path: dir.join(format!("{}.groups-v1", self.cache_key.finalize())),
+                slots,
+            })
+    }
+
     /// One shared handle per object and access context. No retained passport.
     pub fn session(&self, disk_bytes: u64) -> Result<Session> {
         let groups = self.size.div_ceil(G);
@@ -64,22 +81,14 @@ impl Blob<'_> {
         if groups > 1 << 27 {
             return Err(Error::Limit);
         }
-        let slots = (disk_bytes / SLOT).min(groups);
-        let disk = self
-            .client
-            .cache
-            .as_ref()
-            .filter(|_| slots > 0)
-            .map(|dir| Disk {
-                path: dir.join(format!("{}.groups-v1", self.cache_key.finalize())),
-                slots,
-            });
+        let disk = self.disk(disk_bytes);
         Ok(Session {
             client: self.client.clone(),
             root: self.root,
             size: self.size,
             path: self.path.clone(),
             private: self.token.is_some(),
+            source: None,
             disk,
             outboard: Mutex::new(None),
             state: Mutex::new(State {
@@ -141,8 +150,9 @@ impl Session {
         if range.is_empty() && !self.private && self.size != 0 {
             return Ok(Vec::new());
         }
+        let force = self.force_first(passport)?;
         self.state.lock().unwrap().stats.active_reads += 1;
-        let result = self.collect(range, passport, true, self.private || self.size == 0);
+        let result = self.collect(range, passport, true, force);
         let mut state = self.state.lock().unwrap();
         state.stats.active_reads -= 1;
         if let Ok(bytes) = &result {
@@ -166,7 +176,7 @@ impl Session {
             destination,
             passport,
             progress,
-            self.private || self.size == 0,
+            self.force_first(passport)?,
             |_, _| Ok(()),
         )
     }
@@ -313,10 +323,14 @@ impl Session {
             if file.is_none() {
                 *file = self.disk.as_ref().map(Disk::open).transpose()?;
             }
-            if self.cached(at, file)? {
+            if self.cached(at, file)? || self.reuse(at, token, file)? {
                 return Ok(0);
             }
-            while end < limit && end - at < BLOCK && !self.cached(end, file)? {
+            while end < limit
+                && end - at < BLOCK
+                && !self.cached(end, file)?
+                && !self.reuse(end, token, file)?
+            {
                 end = (end + G).min(self.size);
             }
         }

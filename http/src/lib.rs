@@ -12,7 +12,9 @@ mod events;
 pub use events::{SnapshotEvent, Subscription};
 mod snapshots;
 pub use batch::{BatchError, BatchItem, BatchResult};
-pub use download::{Access, Blob, DownloadBlock, ImportReport, Session, SessionStats};
+pub use download::{
+    Access, Blob, DownloadBlock, ImportReport, LocalSource, ReuseReport, Session, SessionStats,
+};
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 
 #[derive(Debug, thiserror::Error)]
