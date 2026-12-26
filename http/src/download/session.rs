@@ -9,6 +9,9 @@ use std::{
     time::Instant,
 };
 
+mod import;
+pub use import::ImportReport;
+
 const G: u64 = tree::GROUP as u64;
 const HOT: usize = 128;
 // Size prefix + at most 32 parent pairs for the supported object sizes.
@@ -34,6 +37,7 @@ pub struct Session {
     path: String,
     private: bool,
     disk: Option<Disk>,
+    outboard: Mutex<Option<Arc<tree::Outboard>>>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -77,6 +81,7 @@ impl Blob<'_> {
             path: self.path.clone(),
             private: self.token.is_some(),
             disk,
+            outboard: Mutex::new(None),
             state: Mutex::new(State {
                 seen: vec![0; groups.div_ceil(64) as usize],
                 ..State::default()
@@ -157,17 +162,30 @@ impl Session {
         if !progress(0, self.size) {
             return Err(Error::Cancelled);
         }
+        self.assemble(
+            destination,
+            passport,
+            progress,
+            self.private || self.size == 0,
+            |_, _| Ok(()),
+        )
+    }
+
+    fn assemble(
+        &self,
+        destination: &Path,
+        passport: Option<&str>,
+        mut progress: impl FnMut(u64, u64) -> bool,
+        force_first: bool,
+        mut prepare: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<()> {
         let mut temp = NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))?;
         let mut hash = blake3::Hasher::new();
         let mut start = 0;
         loop {
             let end = (start + BLOCK).min(self.size);
-            let bytes = self.collect(
-                start..end,
-                passport,
-                false,
-                start == 0 && (self.private || self.size == 0),
-            )?;
+            prepare(start, end)?;
+            let bytes = self.collect(start..end, passport, false, start == 0 && force_first)?;
             temp.write_all(&bytes)?;
             hash.update(&bytes);
             if !progress(end, self.size) {
@@ -246,11 +264,7 @@ impl Session {
 
     fn remember(&self, at: u64, bytes: Vec<u8>) {
         let mut s = self.state.lock().unwrap();
-        s.hot.retain(|(pos, _)| *pos != at);
-        if s.hot.len() == HOT {
-            s.hot.pop_front();
-        }
-        s.hot.push_back((at, bytes.into()));
+        s.remember(at, bytes.into());
         self.changed.notify_all();
     }
 
@@ -413,4 +427,14 @@ fn record_len(size: u64, at: u64, end: u64) -> usize {
             tree::Step::Leaf(_, n) => *n,
         })
         .sum::<usize>()
+}
+
+impl State {
+    fn remember(&mut self, at: u64, bytes: Arc<[u8]>) {
+        self.hot.retain(|(pos, _)| *pos != at);
+        if self.hot.len() == HOT {
+            self.hot.pop_front();
+        }
+        self.hot.push_back((at, bytes));
+    }
 }

@@ -74,6 +74,22 @@ kn_result kn_session_download(const kn_session *, const char *passport, const ch
 kn_result kn_session_pause(const kn_session *, int32_t paused);
 kn_result kn_session_stats(const kn_session *, kn_session_report *out);
 
+/* budget is the maximum outboard size in bytes, independent of disk cache.
+   A successful call can reject individual groups. Inspect rejected_bytes. */
+typedef struct {
+    uint64_t outboard_bytes, fetch_ns, verify_ns, accepted_bytes, rejected_bytes;
+} kn_import_report;
+kn_result kn_session_outboard_len(const kn_session *, uint64_t *out);
+kn_result kn_session_prepare_import(const kn_session *, const char *passport,
+                                    uint64_t budget, kn_import_report *out);
+/* data must stay readable and unchanged for len bytes. Use whole 16 KiB
+   groups at the target offset, including the exact short final group. */
+kn_result kn_session_import_range(const kn_session *, const char *passport, uint64_t offset,
+                                  const uint8_t *data, size_t len, uint64_t budget,
+                                  kn_import_report *out);
+kn_result kn_session_repair(const kn_session *, const char *passport, const char *source,
+                            const char *destination, uint64_t budget, kn_progress progress,
+                            void *context, kn_import_report *out);
 #define KN_MAX_SOURCES 8u
 typedef struct {
     uint64_t requests, body_bytes, payload_bytes, unique_bytes, shortened;

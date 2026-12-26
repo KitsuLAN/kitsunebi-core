@@ -905,3 +905,190 @@ fn session_read_while_download_paused() {
     assert_eq!(requested(log.join().unwrap()), ranges);
     assert_eq!(fs::read(dest).unwrap(), data);
 }
+
+fn outboard(data: &[u8]) -> Vec<u8> {
+    let mut builder = TreeBuilder::new();
+    let mut pairs = builder.update(data);
+    pairs.extend(builder.finish().1);
+    pairs
+}
+
+#[test]
+fn import_rechecks_new_root_and_persists_only_valid_groups() {
+    let old = sample_bytes();
+    let mut next = old.clone();
+    next[G + 5] ^= 1;
+    let cache = tempdir().unwrap();
+    let budget = tree::outboard_len(SIZE as u64);
+    let (base, log) = server(vec![
+        (200, outboard(&old)),
+        (200, outboard(&next)),
+        (200, answer(&next, G, 2 * G)),
+    ]);
+    let v1 = public_session(&base, cache.path(), &old);
+    assert_eq!(
+        v1.import_range(0, &old[..3 * G], budget, None)
+            .unwrap()
+            .accepted_bytes,
+        3 * G as u64
+    );
+    let v2 = public_session(&base, cache.path(), &next);
+    let report = v2.import_range(0, &old[..3 * G], budget, None).unwrap();
+    assert_eq!(
+        (report.accepted_bytes, report.rejected_bytes),
+        (2 * G as u64, G as u64)
+    );
+    assert_eq!(report.outboard_bytes, budget);
+    let wrong = v2
+        .import_range(3 * G as u64, &old[..G], budget, None)
+        .unwrap();
+    assert_eq!(wrong.rejected_bytes, G as u64);
+    let tail = v2
+        .import_range(2 * M as u64, &old[2 * M..], budget, None)
+        .unwrap();
+    assert_eq!((tail.accepted_bytes, tail.outboard_bytes), (731, 0));
+    drop(v2);
+    let restarted = public_session(&base, cache.path(), &next);
+    assert_eq!(
+        restarted.read(0..3 * G as u64, None).unwrap(),
+        next[..3 * G]
+    );
+    assert_eq!(
+        restarted.read(2 * M as u64..SIZE as u64, None).unwrap(),
+        next[2 * M..]
+    );
+    assert_eq!(restarted.stats().data_bytes, G as u64);
+    let requests = log.join().unwrap();
+    assert!(requests[0].contains("/outboard "));
+    assert!(requests[1].contains("/outboard "));
+    assert_ne!(requests[0], requests[1]);
+    assert_eq!(requested(requests[2..].to_vec()), [(G, 2 * G)]);
+}
+
+#[test]
+fn repair_in_place_with_no_disk_cache_and_changed_length() {
+    let mut data = sample_bytes();
+    let old = data[..2 * M].to_vec();
+    data[G + 1] ^= 1;
+    data[M + 3 * G] ^= 1;
+    let changes = [(G, 2 * G), (M + 3 * G, M + 4 * G), (2 * M, SIZE)];
+    let mut replies = vec![(200, outboard(&data))];
+    for (a, b) in changes {
+        replies.push((200, answer(&data, a, b)));
+    }
+    let (base, log) = server(replies);
+    let s = Client::new(&base)
+        .unwrap()
+        .blob(*blake3::hash(&data).as_bytes(), SIZE as u64, Access::Public)
+        .unwrap()
+        .session(0)
+        .unwrap();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("old");
+    fs::write(&path, &old).unwrap();
+    let report = s
+        .repair(&path, &path, s.outboard_len(), None, |_, _| true)
+        .unwrap();
+    assert_eq!(report.accepted_bytes, (2 * M - 2 * G) as u64);
+    assert_eq!(report.rejected_bytes, 2 * G as u64);
+    assert_eq!(s.stats().data_bytes, (2 * G + 731) as u64);
+    assert_eq!(fs::read(path).unwrap(), data);
+    assert_eq!(requested(log.join().unwrap()[1..].to_vec()), changes);
+}
+
+#[test]
+fn import_fails_closed_then_retries_and_repair_can_cancel() {
+    let data = sample_bytes();
+    let mut broken = outboard(&data);
+    broken[0] ^= 1;
+    let (base, log) = server(vec![
+        (200, broken),
+        (200, vec![0; 64]),
+        (200, outboard(&data)),
+    ]);
+    let dir = tempdir().unwrap();
+    let s = public_session(&base, dir.path(), &data);
+    let budget = s.outboard_len();
+    let path = dir.path().join("old");
+    fs::write(&path, &data).unwrap();
+    assert!(matches!(
+        s.prepare_import(budget - 1, None),
+        Err(Error::Limit)
+    ));
+    for (at, bytes) in [
+        (1, &data[..G]),
+        (0, &data[..1]),
+        (u64::MAX, &data[..G]),
+        (SIZE as u64, &data[..G]),
+    ] {
+        assert!(matches!(
+            s.import_range(at, bytes, budget, None),
+            Err(Error::Invalid)
+        ));
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            s.import_range(0, &data[..G], budget, None),
+            Err(Error::Integrity)
+        ));
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert!(matches!(
+        s.repair(&path, &path, budget, None, |done, _| done == 0),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(fs::read(path).unwrap(), data);
+    assert_eq!(s.read(0..1, None).unwrap(), data[..1]);
+    assert!(log.join().unwrap().iter().all(|h| h.contains("/outboard ")));
+}
+
+#[test]
+fn private_import_checks_access_even_with_warm_tree() {
+    let data = sample_bytes();
+    let root = *blake3::hash(&data).as_bytes();
+    let proof =
+        kitsunebi_core::size::proof_from_answer(root, SIZE as u64, &answer(&data, 2 * M, SIZE))
+            .unwrap();
+    let (base, log) = server(vec![
+        (200, outboard(&data)),
+        (200, proof),
+        (403, vec![]),
+        (403, vec![]),
+    ]);
+    let s = Client::new(&base)
+        .unwrap()
+        .blob(
+            root,
+            SIZE as u64,
+            Access::Private {
+                issuer: "a",
+                owner: "b",
+                namespace: "c",
+                scope: "d",
+                passport: "initial",
+            },
+        )
+        .unwrap()
+        .session(0)
+        .unwrap();
+    let budget = s.outboard_len();
+    s.prepare_import(budget, Some("first")).unwrap();
+    assert_eq!(
+        s.import_range(0, &data[..G], budget, Some("current"))
+            .unwrap()
+            .accepted_bytes,
+        G as u64
+    );
+    assert!(matches!(
+        s.import_range(0, &data[..G], budget, Some("expired")),
+        Err(Error::Status(403))
+    ));
+    assert!(matches!(
+        s.read(0..1, Some("expired")),
+        Err(Error::Status(403))
+    ));
+    let requests = log.join().unwrap();
+    assert!(requests[0].contains("/outboard ") && requests[0].contains("bearer first"));
+    assert!(requests[1].contains("/size-proof ") && requests[1].contains("bearer current"));
+    assert!(requests[2].contains("/size-proof ") && requests[2].contains("bearer expired"));
+}

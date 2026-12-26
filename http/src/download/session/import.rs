@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use super::*;
+use kitsunebi_core::size;
+
+#[derive(Default, Debug, Clone, Copy)]
+#[repr(C)]
+pub struct ImportReport {
+    pub outboard_bytes: u64,
+    pub fetch_ns: u64,
+    pub verify_ns: u64,
+    pub accepted_bytes: u64,
+    pub rejected_bytes: u64,
+}
+
+impl Session {
+    pub fn outboard_len(&self) -> u64 {
+        tree::outboard_len(self.size)
+    }
+
+    // Only metadata users wait on this lock. Gameplay reads keep their lane.
+    fn metadata(
+        &self,
+        budget: u64,
+        passport: Option<&str>,
+        report: &mut ImportReport,
+    ) -> Result<Arc<tree::Outboard>> {
+        self.authorize(passport)?;
+        let len = self.outboard_len();
+        if len > budget || len > isize::MAX as u64 {
+            return Err(Error::Limit);
+        }
+        let base = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
+        let mut slot = self.outboard.lock().unwrap();
+        if let Some(tree) = slot.as_ref() {
+            let tree = tree.clone();
+            drop(slot);
+            if self.private {
+                let proof = self.client.get(
+                    &format!("{base}/size-proof"),
+                    passport,
+                    None,
+                    size::MAX_PROOF as u64,
+                )?;
+                self.state.lock().unwrap().stats.response_bytes += proof.len() as u64;
+                if !size::verify(self.root, self.size, &proof) {
+                    return Err(Error::Integrity);
+                }
+            }
+            return Ok(tree);
+        }
+        let mut pairs = Vec::new();
+        if len != 0 || self.private {
+            let start = Instant::now();
+            let mut response = self
+                .client
+                .open_get(&format!("{base}/outboard"), passport, None)?;
+            pairs
+                .try_reserve_exact(len as usize)
+                .map_err(|_| Error::Limit)?;
+            pairs.resize(len as usize, 0);
+            let mut reader = response.body_mut().as_reader();
+            self.receive_exact(&mut reader, &mut pairs)?;
+            if reader.read(&mut [0]).map_err(|_| Error::Transport)? != 0 {
+                self.state.lock().unwrap().stats.response_bytes += 1;
+                return Err(Error::Integrity);
+            }
+            report.fetch_ns = start.elapsed().as_nanos() as u64;
+            report.outboard_bytes = len;
+        }
+        let start = Instant::now();
+        let tree =
+            Arc::new(tree::Outboard::new(self.root, self.size, pairs).ok_or(Error::Integrity)?);
+        report.verify_ns = start.elapsed().as_nanos() as u64;
+        *slot = Some(tree.clone());
+        Ok(tree)
+    }
+
+    /// Explicit warm-up. Import and repair also load metadata on demand.
+    pub fn prepare_import(&self, budget: u64, passport: Option<&str>) -> Result<ImportReport> {
+        let mut report = ImportReport::default();
+        self.metadata(budget, passport, &mut report)?;
+        Ok(report)
+    }
+
+    /// Offset in the target. Supply whole groups including the exact final tail.
+    pub fn import_range(
+        &self,
+        at: u64,
+        data: &[u8],
+        budget: u64,
+        passport: Option<&str>,
+    ) -> Result<ImportReport> {
+        let end = at.checked_add(data.len() as u64).ok_or(Error::Invalid)?;
+        if data.is_empty() || at % G != 0 || end > self.size || (end != self.size && end % G != 0) {
+            return Err(Error::Invalid);
+        }
+        let mut report = ImportReport::default();
+        let tree = self.metadata(budget, passport, &mut report)?;
+        self.import_groups(&tree, at, data, &mut report, false)?;
+        Ok(report)
+    }
+
+    fn import_groups(
+        &self,
+        tree: &tree::Outboard,
+        mut at: u64,
+        data: &[u8],
+        report: &mut ImportReport,
+        background: bool,
+    ) -> Result<()> {
+        let mut file = None;
+        for bytes in data.chunks(tree::GROUP) {
+            let n = bytes.len() as u64;
+            let Some(record) = tree.verified_record(at, bytes) else {
+                report.rejected_bytes += n;
+                at += n;
+                continue;
+            };
+            // Serialize slot writes with network fills. Never hold the scheduler
+            // mutex while reading candidates, hashing or calling user code.
+            let mut state = self.state.lock().unwrap();
+            while state.busy || state.stats.active_reads != 0 || (background && state.paused) {
+                state = self.changed.wait(state).unwrap();
+            }
+            if let Some(disk) = &self.disk {
+                if file.is_none() {
+                    file = Some(disk.open()?);
+                }
+                if let Some(f) = file.as_mut() {
+                    disk.seek(f, at)?;
+                    f.write_all(&record)?;
+                }
+            }
+            state.remember(at, bytes.into());
+            drop(state);
+            self.changed.notify_all();
+            report.accepted_bytes += n;
+            at += n;
+        }
+        Ok(())
+    }
+
+    /// Recheck a previous installation in bounded windows. Missing groups and
+    /// changed groups are filled by the usual verified range scheduler.
+    pub fn repair(
+        &self,
+        source: &Path,
+        destination: &Path,
+        budget: u64,
+        passport: Option<&str>,
+        mut progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<ImportReport> {
+        self.authorize(passport)?;
+        if !progress(0, self.size) {
+            return Err(Error::Cancelled);
+        }
+        let mut report = ImportReport::default();
+        let tree = self.metadata(budget, passport, &mut report)?;
+        let mut old = fs::File::open(source)?;
+        let available = old.metadata()?.len().min(self.size);
+        let mut buf = vec![0; BLOCK as usize];
+        self.assemble(destination, passport, progress, false, |start, end| {
+            let len = end.min(available).saturating_sub(start) as usize;
+            if len != 0 {
+                old.read_exact(&mut buf[..len])?;
+                self.import_groups(&tree, start, &buf[..len], &mut report, true)?;
+            }
+            Ok(())
+        })?;
+        Ok(report)
+    }
+}

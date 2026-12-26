@@ -331,6 +331,75 @@ impl Decoder {
     }
 }
 
+/// Размер post-order дерева без префикса длины файла.
+pub fn outboard_len(size: u64) -> u64 {
+    size.div_ceil(GROUP as u64).saturating_sub(1) * 64
+}
+
+/// Проверенные пары дерева. Для одной группы пар нет, проверяется сама группа.
+pub struct Outboard {
+    root: [u8; 32],
+    size: u64,
+    pairs: Vec<u8>,
+}
+
+impl Outboard {
+    /// Проверить все внутренние узлы перед повторным использованием метаданных.
+    pub fn new(root: [u8; 32], size: u64, pairs: Vec<u8>) -> Option<Self> {
+        if pairs.len() as u64 != outboard_len(size)
+            || (size == 0 && blake3::hash(&[]).as_bytes() != &root)
+            || !Self::valid(&pairs, root, true)
+        {
+            return None;
+        }
+        Some(Self { root, size, pairs })
+    }
+
+    fn valid(pairs: &[u8], expected: ChainingValue, root: bool) -> bool {
+        if pairs.is_empty() {
+            return true;
+        }
+        // Post-order: две ветви, затем пара их корней. Левая ветвь полная.
+        let (children, pair) = pairs.split_at(pairs.len() - 64);
+        let l = pair[..32].try_into().expect("32 байта");
+        let r = pair[32..].try_into().expect("32 байта");
+        let actual = if root {
+            *merge_subtrees_root(&l, &r, Mode::Hash).as_bytes()
+        } else {
+            merge_subtrees_non_root(&l, &r, Mode::Hash)
+        };
+        let left_groups = 1usize << (pairs.len() / 64).ilog2();
+        let (left, right) = children.split_at((left_groups - 1) * 64);
+        actual == expected && Self::valid(left, l, false) && Self::valid(right, r, false)
+    }
+
+    /// Проверить полную группу по целевому смещению. Результат совместим с
+    /// ответом verified для одной группы и пригоден для дискового кеша.
+    pub fn verified_record(&self, at: u64, bytes: &[u8]) -> Option<Vec<u8>> {
+        if at >= self.size
+            || at % GROUP as u64 != 0
+            || bytes.len() as u64 != (self.size - at).min(GROUP as u64)
+        {
+            return None;
+        }
+        let end = at + bytes.len() as u64;
+        let mut record = Vec::with_capacity(8 + bytes.len() + 64 * 32);
+        record.extend_from_slice(&self.size.to_le_bytes());
+        for step in plan(self.size, at, end).2 {
+            match step {
+                Step::Parent(pos) => {
+                    let i = usize::try_from(pos).ok()?;
+                    record.extend_from_slice(self.pairs.get(i..i + 64)?);
+                }
+                Step::Leaf(..) => record.extend_from_slice(bytes),
+            }
+        }
+        let mut decoder = Decoder::new(self.root, self.size, at, end);
+        let pieces = decoder.push(&record).ok()?;
+        (decoder.finished() && pieces.len() == 1 && pieces[0].offset == at).then_some(record)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +442,33 @@ mod tests {
         33 * GROUP + 5,
         100 * GROUP + 12_345,
     ];
+
+    #[test]
+    fn validated_outboard_reconstructs_single_group_answers() {
+        for size in SIZES {
+            let data = bytes(size);
+            let (root, mut pairs) = build(&data, GROUP);
+            let size = size as u64;
+            assert_eq!(pairs.len() as u64, outboard_len(size));
+            let tree = Outboard::new(root, size, pairs.clone()).unwrap();
+            assert!(tree.verified_record(size, &[]).is_none());
+            for (index, group) in data.chunks(GROUP).enumerate() {
+                let at = (index * GROUP) as u64;
+                let record = tree.verified_record(at, group).unwrap();
+                assert_eq!(
+                    decode(root, size, at, at + group.len() as u64, &record).unwrap(),
+                    group
+                );
+                let mut bad = group.to_vec();
+                bad[0] ^= 1;
+                assert!(tree.verified_record(at, &bad).is_none());
+            }
+            if !pairs.is_empty() {
+                pairs[0] ^= 1;
+                assert!(Outboard::new(root, size, pairs).is_none());
+            }
+        }
+    }
 
     #[test]
     fn root_is_blake3_and_outboard_is_bao_tree_post_order() {

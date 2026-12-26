@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
-use kitsunebi_http::{Session, SessionStats};
+use kitsunebi_http::{ImportReport, Session, SessionStats};
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kn_session_new(
@@ -95,4 +95,72 @@ extern "C" fn kn_session_pause(session: Option<&Session>, paused: i32) -> Status
 #[unsafe(no_mangle)]
 extern "C" fn kn_session_stats(session: Option<&Session>, out: Out<'_, SessionStats>) -> Status {
     output(out, || Ok(session.ok_or(Error::Invalid)?.stats()))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_session_outboard_len(session: Option<&Session>, out: Out<'_, u64>) -> Status {
+    output(out, || Ok(session.ok_or(Error::Invalid)?.outboard_len()))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_session_prepare_import(
+    session: Option<&Session>,
+    passport: *const c_char,
+    budget: u64,
+    out: Out<'_, ImportReport>,
+) -> Status {
+    output(out, || {
+        session
+            .ok_or(Error::Invalid)?
+            .prepare_import(budget, unsafe { token(passport)? })
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_session_import_range(
+    session: Option<&Session>,
+    passport: *const c_char,
+    offset: u64,
+    data: *const u8,
+    len: usize,
+    budget: u64,
+    out: Out<'_, ImportReport>,
+) -> Status {
+    output(out, || {
+        if data.is_null() || len == 0 || len > isize::MAX as usize {
+            return Err(Error::Invalid);
+        }
+        // SAFETY: caller supplies a readable buffer for the duration of this call.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        session
+            .ok_or(Error::Invalid)?
+            .import_range(offset, bytes, budget, unsafe { token(passport)? })
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_session_repair(
+    session: Option<&Session>,
+    passport: *const c_char,
+    source: *const c_char,
+    destination: *const c_char,
+    budget: u64,
+    cb: Option<Progress>,
+    context: *mut c_void,
+    out: Out<'_, ImportReport>,
+) -> Status {
+    output(out, || {
+        let src = unsafe { string(source)? };
+        let dest = unsafe { string(destination)? };
+        if src.is_empty() || dest.is_empty() {
+            return Err(Error::Invalid);
+        }
+        session.ok_or(Error::Invalid)?.repair(
+            Path::new(src),
+            Path::new(dest),
+            budget,
+            unsafe { token(passport)? },
+            |done, total| cb.is_none_or(|f| f(context, done, total) != 0),
+        )
+    })
 }

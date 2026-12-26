@@ -46,6 +46,14 @@ int main(int argc, char **argv) {
         session.pause(false);
         session.download(argv[4]);
         assert(session.stats().hit_groups == 1 && session.stats().published_bytes == 13);
+        auto next = client.session(blob, 0);
+        assert(next.outboard_len() == 0 && next.prepare_import(0).outboard_bytes == 0);
+        auto local = session.read(0, 13);
+        assert(next.import_range(0, local.data(), local.size(), 0).accepted_bytes == 13);
+        local[3] ^= 1;
+        assert(next.import_range(0, local.data(), local.size(), 0).rejected_bytes == 13);
+        assert(next.repair(argv[4], argv[4], 0).accepted_bytes == 13);
+        assert(next.stats().response_bytes == 0);
         std::ofstream(argv[4]) << "old";
         try {
             client.download(blob, argv[4], [](auto done, auto) { return done == 0; });

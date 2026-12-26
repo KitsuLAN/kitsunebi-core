@@ -142,3 +142,26 @@ auto report = session.stats();
 kn_session_pause, kn_session_stats и kn_session_free. Освобождайте сессию
 после завершения всех вызовов. Новые символы требуют пересборки библиотеки.
 [Лимиты, доступ и счётчики](../README.md#сессия-объекта-для-чтения-во-время-загрузки).
+
+## Обновление из локальной копии
+
+```cpp
+auto next = client.session(newBlob, 0);
+constexpr uint64_t budget = 128ULL << 20;
+if (next.outboard_len() <= budget) {
+    auto report = next.repair(installedPath, installedPath, budget, progress);
+    // report.accepted_bytes и report.rejected_bytes относятся к старому файлу.
+} else {
+    next.download(installedPath, progress);
+}
+```
+
+Для произвольного источника используйте
+`next.import_range(targetOffset, data, length, budget)`. Буфер должен
+оставаться доступным и неизменным до возврата. Передавайте целые группы
+по 16 КиБ и точный хвост. Для предварительного получения метаданных есть
+`next.prepare_import(budget)`. В закрытом режиме передавайте паспорт
+последним аргументом каждой операции импорта или ремонта. В C доступны
+kn_session_outboard_len, kn_session_prepare_import, kn_session_import_range,
+kn_session_repair. Для новых символов пересоберите библиотеку.
+[Методика замеров и ограничения](../README.md#стоимость-метаданных).

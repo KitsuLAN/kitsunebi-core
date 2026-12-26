@@ -213,6 +213,41 @@ public:
             detail::check(result);
         }
 
+        uint64_t outboard_len() const {
+            uint64_t length{};
+            detail::check(kn_session_outboard_len(handle_.get(), &length));
+            return length;
+        }
+
+        kn_import_report prepare_import(uint64_t budget, const std::string& passport = {}) const {
+            kn_import_report report{};
+            detail::check(kn_session_prepare_import(handle_.get(),
+                          passport.empty() ? nullptr : detail::text(passport), budget, &report));
+            return report;
+        }
+
+        kn_import_report import_range(uint64_t offset, const uint8_t* data, size_t length,
+                                      uint64_t budget, const std::string& passport = {}) const {
+            kn_import_report report{};
+            detail::check(kn_session_import_range(handle_.get(),
+                          passport.empty() ? nullptr : detail::text(passport),
+                          offset, data, length, budget, &report));
+            return report;
+        }
+
+        kn_import_report repair(const std::string& source, const std::string& destination,
+                                uint64_t budget, const Progress& progress = {},
+                                const std::string& passport = {}) const {
+            kn_import_report report{};
+            Callback cb{progress, {}};
+            auto result = kn_session_repair(handle_.get(), passport.empty() ? nullptr : detail::text(passport),
+                                            detail::text(source), detail::text(destination), budget,
+                                            progress ? Callback::invoke : nullptr, &cb, &report);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(result);
+            return report;
+        }
+
         void pause(bool paused) const { detail::check(kn_session_pause(handle_.get(), paused)); }
 
         kn_session_report stats() const {
