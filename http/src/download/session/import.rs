@@ -17,7 +17,7 @@ impl Session {
         tree::outboard_len(self.size)
     }
 
-    // Only metadata users wait on this lock. Gameplay reads keep their lane.
+    // Only metadata users wait on this lock. Urgent reads keep their lane.
     fn metadata(
         &self,
         budget: u64,
