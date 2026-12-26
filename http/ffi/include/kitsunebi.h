@@ -56,6 +56,24 @@ kn_result kn_manifest_include(const kn_manifest *, size_t index, kn_hash *out);
    The caller owns dst; NULL is valid for len == 0. */
 kn_result kn_read(const kn_client *, const kn_blob *, const kn_access *access,
                   uint64_t offset, uint8_t *dst, size_t len);
+/* Shared across calling threads. Free only after all calls have returned.
+   No borrowed fields retained. Supply a current passport on every private
+   read/download, NULL on public calls. Zero disk_bytes disables persistence. */
+typedef struct kn_session kn_session;
+typedef struct {
+    uint64_t read_bytes, published_bytes, response_bytes, data_bytes;
+    uint64_t repeated_bytes, hit_groups, queue_ns, active_reads;
+} kn_session_report;
+kn_result kn_session_new(const kn_client *, const kn_blob *, const kn_access *,
+                         uint64_t disk_bytes, kn_session **out);
+void kn_session_free(kn_session *);
+kn_result kn_session_read(const kn_session *, const char *passport, uint64_t offset,
+                          uint8_t *dst, size_t len);
+kn_result kn_session_download(const kn_session *, const char *passport, const char *destination,
+                              kn_progress progress, void *context);
+kn_result kn_session_pause(const kn_session *, int32_t paused);
+kn_result kn_session_stats(const kn_session *, kn_session_report *out);
+
 #define KN_MAX_SOURCES 8u
 typedef struct {
     uint64_t requests, body_bytes, payload_bytes, unique_bytes, shortened;

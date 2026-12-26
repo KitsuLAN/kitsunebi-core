@@ -23,6 +23,12 @@ int main(int argc, char **argv) {
             blob.root.bytes[i] = static_cast<uint8_t>(std::stoul(hex.substr(2*i, 2), nullptr, 16));
         auto bytes = client.read(blob, 0, 13, &access);
         assert(std::string(bytes.begin(), bytes.end()) == "Kitsunebi v1\n");
+        auto session = client.session(blob, 0, &access);
+        assert(session.read(0, 13, token) == bytes);
+        try {
+            session.read(0, 13, "bad");
+            assert(false);
+        } catch (const Error& e) { assert(e.result.code == KN_HTTP && e.result.http_status == 401); }
         return 0;
     }
     try {
@@ -34,6 +40,12 @@ int main(int argc, char **argv) {
         auto blob = doc.files.at(0).blob;
         auto bytes = client.read(blob, 1, 4);
         assert(std::string(bytes.begin(), bytes.end()) == "itsu");
+        auto session = client.session(blob, 0);
+        session.pause(true);
+        assert(session.read(1, 4) == bytes);
+        session.pause(false);
+        session.download(argv[4]);
+        assert(session.stats().hit_groups == 1 && session.stats().published_bytes == 13);
         std::ofstream(argv[4]) << "old";
         try {
             client.download(blob, argv[4], [](auto done, auto) { return done == 0; });

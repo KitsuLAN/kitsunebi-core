@@ -11,6 +11,13 @@ use tempfile::tempdir;
 const M: usize = 1024 * 1024;
 
 fn server(replies: Vec<(u16, Vec<u8>)>) -> (String, thread::JoinHandle<Vec<String>>) {
+    server_with_hook(replies, |_| {})
+}
+
+fn server_with_hook(
+    replies: Vec<(u16, Vec<u8>)>,
+    mut before_body: impl FnMut(usize) + Send + 'static,
+) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
@@ -35,6 +42,7 @@ fn server(replies: Vec<(u16, Vec<u8>)>) -> (String, thread::JoinHandle<Vec<Strin
                 "HTTP/1.1 {status} Test\r\n{redirect}Content-Length: {length}\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
+            before_body(requests.len());
             socket.write_all(&body).unwrap();
         }
         requests
@@ -634,4 +642,266 @@ fn parallel_validates_before_connecting() {
         .download_parallel(&[], root, 0, &path, |_, _| true)
         .unwrap();
     assert_eq!(fs::metadata(path).unwrap().len(), 0);
+}
+
+const G: usize = tree::GROUP;
+const SIZE: usize = 2 * M + 731;
+
+fn sample_bytes() -> Vec<u8> {
+    let mut data = vec![0; SIZE];
+    blake3::Hasher::new()
+        .update(b"session fixture")
+        .finalize_xof()
+        .fill(&mut data);
+    data
+}
+
+fn public_session(base: &str, dir: &std::path::Path, data: &[u8]) -> kitsunebi_http::Session {
+    Client::new(base)
+        .unwrap()
+        .with_cache(dir)
+        .blob(
+            *blake3::hash(data).as_bytes(),
+            data.len() as u64,
+            Access::Public,
+        )
+        .unwrap()
+        .session(3 * M as u64)
+        .unwrap()
+}
+
+fn requested(log: Vec<String>) -> Vec<(usize, usize)> {
+    log.iter()
+        .map(|headers| {
+            let range = headers
+                .lines()
+                .find_map(|s| s.strip_prefix("range: bytes="))
+                .unwrap();
+            let (a, b) = range.split_once('-').unwrap();
+            (a.parse().unwrap(), b.parse::<usize>().unwrap() + 1)
+        })
+        .collect()
+}
+
+#[test]
+fn session_resume() {
+    let data = sample_bytes();
+    let cache = tempdir().unwrap();
+    let ranges = [
+        (0, 4 * G),
+        (4 * G, 5 * G),
+        (5 * G, M),
+        (M, 2 * M),
+        (2 * M, SIZE),
+    ];
+    let replies: Vec<_> = ranges
+        .iter()
+        .map(|&(a, b)| (200, answer(&data, a, b)))
+        .collect();
+    let wire = replies[2..]
+        .iter()
+        .map(|(_, b)| b.len() as u64)
+        .sum::<u64>();
+    let (base, log) = server(replies);
+    let s = public_session(&base, cache.path(), &data);
+    for (a, b) in [(0, 4 * G), (G, 2 * G), (3 * G, 5 * G), (G - 1, G + 3)] {
+        assert_eq!(s.read(a as u64..b as u64, None).unwrap(), data[a..b]);
+    }
+    assert_eq!(s.stats().data_bytes, 5 * G as u64);
+    assert_eq!(s.stats().hit_groups, 4);
+    drop(s);
+    let s = public_session(&base, cache.path(), &data);
+    let dest = cache.path().join("file");
+    s.download(&dest, None, |_, _| true).unwrap();
+    assert_eq!(fs::read(dest).unwrap(), data);
+    let stats = s.stats();
+    assert_eq!(stats.response_bytes, wire);
+    assert_eq!(stats.data_bytes, 2_015_963);
+    assert_eq!(stats.repeated_bytes, 0);
+    let actual = requested(log.join().unwrap());
+    assert_eq!(actual, ranges);
+    assert_eq!(
+        actual[2..].iter().map(|&(a, b)| b - a).sum::<usize>(),
+        2_015_963
+    );
+}
+
+#[test]
+fn session_corruption_and_cancel() {
+    let data = sample_bytes();
+    let cache = tempdir().unwrap();
+    let mut bad = answer(&data, 0, G);
+    bad[8] ^= 1;
+    let (base, log) = server(vec![
+        (200, answer(&data, 0, 2 * G)),
+        (200, bad),
+        (200, answer(&data, 0, G)),
+    ]);
+    let s = public_session(&base, cache.path(), &data);
+    s.read(0..(2 * G) as u64, None).unwrap();
+    drop(s);
+    let path = fs::read_dir(cache.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[1000] ^= 1;
+    fs::write(path, bytes).unwrap();
+    let s = public_session(&base, cache.path(), &data);
+    let dest = cache.path().join("old");
+    fs::write(&dest, b"old").unwrap();
+    assert!(matches!(
+        s.download(&dest, None, |_, _| true),
+        Err(Error::Integrity)
+    ));
+    assert_eq!(fs::read(&dest).unwrap(), b"old");
+    assert_eq!(s.read(0..(2 * G) as u64, None).unwrap(), data[..2 * G]);
+    assert_eq!(requested(log.join().unwrap()), [(0, 2 * G), (0, G), (0, G)]);
+    let (base, log) = server(vec![(200, answer(&data, 2 * G, M))]);
+    let s = public_session(&base, cache.path(), &data);
+    assert!(matches!(
+        s.download(&dest, None, |done, _| done == 0),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(fs::read(dest).unwrap(), b"old");
+    assert_eq!(requested(log.join().unwrap()), [(2 * G, M)]);
+}
+
+#[test]
+fn session_urgent_before_next_background_range() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let data = sample_bytes();
+    let cache = tempdir().unwrap();
+    let ranges = [(0, M), (2 * M, SIZE), (M, 2 * M)];
+    let replies = ranges
+        .iter()
+        .map(|&(a, b)| (200, answer(&data, a, b)))
+        .collect();
+    let (started, wait) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let (base, log) = server_with_hook(replies, move |n| {
+        if n == 1 {
+            started.send(()).unwrap();
+            gate.recv_timeout(timeout).unwrap();
+        }
+    });
+    let s = public_session(&base, cache.path(), &data);
+    let dest = cache.path().join("complete");
+    thread::scope(|scope| {
+        let bg = scope.spawn(|| s.download(&dest, None, |_, _| true));
+        wait.recv_timeout(timeout).unwrap();
+        let same = scope.spawn(|| s.read(G as u64..2 * G as u64, None));
+        let tail = scope.spawn(|| s.read(2 * M as u64..SIZE as u64, None));
+        let now = Instant::now();
+        while s.stats().active_reads != 2 {
+            assert!(now.elapsed() < timeout);
+            thread::yield_now();
+        }
+        release.send(()).unwrap();
+        assert_eq!(same.join().unwrap().unwrap(), data[G..2 * G]);
+        assert_eq!(tail.join().unwrap().unwrap(), data[2 * M..]);
+        bg.join().unwrap().unwrap();
+    });
+    assert_eq!(requested(log.join().unwrap()), ranges);
+    assert_eq!(fs::read(dest).unwrap(), data);
+    assert_eq!(s.stats().repeated_bytes, 0);
+    assert!(s.stats().queue_ns > 0);
+}
+
+#[test]
+fn session_pause_and_bounded_cache() {
+    let data = sample_bytes();
+    let cache = tempdir().unwrap();
+    let (base, log) = server(vec![
+        (200, answer(&data, 0, G)),
+        (200, answer(&data, G, 2 * G)),
+        (200, answer(&data, 0, G)),
+    ]);
+    let client = Client::new(&base).unwrap().with_cache(cache.path());
+    let blob = client
+        .blob(*blake3::hash(&data).as_bytes(), SIZE as u64, Access::Public)
+        .unwrap();
+    let s = blob.session(20_000).unwrap();
+    s.pause(true);
+    assert_eq!(s.read(0..1, None).unwrap(), data[..1]);
+    assert_eq!(
+        s.read(G as u64..G as u64 + 1, None).unwrap(),
+        data[G..G + 1]
+    );
+    drop(s);
+    let s = blob.session(20_000).unwrap();
+    assert_eq!(
+        s.read(G as u64..G as u64 + 1, None).unwrap(),
+        data[G..G + 1]
+    );
+    assert_eq!(s.read(0..1, None).unwrap(), data[..1]);
+    assert_eq!(requested(log.join().unwrap()), [(0, G), (G, 2 * G), (0, G)]);
+    assert!(
+        fs::read_dir(cache.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len()
+            <= 20_000
+    );
+}
+
+#[test]
+fn session_keeps_verified_prefix_on_network_corruption() {
+    let data = sample_bytes();
+    let cache = tempdir().unwrap();
+    let mut broken = answer(&data, 0, 2 * G);
+    *broken.last_mut().unwrap() ^= 1;
+    let (base, log) = server(vec![(200, broken), (200, answer(&data, G, 2 * G))]);
+    let s = public_session(&base, cache.path(), &data);
+    assert!(matches!(
+        s.read(0..2 * G as u64, None),
+        Err(Error::Integrity)
+    ));
+    assert_eq!(s.read(0..2 * G as u64, None).unwrap(), data[..2 * G]);
+    assert_eq!(s.stats().repeated_bytes, G as u64);
+    assert_eq!(requested(log.join().unwrap()), [(0, 2 * G), (G, 2 * G)]);
+}
+
+#[test]
+fn session_read_while_download_paused() {
+    let data = sample_bytes();
+    let cache = tempdir().unwrap();
+    let ranges = [(0, M), (2 * M, SIZE), (M, 2 * M)];
+    let replies = ranges
+        .iter()
+        .map(|&(a, b)| (200, answer(&data, a, b)))
+        .collect();
+    let (base, log) = server(replies);
+    let s = public_session(&base, cache.path(), &data);
+    let dest = cache.path().join("assembled");
+    let (paused, wait) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let bg = scope.spawn(|| {
+            s.download(&dest, None, |done, _| {
+                if done == M as u64 {
+                    s.pause(true);
+                    paused.send(()).unwrap();
+                }
+                true
+            })
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let tail = s.read(2 * M as u64..SIZE as u64, None);
+        s.pause(false);
+        assert_eq!(tail.unwrap(), data[2 * M..]);
+        bg.join().unwrap().unwrap();
+    });
+    assert_eq!(requested(log.join().unwrap()), ranges);
+    assert_eq!(fs::read(dest).unwrap(), data);
 }

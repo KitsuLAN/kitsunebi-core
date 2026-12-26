@@ -119,3 +119,26 @@ for (const auto& source : report.sources)
 При ошибке или отмене C оставляет отчёт без изменений, C++ выбрасывает
 исключение. Основной узел идёт первым, затем до семи зеркал. Для отмены
 верните ноль из обработчика прогресса. [Значения счётчиков и ограничения](../README.md#к46-параллельное-скачивание-публичного-файла).
+
+## Общая сессия C++17
+
+```cpp
+// client создан с каталогом кеша, blob получен из проверенного манифеста.
+auto session = client.session(blob, 128ULL << 20);
+auto background = std::async(std::launch::async, [&] {
+    session.download(destination, [&](auto, auto) { return !cancel.load(); });
+});
+auto bytes = session.read(16384, 4096); // смещение и длина
+background.get();
+auto report = session.stats();
+```
+
+Подключите `<future>` и `<atomic>`, задайте `std::atomic_bool cancel{false}`
+и путь destination. Для паузы вызовите `session.pause(true)`, для продолжения
+или обработки выставленного флага отмены — `session.pause(false)`.
+При закрытом доступе передайте &access третьим аргументом client.session,
+затем актуальный паспорт третьим аргументом read и download.
+В C используйте kn_session_new, kn_session_read, kn_session_download,
+kn_session_pause, kn_session_stats и kn_session_free. Освобождайте сессию
+после завершения всех вызовов. Новые символы требуют пересборки библиотеки.
+[Лимиты, доступ и счётчики](../README.md#сессия-объекта-для-чтения-во-время-загрузки).

@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use super::{
+    BLOCK, Blob, Client, Error, NamedTempFile, Range, Read, Result, Seek, SeekFrom, Write, fs, tree,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    time::Instant,
+};
+
+const G: u64 = tree::GROUP as u64;
+const HOT: usize = 128;
+// Size prefix + at most 32 parent pairs for the supported object sizes.
+const SLOT: u64 = G + 8 + 32 * 64;
+
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct SessionStats {
+    pub read_bytes: u64,
+    pub published_bytes: u64,
+    pub response_bytes: u64,
+    pub data_bytes: u64,
+    pub repeated_bytes: u64,
+    pub hit_groups: u64,
+    pub queue_ns: u64,
+    pub active_reads: u64,
+}
+
+pub struct Session {
+    client: Client,
+    root: [u8; 32],
+    size: u64,
+    path: String,
+    private: bool,
+    disk: Option<Disk>,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    busy: bool,
+    paused: bool,
+    hot: VecDeque<(u64, Arc<[u8]>)>,
+    seen: Vec<u64>,
+    stats: SessionStats,
+}
+
+struct Disk {
+    path: PathBuf,
+    slots: u64,
+}
+
+impl Blob<'_> {
+    /// One shared handle per object and access context. No retained passport.
+    pub fn session(&self, disk_bytes: u64) -> Result<Session> {
+        let groups = self.size.div_ceil(G);
+        // Keep the retransmission bitmap bounded to 16 MiB (2 TiB object).
+        if groups > 1 << 27 {
+            return Err(Error::Limit);
+        }
+        let slots = (disk_bytes / SLOT).min(groups);
+        let disk = self
+            .client
+            .cache
+            .as_ref()
+            .filter(|_| slots > 0)
+            .map(|dir| Disk {
+                path: dir.join(format!("{}.groups-v1", self.cache_key.finalize())),
+                slots,
+            });
+        Ok(Session {
+            client: self.client.clone(),
+            root: self.root,
+            size: self.size,
+            path: self.path.clone(),
+            private: self.token.is_some(),
+            disk,
+            state: Mutex::new(State {
+                seen: vec![0; groups.div_ceil(64) as usize],
+                ..State::default()
+            }),
+            changed: Condvar::new(),
+        })
+    }
+}
+
+// Direct-mapped slots. A collision, partial write or stale record cannot be
+// trusted: decode against the requested offset and root on every disk hit.
+impl Disk {
+    fn open(&self) -> Result<fs::File> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&self.path)?;
+        if file.metadata()?.len() > self.slots * SLOT {
+            file.set_len(self.slots * SLOT)?;
+        }
+        Ok(file)
+    }
+
+    fn seek(&self, file: &mut fs::File, at: u64) -> Result<()> {
+        file.seek(SeekFrom::Start((at / G % self.slots) * SLOT))?;
+        Ok(())
+    }
+}
+
+impl Session {
+    pub fn stats(&self) -> SessionStats {
+        self.state.lock().unwrap().stats
+    }
+
+    pub fn pause(&self, paused: bool) {
+        self.state.lock().unwrap().paused = paused;
+        self.changed.notify_all();
+    }
+
+    fn authorize(&self, passport: Option<&str>) -> Result<()> {
+        if self.private != passport.is_some() || passport.is_some_and(|p| p.trim().is_empty()) {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, range: Range<u64>, passport: Option<&str>) -> Result<Vec<u8>> {
+        self.authorize(passport)?;
+        if range.start > range.end || range.end > self.size || range.end - range.start > BLOCK {
+            return Err(Error::Invalid);
+        }
+        if range.is_empty() && !self.private && self.size != 0 {
+            return Ok(Vec::new());
+        }
+        self.state.lock().unwrap().stats.active_reads += 1;
+        let result = self.collect(range, passport, true, self.private || self.size == 0);
+        let mut state = self.state.lock().unwrap();
+        state.stats.active_reads -= 1;
+        if let Ok(bytes) = &result {
+            state.stats.read_bytes += bytes.len() as u64;
+        }
+        self.changed.notify_all();
+        result
+    }
+
+    pub fn download(
+        &self,
+        destination: &Path,
+        passport: Option<&str>,
+        mut progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<()> {
+        self.authorize(passport)?;
+        if !progress(0, self.size) {
+            return Err(Error::Cancelled);
+        }
+        let mut temp = NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))?;
+        let mut hash = blake3::Hasher::new();
+        let mut start = 0;
+        loop {
+            let end = (start + BLOCK).min(self.size);
+            let bytes = self.collect(
+                start..end,
+                passport,
+                false,
+                start == 0 && (self.private || self.size == 0),
+            )?;
+            temp.write_all(&bytes)?;
+            hash.update(&bytes);
+            if !progress(end, self.size) {
+                return Err(Error::Cancelled);
+            }
+            if end == self.size {
+                break;
+            }
+            start = end;
+        }
+        if temp.as_file().metadata()?.len() != self.size || hash.finalize().as_bytes() != &self.root
+        {
+            return Err(Error::Integrity);
+        }
+        temp.persist(destination).map_err(|e| Error::Io(e.error))?;
+        self.state.lock().unwrap().stats.published_bytes += self.size;
+        Ok(())
+    }
+
+    // Only one caller drives the network. Readers can consume already verified
+    // groups while the rest of that response is still in flight.
+    fn collect(
+        &self,
+        r: Range<u64>,
+        token: Option<&str>,
+        urgent: bool,
+        mut force: bool,
+    ) -> Result<Vec<u8>> {
+        let mut at = r.start.min(self.size.saturating_sub(1)) / G * G;
+        let mut out = Vec::with_capacity((r.end - r.start) as usize);
+        let mut fetched_until = 0;
+        let mut file = None;
+        while at < r.end || force {
+            let mut s = self.state.lock().unwrap();
+            let bytes = loop {
+                let allowed = urgent || (!s.paused && s.stats.active_reads == 0);
+                if allowed && !force {
+                    if let Some((_, data)) = s.hot.iter().find(|(pos, _)| *pos == at) {
+                        let data = data.clone();
+                        if at >= fetched_until {
+                            s.stats.hit_groups += 1;
+                        }
+                        break data;
+                    }
+                }
+                if allowed && !s.busy {
+                    s.busy = true;
+                    drop(s);
+                    let result = self.fill(at, r.end, token, force, &mut file);
+                    s = self.state.lock().unwrap();
+                    s.busy = false;
+                    self.changed.notify_all();
+                    let end = result?;
+                    if self.size == 0 || r.is_empty() {
+                        return Ok(out);
+                    }
+                    force = false;
+                    fetched_until = end;
+                    continue;
+                }
+                let since = Instant::now();
+                s = self.changed.wait(s).unwrap();
+                s.stats.queue_ns = s
+                    .stats
+                    .queue_ns
+                    .saturating_add(since.elapsed().as_nanos() as u64);
+            };
+            drop(s);
+            let left = r.start.saturating_sub(at) as usize;
+            let right = (r.end - at).min(bytes.len() as u64) as usize;
+            out.extend_from_slice(&bytes[left..right]);
+            at += G;
+        }
+        Ok(out)
+    }
+
+    fn remember(&self, at: u64, bytes: Vec<u8>) {
+        let mut s = self.state.lock().unwrap();
+        s.hot.retain(|(pos, _)| *pos != at);
+        if s.hot.len() == HOT {
+            s.hot.pop_front();
+        }
+        s.hot.push_back((at, bytes.into()));
+        self.changed.notify_all();
+    }
+
+    fn cached(&self, at: u64, file: &mut Option<fs::File>) -> Result<bool> {
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .hot
+            .iter()
+            .any(|(pos, _)| *pos == at)
+        {
+            return Ok(true);
+        }
+        let (Some(disk), Some(file)) = (&self.disk, file) else {
+            return Ok(false);
+        };
+        disk.seek(file, at)?;
+        let end = (at + G).min(self.size);
+        let mut buf = vec![0; record_len(self.size, at, end)];
+        match file.read_exact(&mut buf) {
+            Ok(()) => {
+                if let Ok(bytes) = tree::decode(self.root, self.size, at, end, &buf) {
+                    self.remember(at, bytes);
+                    return Ok(true);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => (),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(false)
+    }
+
+    // Stop at the next cached group. A private operation always starts with
+    // a fresh authenticated GET, even for an empty slice or a warm cache.
+    fn fill(
+        &self,
+        at: u64,
+        limit: u64,
+        token: Option<&str>,
+        force: bool,
+        file: &mut Option<fs::File>,
+    ) -> Result<u64> {
+        let mut end = (at + G).min(self.size);
+        if !force {
+            if file.is_none() {
+                *file = self.disk.as_ref().map(Disk::open).transpose()?;
+            }
+            if self.cached(at, file)? {
+                return Ok(0);
+            }
+            while end < limit && end - at < BLOCK && !self.cached(end, file)? {
+                end = (end + G).min(self.size);
+            }
+        }
+        let header = (end > 0).then(|| format!("bytes={at}-{}", end - 1));
+        let mut response = self.client.open_get(&self.path, token, header.as_deref())?;
+        if force {
+            *file = self.disk.as_ref().map(Disk::open).transpose()?;
+        }
+        self.receive(response.body_mut().as_reader(), at, end, file)?;
+        Ok(end)
+    }
+
+    fn receive(
+        &self,
+        mut reader: impl Read,
+        start: u64,
+        end: u64,
+        file: &mut Option<fs::File>,
+    ) -> Result<()> {
+        let mut decoder = tree::Decoder::new(self.root, self.size, start, end);
+        let mut parents = HashMap::new();
+        let mut size = [0; 8];
+        self.receive_exact(&mut reader, &mut size)?;
+        if self.size == 0 {
+            if size != [0; 8] || blake3::hash(&[]).as_bytes() != &self.root {
+                return Err(Error::Integrity);
+            }
+        } else {
+            decoder.push(&size).map_err(|_| Error::Integrity)?;
+            for step in tree::plan(self.size, start, end).2 {
+                match step {
+                    tree::Step::Parent(pos) => {
+                        let mut pair = [0; 64];
+                        self.receive_exact(&mut reader, &mut pair)?;
+                        decoder.push(&pair).map_err(|_| Error::Integrity)?;
+                        parents.insert(pos, pair);
+                    }
+                    tree::Step::Leaf(at, n) => {
+                        let mut data = vec![0; n];
+                        self.receive_exact(&mut reader, &mut data)?;
+                        {
+                            let mut s = self.state.lock().unwrap();
+                            let index = at / G;
+                            let bit = 1 << (index % 64);
+                            let word = &mut s.seen[(index / 64) as usize];
+                            let repeated = *word & bit != 0;
+                            *word |= bit;
+                            s.stats.data_bytes += n as u64;
+                            if repeated {
+                                s.stats.repeated_bytes += n as u64;
+                            }
+                        }
+                        let piece = decoder
+                            .push(&data)
+                            .map_err(|_| Error::Integrity)?
+                            .pop()
+                            .ok_or(Error::Integrity)?;
+                        if piece.offset != at || piece.data.len() != n {
+                            return Err(Error::Integrity);
+                        }
+                        self.remember(at, piece.data);
+                        if let (Some(disk), Some(file)) = (&self.disk, file.as_mut()) {
+                            let mut record = size.to_vec();
+                            for part in tree::plan(self.size, at, at + n as u64).2 {
+                                match part {
+                                    tree::Step::Parent(pos) => record.extend_from_slice(
+                                        parents.get(&pos).ok_or(Error::Integrity)?,
+                                    ),
+                                    tree::Step::Leaf(..) => record.extend_from_slice(&data),
+                                }
+                            }
+                            disk.seek(file, at)?;
+                            file.write_all(&record)?;
+                        }
+                    }
+                }
+            }
+            if !decoder.finished() {
+                return Err(Error::Integrity);
+            }
+        }
+        if reader.read(&mut [0]).map_err(|_| Error::Transport)? != 0 {
+            self.state.lock().unwrap().stats.response_bytes += 1;
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
+
+    fn receive_exact(&self, reader: &mut impl Read, mut buf: &mut [u8]) -> Result<()> {
+        while !buf.is_empty() {
+            let n = reader.read(buf).map_err(|_| Error::Transport)?;
+            if n == 0 {
+                return Err(Error::Integrity);
+            }
+            self.state.lock().unwrap().stats.response_bytes += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
+
+fn record_len(size: u64, at: u64, end: u64) -> usize {
+    8 + tree::plan(size, at, end)
+        .2
+        .iter()
+        .map(|step| match step {
+            tree::Step::Parent(_) => 64,
+            tree::Step::Leaf(_, n) => *n,
+        })
+        .sum::<usize>()
+}

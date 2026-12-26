@@ -190,6 +190,45 @@ class Client {
     };
 
 public:
+    class Session {
+        friend class Client;
+        std::unique_ptr<kn_session, decltype(&kn_session_free)> handle_;
+        explicit Session(kn_session* raw) : handle_(raw, kn_session_free) {}
+    public:
+        std::vector<uint8_t> read(uint64_t offset, size_t length,
+                                  const std::string& passport = {}) const {
+            if (length > KN_MAX_READ) throw Error({KN_INVALID, 0, 0});
+            std::vector<uint8_t> bytes(length);
+            detail::check(kn_session_read(handle_.get(), passport.empty() ? nullptr : detail::text(passport),
+                                          offset, bytes.data(), length));
+            return bytes;
+        }
+
+        void download(const std::string& destination, const Progress& progress = {},
+                      const std::string& passport = {}) const {
+            Callback cb{progress, {}};
+            auto result = kn_session_download(handle_.get(), passport.empty() ? nullptr : detail::text(passport),
+                                              detail::text(destination), progress ? Callback::invoke : nullptr, &cb);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(result);
+        }
+
+        void pause(bool paused) const { detail::check(kn_session_pause(handle_.get(), paused)); }
+
+        kn_session_report stats() const {
+            kn_session_report report{};
+            detail::check(kn_session_stats(handle_.get(), &report));
+            return report;
+        }
+    };
+
+    Session session(const kn_blob& blob, uint64_t disk_bytes, const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        kn_session* raw = nullptr;
+        detail::check(kn_session_new(client_.get(), &blob, access ? &auth : nullptr, disk_bytes, &raw));
+        return Session(raw);
+    }
+
     explicit Client(const std::string& base, const std::string& cache = {}) {
         if (kn_abi_version() != KN_ABI_VERSION)
             throw std::runtime_error("Kitsunebi ABI mismatch");
