@@ -333,4 +333,5 @@ impl Blob<'_> {
     }
 }
 mod session;
+pub use session::scan;
 pub use session::{ImportReport, LocalSource, ReuseReport, Session, SessionStats};

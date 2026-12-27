@@ -224,3 +224,6 @@ fn bearer(token: &str) -> Result<ureq::http::HeaderValue> {
     auth.set_sensitive(true);
     Ok(auth)
 }
+pub use download::scan;
+pub mod queue;
+pub mod selection;

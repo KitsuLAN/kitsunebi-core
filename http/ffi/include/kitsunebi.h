@@ -66,6 +66,52 @@ typedef struct {
 } kn_session_report;
 kn_result kn_session_new(const kn_client *, const kn_blob *, const kn_access *,
                          uint64_t disk_bytes, kn_session **out);
+enum { KN_VERIFIED=0, KN_MISMATCH=1, KN_MISSING=2, KN_UNREADABLE=3, KN_UNCHECKED=4 };
+typedef struct { uint64_t offset, len; uint32_t status; } kn_extent;
+typedef struct { kn_hash snapshot; uint64_t tree_bytes, read_bytes, buffer_bytes; } kn_scan_options;
+typedef struct {
+    kn_hash root, snapshot;
+    uint64_t size, verified, mismatch, missing, unreadable, unchecked, cached, cache_read_bytes;
+    uint64_t data_bytes, proof_bytes, metadata_bytes, temp_bytes, read_bytes, calls;
+    uint32_t changed, published;
+} kn_scan_report;
+/* read returns actual bytes, -1 unreadable, -2 cancel. emit and step return 0 to cancel.
+   Callbacks and all buffers borrowed only during kn_scan. Never unwind across C. */
+typedef struct {
+    void *context;
+    int64_t (*read)(void *, uint64_t, uint8_t *, size_t);
+    int32_t (*emit)(void *, kn_extent, uint32_t);
+    kn_progress step;
+} kn_scan_reader;
+/* NULL approved and destination select read-only diagnosis. Output must be distinct. */
+kn_result kn_scan(const kn_session *, const char *, const kn_extent *, size_t,
+                  const kn_scan_options *, kn_scan_reader *, const kn_scan_report *approved,
+                  const char *destination, kn_scan_report *out);
+
+kn_result kn_prefetch_ranges(const kn_session *, const char *, const kn_extent *, size_t,
+                             kn_progress, void *);
+
+typedef struct kn_queue kn_queue;
+typedef struct { uint64_t offset, len, generation; uint32_t priority_class, rank; } kn_job;
+typedef struct { uint64_t calls[3], bytes[3], peak_bytes, peak_jobs; } kn_queue_report;
+kn_result kn_queue_new(uint64_t parallel, uint64_t bytes, uint64_t background_bytes_per_sec, kn_queue **);
+void kn_queue_free(kn_queue *);
+/* 0 unpause, 1 pause, 2 freeze writes and drain, 3 resume new generation, 4 cancel */
+kn_result kn_queue_control(const kn_queue *, uint32_t op, uint64_t generation);
+kn_result kn_queue_stats(const kn_queue *, kn_queue_report *);
+/* NULL staging path: dst writable for job.len bytes. Otherwise writes a staging file. */
+kn_result kn_queue_run(const kn_queue *, const kn_session *, const char *, kn_job, uint8_t *dst, const char *path);
+
+typedef struct { kn_hash root; uint32_t required; } kn_component;
+typedef struct {
+    uint64_t bytes, delta, required_bytes, required_delta, objects, missing;
+    uint32_t playable, complete;
+} kn_set_plan;
+kn_result kn_plan_set(const kn_client *, const kn_hash *, const char *build,
+                      const kn_component *, size_t, const kn_hash *have, size_t, kn_set_plan *);
+kn_result kn_read_item(const kn_session *, const char *, uint64_t offset, size_t len,
+                       const kn_hash *expected, uint8_t *dst);
+
 /* Previous object in the same access context. disk_bytes is its original
    cache budget. radius 0 checks only equal offsets, maximum 8. */
 typedef struct {

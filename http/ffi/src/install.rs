@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use super::*;
+use kitsunebi_http::{Session, scan::*};
+
+#[repr(C)]
+struct Reader {
+    ctx: *mut c_void,
+    read: Option<extern "C" fn(*mut c_void, u64, *mut u8, usize) -> i64>,
+    emit: Option<extern "C" fn(*mut c_void, Extent, u32) -> i32>,
+    step: Option<Progress>,
+}
+impl ScanReader for Reader {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        match self.read.ok_or(Error::Invalid)?(self.ctx, offset, buf.as_mut_ptr(), buf.len()) {
+            -2 => Err(Error::Cancelled),
+            -1 => Ok(0),
+            n => usize::try_from(n).map_err(|_| Error::Invalid),
+        }
+    }
+    fn run(&mut self, r: Extent, needs: bool) -> Result<(), Error> {
+        if self.emit.is_some_and(|f| f(self.ctx, r, needs as u32) == 0) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+    fn progress(&mut self, a: u64, b: u64) -> Result<(), Error> {
+        if self.step.is_some_and(|f| f(self.ctx, a, b) == 0) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+unsafe fn array<'a, T>(p: *const T, n: usize) -> Result<&'a [T], Error> {
+    if n == 0 {
+        return Ok(&[]);
+    }
+    if p.is_null() || n > isize::MAX as usize / std::mem::size_of::<T>() {
+        return Err(Error::Invalid);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(p, n) })
+}
+unsafe fn passport<'a>(p: *const c_char) -> Result<Option<&'a str>, Error> {
+    if p.is_null() {
+        Ok(None)
+    } else {
+        unsafe { string(p) }.map(Some)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_scan(
+    session: Option<&Session>,
+    auth: *const c_char,
+    ranges: *const Extent,
+    count: usize,
+    opts: Option<&ScanOptions>,
+    reader: Option<&mut Reader>,
+    approved: Option<&ScanReport>,
+    destination: *const c_char,
+    out: Out<'_, ScanReport>,
+) -> Status {
+    output(out, || {
+        let s = session.ok_or(Error::Invalid)?;
+        let ranges = unsafe { array(ranges, count)? };
+        let opts = *opts.ok_or(Error::Invalid)?;
+        let input = reader.ok_or(Error::Invalid)?;
+        let token = unsafe { passport(auth)? };
+        match approved {
+            Some(plan) => s.execute_plan(
+                ranges,
+                opts,
+                token,
+                input,
+                plan,
+                Path::new(unsafe { string(destination)? }),
+            ),
+            None if destination.is_null() => s.verify_ranges(ranges, opts, token, input),
+            None => Err(Error::Invalid),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_prefetch_ranges(
+    session: Option<&Session>,
+    auth: *const c_char,
+    ranges: *const Extent,
+    count: usize,
+    cb: Option<Progress>,
+    ctx: *mut c_void,
+) -> Status {
+    run(|| {
+        session.ok_or(Error::Invalid)?.prefetch_ranges(
+            unsafe { array(ranges, count)? },
+            unsafe { passport(auth)? },
+            |a, b| cb.is_none_or(|f| f(ctx, a, b) != 0),
+        )
+    })
+}
+use kitsunebi_http::queue::{InstallQueue, Job, QueueStats};
+#[unsafe(no_mangle)]
+extern "C" fn kn_queue_new(
+    parallel: u64,
+    budget: u64,
+    rate: u64,
+    out: Out<'_, *mut InstallQueue>,
+) -> Status {
+    handle(out, || InstallQueue::new(parallel, budget, rate))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_queue_free(p: *mut InstallQueue) {
+    if !p.is_null() {
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_queue_control(q: Option<&InstallQueue>, op: u32, generation: u64) -> Status {
+    run(|| {
+        let q = q.ok_or(Error::Invalid)?;
+        match op {
+            0 => q.pause(false),
+            1 => q.pause(true),
+            2 => {
+                q.freeze();
+            }
+            3 => q.resume(generation)?,
+            4 => q.cancel(),
+            _ => return Err(Error::Invalid),
+        }
+        Ok(())
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_queue_stats(q: Option<&InstallQueue>, out: Out<'_, QueueStats>) -> Status {
+    output(out, || Ok(q.ok_or(Error::Invalid)?.stats()))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_queue_run(
+    q: Option<&InstallQueue>,
+    s: Option<&Session>,
+    auth: *const c_char,
+    j: Job,
+    dst: *mut u8,
+    path: *const c_char,
+) -> Status {
+    run(|| {
+        let q = q.ok_or(Error::Invalid)?;
+        let s = s.ok_or(Error::Invalid)?;
+        let token = unsafe { passport(auth)? };
+        if !path.is_null() {
+            return q.stage(s, j, token, Path::new(unsafe { string(path)? }));
+        }
+        if dst.is_null() {
+            return Err(Error::Invalid);
+        }
+        let bytes = q.read(s, j, token)?;
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        Ok(())
+    })
+}
+use kitsunebi_http::selection::{Component, SetPlan};
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_plan_set(
+    client: Option<&Client>,
+    root: Option<&Hash>,
+    build: *const c_char,
+    selected: *const Component,
+    count: usize,
+    have: *const [u8; 32],
+    n: usize,
+    out: Out<'_, SetPlan>,
+) -> Status {
+    output(out, || {
+        client.ok_or(Error::Invalid)?.plan_set(
+            root.ok_or(Error::Invalid)?.bytes,
+            unsafe { string(build)? },
+            unsafe { array(selected, count)? },
+            unsafe { array(have, n)? },
+        )
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_read_item(
+    s: Option<&Session>,
+    auth: *const c_char,
+    offset: u64,
+    len: usize,
+    expected: Option<&Hash>,
+    dst: *mut u8,
+) -> Status {
+    run(|| {
+        if len > 0 && dst.is_null() {
+            return Err(Error::Invalid);
+        }
+        let data = s.ok_or(Error::Invalid)?.read_item(
+            offset,
+            len as u64,
+            expected.ok_or(Error::Invalid)?.bytes,
+            unsafe { passport(auth)? },
+        )?;
+        if len > 0 {
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), dst, len) };
+        }
+        Ok(())
+    })
+}

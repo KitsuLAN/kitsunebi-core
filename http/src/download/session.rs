@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+mod sparse;
 use super::{
     BLOCK, Blob, Client, Error, NamedTempFile, Range, Read, Result, Seek, SeekFrom, Write, fs, tree,
 };
@@ -10,6 +11,7 @@ use std::{
 };
 
 mod reuse;
+pub mod scan;
 pub use reuse::{LocalSource, ReuseReport};
 mod import;
 pub use import::ImportReport;

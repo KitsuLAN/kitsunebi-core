@@ -29,6 +29,18 @@ fn server_with_hook(
             while !headers.ends_with("\r\n\r\n") {
                 assert!(reader.read_line(&mut headers).unwrap() > 0);
             }
+            if headers.starts_with("POST ") {
+                use std::io::Read;
+                let n = headers
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length: ")
+                            .map(|v| v.parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                reader.read_exact(&mut vec![0; n]).unwrap();
+            }
             requests.push(headers.to_ascii_lowercase());
             let length = body.len() + usize::from(status == 0);
             let status = if status == 0 { 200 } else { status };
@@ -1240,4 +1252,266 @@ fn reuse_checks_private_context_and_both_permissions() {
     assert!(reqs[1..].iter().all(|q| !q.contains("/verified ")));
     assert!(reqs[1..4].iter().all(|q| q.contains("bearer current")));
     assert!(reqs[6].contains(&blake3::hash(&a).to_string()));
+}
+
+mod install {
+    use super::*;
+    use kitsunebi_http::scan::*;
+    struct Source {
+        data: Vec<u8>,
+        short: bool,
+        cancel: bool,
+        defects: Vec<(u64, u64, u32)>,
+    }
+    impl ScanReader for Source {
+        fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
+            if self.cancel {
+                return Err(Error::Cancelled);
+            }
+            let start = at as usize;
+            buf.copy_from_slice(&self.data[start..start + buf.len()]);
+            Ok(buf.len() - usize::from(self.short))
+        }
+        fn run(&mut self, e: Extent, needs: bool) -> Result<(), Error> {
+            if needs {
+                self.defects.push((e.offset, e.len, e.status));
+            }
+            Ok(())
+        }
+    }
+    fn span(start: usize, end: usize, status: u32) -> Extent {
+        Extent {
+            offset: start as u64,
+            len: (end - start) as u64,
+            status,
+        }
+    }
+    fn options() -> ScanOptions {
+        ScanOptions {
+            snapshot: [7; 32],
+            buffer_bytes: M as u64,
+            tree_bytes: M as u64,
+            read_bytes: SIZE as u64,
+        }
+    }
+    #[test]
+    fn read_only_map_and_reprice_before_payload() {
+        let data = sample_bytes();
+        let dir = tempdir().unwrap();
+        let (base, log) = server(vec![(200, outboard(&data))]);
+        let s = public_session(&base, dir.path(), &data);
+        let mut r = Source {
+            data,
+            short: false,
+            cancel: false,
+            defects: vec![],
+        };
+        let opts = options();
+        let ranges = [span(0, 2 * M, 0), span(2 * M, SIZE, MISSING)];
+        for i in [1, 64] {
+            r.data[i * G] ^= 1;
+        }
+        let plan = s.verify_ranges(&ranges, opts, None, &mut r).unwrap();
+        assert_eq!(
+            r.defects,
+            [
+                (G as u64, G as u64, MISMATCH),
+                (M as u64, G as u64, MISMATCH),
+                (2 * M as u64, 731, MISSING)
+            ]
+        );
+        assert_eq!(
+            (plan.data_bytes, plan.calls, plan.metadata_bytes),
+            (33499, 2, 8192)
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let path = dir.path().join("old");
+        fs::write(&path, b"old").unwrap();
+        r.data[0] ^= 1;
+        let new = s
+            .execute_plan(&ranges, opts, None, &mut r, &plan, &path)
+            .unwrap();
+        assert_eq!((new.changed, new.published, new.data_bytes), (1, 0, 49883));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(matches!(
+            s.execute_plan(
+                &ranges,
+                ScanOptions {
+                    snapshot: [8; 32],
+                    ..opts
+                },
+                None,
+                &mut r,
+                &plan,
+                &path
+            ),
+            Err(Error::Stale)
+        ));
+        r.short = true;
+        let short = s
+            .verify_ranges(&[span(0, G, 0), span(M, M + G, 0)], opts, None, &mut r)
+            .unwrap();
+        assert_eq!((short.unreadable, short.mismatch), (32768, 0));
+        let limited = s
+            .verify_ranges(
+                &ranges,
+                ScanOptions {
+                    read_bytes: 0,
+                    ..opts
+                },
+                None,
+                &mut r,
+            )
+            .unwrap();
+        assert_eq!(limited.unchecked, 2 * M as u64);
+        r.cancel = true;
+        assert!(matches!(
+            s.verify_ranges(&ranges, opts, None, &mut r),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            s.verify_ranges(
+                &ranges,
+                ScanOptions {
+                    tree_bytes: 0,
+                    ..opts
+                },
+                None,
+                &mut r
+            ),
+            Err(Error::Limit)
+        ));
+        assert_eq!(s.stats().data_bytes, 0);
+        assert!(log.join().unwrap()[0].contains("/outboard "));
+    }
+
+    #[test]
+    fn rescan_corrupt_cache_and_access_denied() {
+        let data = sample_bytes();
+        let dir = tempdir().unwrap();
+        let (base, log) = server(vec![(200, answer(&data, 0, G)), (403, vec![])]);
+        let s = public_session(&base, dir.path(), &data);
+        s.read(0..1, None).unwrap();
+        let mut r = Source {
+            data: data.clone(),
+            short: false,
+            cancel: false,
+            defects: vec![],
+        };
+        let ranges = [span(0, SIZE, MISSING)];
+        let old = s.verify_ranges(&ranges, options(), None, &mut r).unwrap();
+        assert_eq!(old.cached, G as u64);
+        let f = fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::write(f, b"corrupt").unwrap();
+        let next = public_session(&base, dir.path(), &data);
+        let report = next
+            .execute_plan(
+                &ranges,
+                options(),
+                None,
+                &mut r,
+                &old,
+                &dir.path().join("out"),
+            )
+            .unwrap();
+        assert_eq!((report.cached, report.changed), (0, 1));
+        let client = Client::new(&base).unwrap();
+        let private = client
+            .blob(
+                *blake3::hash(&data).as_bytes(),
+                SIZE as u64,
+                Access::Private {
+                    issuer: "issuer",
+                    owner: "owner",
+                    namespace: "ns",
+                    scope: "scope",
+                    passport: "initial",
+                },
+            )
+            .unwrap()
+            .session(0)
+            .unwrap();
+        assert!(matches!(
+            private.verify_ranges(&[span(0, G, 0)], options(), Some("revoked"), &mut r),
+            Err(Error::Status(403))
+        ));
+        assert!(log.join().unwrap()[1].contains("/outboard "));
+    }
+
+    #[test]
+    fn feature_absent_and_bad_item_digest() {
+        let data = sample_bytes();
+        let dir = tempdir().unwrap();
+        let (base, log) = server(vec![
+            (404, vec![]),
+            (200, answer(&data, G, 2 * G)),
+            (200, answer(&data, M, M + G)),
+            (200, answer(&data, 2 * M, SIZE)),
+        ]);
+        let s = public_session(&base, dir.path(), &data);
+        s.prefetch_ranges(
+            &[
+                span(M, M + G, 0),
+                span(G, 2 * G, 0),
+                span(G, G + 1, 0),
+                span(2 * M, SIZE, 0),
+            ],
+            None,
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(s.stats().data_bytes, 33499);
+        assert!(matches!(
+            s.read_item(G as u64, 1, [0; 32], None),
+            Err(Error::Integrity)
+        ));
+        let item = &data[G + 1..G + 15];
+        assert_eq!(
+            s.read_item((G + 1) as u64, 14, *blake3::hash(item).as_bytes(), None)
+                .unwrap(),
+            item
+        );
+        assert_eq!(
+            requested(log.join().unwrap()[1..].to_vec()),
+            [(G, 2 * G), (M, M + G), (2 * M, SIZE)]
+        );
+    }
+
+    #[test]
+    fn truncated_batch_retries_only_the_gap() {
+        let data = sample_bytes();
+        let dir = tempdir().unwrap();
+        let frame = |count: u16, start: usize| {
+            let end = start + G;
+            let payload = answer(&data, start, end);
+            let mut out = b"KNR1".to_vec();
+            out.extend(blake3::hash(&data).as_bytes());
+            out.extend(count.to_be_bytes());
+            for n in [start, end, payload.len()] {
+                out.extend((n as u64).to_be_bytes());
+            }
+            out.extend(payload);
+            out
+        };
+        let (base, log) = server(vec![
+            (200, b"KNR1".to_vec()),
+            (0, frame(2, G)),
+            (200, b"KNR1".to_vec()),
+            (200, frame(1, M)),
+        ]);
+        let s = public_session(&base, dir.path(), &data);
+        let ranges = [span(G, 2 * G, 0), span(M, M + G, 0)];
+        assert!(s.prefetch_ranges(&ranges, None, |_, _| true).is_err());
+        assert_eq!(s.stats().data_bytes, G as u64);
+        s.prefetch_ranges(&ranges, None, |_, total| total == G as u64)
+            .unwrap();
+        assert_eq!(s.stats().data_bytes, 2 * G as u64);
+        assert_eq!(s.stats().repeated_bytes, 0);
+        assert_eq!(log.join().unwrap().len(), 4);
+    }
 }

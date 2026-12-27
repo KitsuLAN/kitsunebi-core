@@ -55,6 +55,12 @@ struct Manifest {
 struct Access { std::string issuer, owner, ns, scope, passport; };
 using Progress = std::function<bool(uint64_t, uint64_t)>;
 
+struct Scan {
+    std::function<int64_t(uint64_t,uint8_t*,size_t)> read;
+    std::function<bool(kn_extent,bool)> emit;
+    Progress progress;
+};
+
 struct Branch { std::string branch; uint64_t revision; };
 struct Snapshot {
     std::string branch, author;
@@ -123,6 +129,7 @@ struct ParallelReport {
     uint64_t duplicate_bytes;
 };
 
+class InstallQueue;
 class Client {
 
     static std::vector<BatchItem> unpack_batch(kn_result result, kn_batch* raw) {
@@ -191,6 +198,7 @@ class Client {
 
 public:
     class Session {
+        friend class InstallQueue;
         friend class Client;
         std::unique_ptr<kn_session, decltype(&kn_session_free)> handle_;
         explicit Session(kn_session* raw) : handle_(raw, kn_session_free) {}
@@ -250,6 +258,63 @@ public:
 
         void pause(bool paused) const { detail::check(kn_session_pause(handle_.get(), paused)); }
 
+        kn_scan_report verify_ranges(const std::vector<kn_extent>& ranges, kn_scan_options opts,
+                                     const Scan& scan, const std::string& passport = {}) const {
+            return scan_impl(ranges,opts,scan,passport,nullptr,nullptr);
+        }
+        kn_scan_report execute_plan(const std::vector<kn_extent>& ranges, kn_scan_options opts,
+                                    const Scan& scan, const kn_scan_report& plan,
+                                    const std::string& dest, const std::string& passport = {}) const {
+            return scan_impl(ranges,opts,scan,passport,&plan,detail::text(dest));
+        }
+    private:
+        kn_scan_report scan_impl(const std::vector<kn_extent>& ranges, kn_scan_options opts,
+                                 const Scan& scan, const std::string& passport,
+                                 const kn_scan_report* plan, const char* dest) const {
+            struct Context { const Scan& s; std::exception_ptr failure; } ctx{scan,{}};
+            kn_scan_reader reader{&ctx,
+                [](void* p, uint64_t a, uint8_t* b, size_t n) noexcept -> int64_t {
+                    auto& c = *static_cast<Context*>(p);
+                    try { return c.s.read(a,b,n); }
+                    catch (...) { c.failure=std::current_exception(); return -2; }
+                },
+                [](void* p, kn_extent e, uint32_t need) noexcept -> int32_t {
+                    auto& c = *static_cast<Context*>(p);
+                    try { return !c.s.emit || c.s.emit(e,need!=0); }
+                    catch (...) { c.failure=std::current_exception(); return 0; }
+                },
+                [](void* p, uint64_t a, uint64_t b) noexcept -> int32_t {
+                    auto& c = *static_cast<Context*>(p);
+                    try { return !c.s.progress || c.s.progress(a,b); }
+                    catch (...) { c.failure=std::current_exception(); return 0; }
+                }};
+            kn_scan_report report{};
+            auto status = kn_scan(handle_.get(), passport.empty()?nullptr:detail::text(passport),
+                                  ranges.data(),ranges.size(),&opts,&reader,plan,dest,&report);
+            if (ctx.failure) std::rethrow_exception(ctx.failure);
+            detail::check(status);
+            return report;
+        }
+    public:
+
+        void prefetch_ranges(const std::vector<kn_extent>& ranges, const Progress& progress = {},
+                             const std::string& passport = {}) const {
+            Callback cb{progress, {}};
+            auto status = kn_prefetch_ranges(handle_.get(), passport.empty()?nullptr:detail::text(passport),
+                                             ranges.data(), ranges.size(), progress?Callback::invoke:nullptr, &cb);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(status);
+        }
+
+        std::vector<uint8_t> read_item(uint64_t offset, size_t length, const kn_hash& expected,
+                                       const std::string& pass = {}) const {
+            if (length>KN_MAX_READ) throw Error({KN_INVALID,0,0});
+            std::vector<uint8_t> data(length);
+            detail::check(kn_read_item(handle_.get(),pass.empty()?nullptr:detail::text(pass),
+                                       offset,length,&expected,data.data()));
+            return data;
+        }
+
         kn_reuse_report reuse_stats() const {
             kn_reuse_report report{};
             detail::check(kn_session_reuse_stats(handle_.get(), &report));
@@ -277,6 +342,14 @@ public:
         detail::check(kn_session_from(client_.get(), &blob, access ? &auth : nullptr,
                                       disk_bytes, &local, &raw));
         return Session(raw);
+    }
+
+    kn_set_plan plan_set(const kn_hash& snapshot,const std::string& build,
+                         const std::vector<kn_component>& selected,const std::vector<kn_hash>& have) const {
+        kn_set_plan plan{};
+        detail::check(kn_plan_set(client_.get(),&snapshot,detail::text(build),selected.data(),
+                                  selected.size(),have.data(),have.size(),&plan));
+        return plan;
     }
 
     explicit Client(const std::string& base, const std::string& cache = {}) {
@@ -421,6 +494,38 @@ public:
                                   detail::text(destination), progress ? Callback::invoke : nullptr, &cb);
         if (cb.failure) std::rethrow_exception(cb.failure);
         detail::check(result);
+    }
+};
+class InstallQueue {
+    std::unique_ptr<kn_queue,decltype(&kn_queue_free)> q_{nullptr,kn_queue_free};
+    void control(uint32_t op,uint64_t epoch=0) const {
+        detail::check(kn_queue_control(q_.get(),op,epoch));
+    }
+public:
+    InstallQueue(uint64_t parallel,uint64_t bytes,uint64_t rate=0) {
+        kn_queue* raw=nullptr;
+        detail::check(kn_queue_new(parallel,bytes,rate,&raw));
+        q_.reset(raw);
+    }
+    void pause(bool on) const { control(on?1:0); }
+    void freeze() const { control(2); }
+    void resume(uint64_t generation) const { control(3,generation); }
+    void cancel() const { control(4); }
+    kn_queue_report stats() const {
+        kn_queue_report r{};
+        detail::check(kn_queue_stats(q_.get(),&r));
+        return r;
+    }
+    std::vector<uint8_t> read(const Client::Session& s,kn_job job,const std::string& pass={}) const {
+        if (job.len>KN_MAX_READ) throw Error({KN_INVALID,0,0});
+        std::vector<uint8_t> data(static_cast<size_t>(job.len));
+        detail::check(kn_queue_run(q_.get(),s.handle_.get(),pass.empty()?nullptr:detail::text(pass),
+                                   job,data.data(),nullptr));
+        return data;
+    }
+    void stage(const Client::Session& s,kn_job job,const std::string& path,const std::string& pass={}) const {
+        detail::check(kn_queue_run(q_.get(),s.handle_.get(),pass.empty()?nullptr:detail::text(pass),
+                                   job,nullptr,detail::text(path)));
     }
 };
 } // namespace kitsunebi
