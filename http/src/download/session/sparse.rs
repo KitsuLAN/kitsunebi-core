@@ -69,10 +69,16 @@ impl Session {
         if !progress(0, total) {
             return Err(Error::Cancelled);
         }
-        let supported = match self.client.get("features/ranges", None, None, 32) {
-            Ok(bytes) => bytes == b"KNR1",
-            Err(Error::Status(404 | 405 | 501)) => false,
-            Err(e) => return Err(e),
+        let mut supported = {
+            let mut cached = self.client.ranges_supported.lock().unwrap();
+            if !*cached {
+                *cached = match self.client.get("features/ranges", None, None, 32) {
+                    Ok(bytes) => bytes == b"KNR1",
+                    Err(Error::Status(404 | 405 | 501)) => false,
+                    Err(e) => return Err(e),
+                };
+            }
+            *cached
         };
         let mut done = 0;
         for batch in runs.chunks(64) {
@@ -93,38 +99,44 @@ impl Session {
                     body.extend_from_slice(&b.to_be_bytes());
                 }
                 let mut response = req.send(body.as_slice()).map_err(|_| Error::Transport)?;
-                if response.status() != 200 {
-                    return Err(Error::Status(response.status().as_u16()));
-                }
-                let mut reader = response.body_mut().as_reader();
-                let mut header = [0; 38];
-                self.receive_exact(&mut reader, &mut header)?;
-                if header[..4] != *b"KNR1"
-                    || header[4..36] != self.root
-                    || header[36..] != (batch.len() as u16).to_be_bytes()
-                {
-                    return Err(Error::Integrity);
-                }
-                for &(a, b) in batch {
-                    let mut frame = [0; 24];
-                    self.receive_exact(&mut reader, &mut frame)?;
-                    let len = record_len(self.size, a, b) as u64;
-                    if frame[..8] != a.to_be_bytes()
-                        || frame[8..16] != b.to_be_bytes()
-                        || frame[16..] != len.to_be_bytes()
+                if matches!(response.status().as_u16(), 404 | 405 | 501) {
+                    *self.client.ranges_supported.lock().unwrap() = false;
+                    supported = false;
+                } else {
+                    if response.status() != 200 {
+                        return Err(Error::Status(response.status().as_u16()));
+                    }
+                    let mut reader = response.body_mut().as_reader();
+                    let mut header = [0; 38];
+                    self.receive_exact(&mut reader, &mut header)?;
+                    if header[..4] != *b"KNR1"
+                        || header[4..36] != self.root
+                        || header[36..] != (batch.len() as u16).to_be_bytes()
                     {
                         return Err(Error::Integrity);
                     }
-                    self.receive(reader.by_ref().take(len), a, b, &mut file)?;
-                    done += b - a;
-                    if !progress(done, total) {
-                        return Err(Error::Cancelled);
+                    for &(a, b) in batch {
+                        let mut frame = [0; 24];
+                        self.receive_exact(&mut reader, &mut frame)?;
+                        let len = record_len(self.size, a, b) as u64;
+                        if frame[..8] != a.to_be_bytes()
+                            || frame[8..16] != b.to_be_bytes()
+                            || frame[16..] != len.to_be_bytes()
+                        {
+                            return Err(Error::Integrity);
+                        }
+                        self.receive(reader.by_ref().take(len), a, b, &mut file)?;
+                        done += b - a;
+                        if !progress(done, total) {
+                            return Err(Error::Cancelled);
+                        }
+                    }
+                    if reader.read(&mut [0]).map_err(|_| Error::Transport)? != 0 {
+                        return Err(Error::Integrity);
                     }
                 }
-                if reader.read(&mut [0]).map_err(|_| Error::Transport)? != 0 {
-                    return Err(Error::Integrity);
-                }
-            } else {
+            }
+            if !supported {
                 for &(a, b) in batch {
                     let header = format!("bytes={a}-{}", b - 1);
                     let mut response = self.client.open_get(&self.path, token, Some(&header))?;

@@ -206,3 +206,26 @@ unsafe extern "C" fn kn_read_item(
         Ok(())
     })
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_verify_local(
+    session: Option<&Session>,
+    auth: *const c_char,
+    ranges: *const Extent,
+    count: usize,
+    opts: Option<&ScanOptions>,
+    reader: Option<&mut Reader>,
+    cost: Out<'_, MetadataCost>,
+    out: Out<'_, ScanReport>,
+) -> Status {
+    output(out, || {
+        let cost = cost.ok_or(Error::Invalid)?.write(MetadataCost::default());
+        session.ok_or(Error::Invalid)?.verify_local(
+            unsafe { array(ranges, count)? },
+            *opts.ok_or(Error::Invalid)?,
+            unsafe { passport(auth)? },
+            reader.ok_or(Error::Invalid)?,
+            cost,
+        )
+    })
+}

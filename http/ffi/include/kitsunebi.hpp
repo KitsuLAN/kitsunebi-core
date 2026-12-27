@@ -262,6 +262,12 @@ public:
                                      const Scan& scan, const std::string& passport = {}) const {
             return scan_impl(ranges,opts,scan,passport,nullptr,nullptr);
         }
+        kn_scan_report verify_local(const std::vector<kn_extent>& ranges, kn_scan_options opts,
+                                    const Scan& scan, kn_metadata_cost& cost,
+                                    const std::string& passport = {}) const {
+            cost = {};
+            return scan_impl(ranges, opts, scan, passport, nullptr, nullptr, &cost);
+        }
         kn_scan_report execute_plan(const std::vector<kn_extent>& ranges, kn_scan_options opts,
                                     const Scan& scan, const kn_scan_report& plan,
                                     const std::string& dest, const std::string& passport = {}) const {
@@ -270,7 +276,8 @@ public:
     private:
         kn_scan_report scan_impl(const std::vector<kn_extent>& ranges, kn_scan_options opts,
                                  const Scan& scan, const std::string& passport,
-                                 const kn_scan_report* plan, const char* dest) const {
+                                 const kn_scan_report* plan, const char* dest,
+                                 kn_metadata_cost* cost = nullptr) const {
             struct Context { const Scan& s; std::exception_ptr failure; } ctx{scan,{}};
             kn_scan_reader reader{&ctx,
                 [](void* p, uint64_t a, uint8_t* b, size_t n) noexcept -> int64_t {
@@ -289,8 +296,12 @@ public:
                     catch (...) { c.failure=std::current_exception(); return 0; }
                 }};
             kn_scan_report report{};
-            auto status = kn_scan(handle_.get(), passport.empty()?nullptr:detail::text(passport),
-                                  ranges.data(),ranges.size(),&opts,&reader,plan,dest,&report);
+            auto token = passport.empty() ? nullptr : detail::text(passport);
+            auto status = cost
+                ? kn_verify_local(handle_.get(), token, ranges.data(), ranges.size(), &opts, &reader,
+                                  cost, &report)
+                : kn_scan(handle_.get(), token, ranges.data(), ranges.size(), &opts, &reader,
+                          plan, dest, &report);
             if (ctx.failure) std::rethrow_exception(ctx.failure);
             detail::check(status);
             return report;

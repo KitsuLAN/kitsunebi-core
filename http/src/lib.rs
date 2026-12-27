@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Синхронный клиент Kitsunebi. Сетевые операции выполняйте в рабочем потоке.
 use kitsunebi_core::release::{Manifest, Pointer};
+use std::sync::{Arc, Mutex};
 use std::{io::Read, path::PathBuf, time::Duration};
 use ureq::{Agent, http::Uri};
 
@@ -52,6 +53,8 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone)]
 pub struct Client {
     agent: Agent,
+    pub(crate) ranges_supported: Arc<Mutex<bool>>,
+    pub(crate) pairs_supported: Arc<Mutex<bool>>,
     base: String,
     cache: Option<PathBuf>,
 }
@@ -95,6 +98,8 @@ impl Client {
             .into();
         Ok(Self {
             agent,
+            ranges_supported: Default::default(),
+            pairs_supported: Default::default(),
             base: base.trim_end_matches('/').into(),
             cache: None,
         })

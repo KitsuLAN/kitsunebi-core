@@ -88,6 +88,15 @@ kn_result kn_scan(const kn_session *, const char *, const kn_extent *, size_t,
                   const kn_scan_options *, kn_scan_reader *, const kn_scan_report *approved,
                   const char *destination, kn_scan_report *out);
 
+enum { KN_META_NONE=0, KN_META_FULL=1, KN_META_PAIRS=2 };
+typedef struct {
+    uint64_t full_bytes, required_bytes, working_bytes, request_bytes, response_bytes, requests, unchecked;
+    uint32_t method;
+} kn_metadata_cost;
+/* Read-only. Cost remains available on KN_LIMIT and proof errors. */
+kn_result kn_verify_local(const kn_session *, const char *, const kn_extent *, size_t,
+                          const kn_scan_options *, kn_scan_reader *, kn_metadata_cost *, kn_scan_report *);
+
 kn_result kn_prefetch_ranges(const kn_session *, const char *, const kn_extent *, size_t,
                              kn_progress, void *);
 

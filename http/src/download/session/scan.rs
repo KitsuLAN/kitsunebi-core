@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+pub use super::pairs::MetadataCost;
 use super::*;
 
 pub const VERIFIED: u32 = 0;
@@ -57,6 +58,17 @@ pub trait ScanReader {
     }
 }
 
+pub(super) fn window(len: u64, cap: u64, left: u64) -> (u64, bool) {
+    let n = len.min(cap);
+    if left >= n {
+        (n, true)
+    } else if left >= G {
+        (left / G * G, true)
+    } else {
+        (n, false)
+    }
+}
+
 struct Pending(Option<(Extent, bool)>);
 impl Pending {
     fn push(&mut self, input: &mut impl ScanReader, e: Extent, fetch: bool) -> Result<()> {
@@ -87,7 +99,7 @@ impl Session {
         passport: Option<&str>,
         reader: &mut impl ScanReader,
     ) -> Result<ScanReport> {
-        self.scan(ranges, opts, passport, reader, None)
+        self.scan(ranges, opts, passport, reader, None, None)
     }
     pub fn execute_plan(
         &self,
@@ -104,7 +116,36 @@ impl Session {
         {
             return Err(Error::Stale);
         }
-        self.scan(ranges, opts, passport, reader, Some((approved, dest)))
+        self.scan(ranges, opts, passport, reader, Some((approved, dest)), None)
+    }
+
+    /// Select metadata for the complete map. Cost is also populated on errors.
+    pub fn verify_local(
+        &self,
+        ranges: &[Extent],
+        opts: ScanOptions,
+        passport: Option<&str>,
+        reader: &mut impl ScanReader,
+        cost: &mut MetadataCost,
+    ) -> Result<ScanReport> {
+        *cost = MetadataCost {
+            full_bytes: self.outboard_len(),
+            ..Default::default()
+        };
+        let result = self.scan(ranges, opts, passport, reader, None, Some(cost));
+        if result.is_err() && cost.unchecked > 0 {
+            // No local data was read. Never report a proof failure as a repair candidate.
+            for r in ranges.iter().filter(|r| r.status == VERIFIED) {
+                reader.run(
+                    Extent {
+                        status: UNCHECKED,
+                        ..*r
+                    },
+                    false,
+                )?;
+            }
+        }
+        result
     }
 
     fn scan(
@@ -114,6 +155,7 @@ impl Session {
         passport: Option<&str>,
         reader: &mut impl ScanReader,
         execution: Option<(&ScanReport, &Path)>,
+        mut adaptive: Option<&mut MetadataCost>,
     ) -> Result<ScanReport> {
         self.authorize(passport)?;
         let mut last = 0;
@@ -155,7 +197,17 @@ impl Session {
         let reprice = !warm
             && use_tree
             && execution.is_some_and(|(p, _)| self.outboard_len() > p.metadata_bytes);
-        if self.private && (warm || !use_tree || reprice) {
+        if let Some(c) = adaptive.as_mut() {
+            c.unchecked = ranges
+                .iter()
+                .filter(|r| r.status == VERIFIED)
+                .map(|r| r.len)
+                .sum();
+        }
+        if self.private && (adaptive.is_some() || warm || !use_tree || reprice) {
+            if let Some(c) = adaptive.as_mut() {
+                c.requests += 1;
+            }
             let path = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
             let response = self
                 .client
@@ -178,13 +230,35 @@ impl Session {
             report.unchecked = self.size;
             return Ok(report);
         }
-        let tree = if use_tree {
-            let tree = self.load_tree(opts.tree_bytes, passport, &mut meta, !warm)?;
+        let mut partial = None;
+        if let Some(cost) = adaptive.as_mut() {
+            if use_tree && !warm && self.outboard_len() > 0 {
+                partial = self.select_pairs(ranges, opts, passport, cost)?;
+            }
+        }
+        let tree = if use_tree && partial.is_none() {
+            if let Some(c) = adaptive.as_mut() {
+                if !warm && self.outboard_len() > 0 {
+                    c.method = 1;
+                    c.required_bytes = self.outboard_len();
+                }
+            }
+            let tree = self.load_tree_counted(
+                opts.tree_bytes,
+                passport,
+                &mut meta,
+                !warm && adaptive.is_none(),
+                adaptive.as_deref_mut(),
+            )?;
             report.metadata_bytes = meta.outboard_bytes;
             Some(tree)
         } else {
             None
         };
+        if let Some(c) = adaptive {
+            report.metadata_bytes = c.response_bytes;
+            c.unchecked = 0;
+        }
         let mut staged = execution
             .map(|(_, p)| NamedTempFile::new_in(p.parent().unwrap_or(Path::new("."))))
             .transpose()?;
@@ -209,11 +283,9 @@ impl Session {
                 let mut got = 0;
                 if status == VERIFIED {
                     let left = opts.read_bytes - report.read_bytes;
-                    if left < n {
-                        n = left / G * G;
-                    }
-                    if n == 0 {
-                        n = (end - at).min(cap);
+                    let (size, read) = window(end - at, cap, left);
+                    n = size;
+                    if !read {
                         status = UNCHECKED;
                     } else {
                         report.calls += 1;
@@ -233,13 +305,16 @@ impl Session {
                         status
                     } else if i * tree::GROUP + data.len() > got {
                         UNREADABLE
-                    } else if tree
-                        .as_ref()
-                        .is_some_and(|t| t.verified_record(pos, data).is_some())
-                    {
-                        VERIFIED
                     } else {
-                        MISMATCH
+                        let valid = if let Some(pairs) = &partial {
+                            self.check_local(pairs, pos, data)?
+                        } else {
+                            tree.as_ref()
+                                .ok_or(Error::Integrity)?
+                                .verified_record(pos, data)
+                                .is_some()
+                        };
+                        if valid { VERIFIED } else { MISMATCH }
                     };
                     match kind {
                         VERIFIED => report.verified += len,

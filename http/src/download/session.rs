@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+mod pairs;
 mod sparse;
 use super::{
     BLOCK, Blob, Client, Error, NamedTempFile, Range, Read, Result, Seek, SeekFrom, Write, fs, tree,
@@ -43,6 +44,7 @@ pub struct Session {
     source: Option<reuse::Source>,
     disk: Option<Disk>,
     outboard: Mutex<Option<Arc<tree::Outboard>>>,
+    pairs: Mutex<Arc<pairs::Pairs>>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -93,6 +95,7 @@ impl Blob<'_> {
             source: None,
             disk,
             outboard: Mutex::new(None),
+            pairs: Default::default(),
             state: Mutex::new(State {
                 seen: vec![0; groups.div_ceil(64) as usize],
                 ..State::default()

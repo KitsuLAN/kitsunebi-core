@@ -1501,7 +1501,6 @@ mod install {
         let (base, log) = server(vec![
             (200, b"KNR1".to_vec()),
             (0, frame(2, G)),
-            (200, b"KNR1".to_vec()),
             (200, frame(1, M)),
         ]);
         let s = public_session(&base, dir.path(), &data);
@@ -1512,6 +1511,209 @@ mod install {
             .unwrap();
         assert_eq!(s.stats().data_bytes, 2 * G as u64);
         assert_eq!(s.stats().repeated_bytes, 0);
-        assert_eq!(log.join().unwrap().len(), 4);
+        assert_eq!(log.join().unwrap().len(), 3);
+    }
+
+    fn local_data(data: &[u8]) -> Source {
+        Source {
+            data: data.to_vec(),
+            short: false,
+            cancel: false,
+            defects: vec![],
+        }
+    }
+
+    fn indices(start: usize, end: usize) -> std::collections::BTreeSet<u64> {
+        tree::plan(SIZE as u64, start as u64, end as u64)
+            .2
+            .into_iter()
+            .filter_map(|s| match s {
+                Step::Parent(p) => Some(p),
+                _ => None,
+            })
+            .collect()
+    }
+    fn pairs(data: &[u8], ids: &std::collections::BTreeSet<u64>) -> Vec<u8> {
+        let mut b = b"KNP1".to_vec();
+        b.extend(blake3::hash(data).as_bytes());
+        b.extend((ids.len() as u16).to_be_bytes());
+        let tree = outboard(data);
+        for &p in ids {
+            b.extend(&tree[p as usize..p as usize + 64]);
+        }
+        b
+    }
+    #[test]
+    fn selective_authenticates_before_diagnosis_and_reuses_shared_paths() {
+        let data = sample_bytes();
+        let dir = tempdir().unwrap();
+        let a = indices(0, 2 * G);
+        let b = indices(M, M + G);
+        let more = b.difference(&a).copied().collect();
+        let mut bad = pairs(&data, &a);
+        bad[40] ^= 1;
+        let (base, log) = server(vec![
+            (200, b"KNP1".to_vec()),
+            (200, bad),
+            (200, pairs(&data, &a)),
+            (200, pairs(&data, &more)),
+            (200, outboard(&data)),
+        ]);
+        let s = public_session(&base, dir.path(), &data);
+        let mut r = local_data(&data);
+        r.data[G] ^= 1;
+        let mut c = MetadataCost::default();
+        let first = [span(0, 2 * G, 0), span(2 * M, SIZE, 0)];
+        assert!(matches!(
+            s.verify_local(&first, options(), None, &mut r, &mut c),
+            Err(Error::Integrity)
+        ));
+        assert_eq!(c.unchecked, (2 * G + 731) as u64);
+        assert!(r.defects.is_empty());
+        let cold = s
+            .verify_local(&first, options(), None, &mut r, &mut c)
+            .unwrap();
+        assert_eq!(
+            (cold.verified, cold.mismatch, cold.data_bytes),
+            ((G + 731) as u64, G as u64, G as u64)
+        );
+        assert_eq!(
+            (c.requests, c.response_bytes),
+            (1, 38 + a.len() as u64 * 64)
+        );
+        let map = [first[0], span(M, M + G, 0), first[1]];
+        let extended = s
+            .verify_local(&map, options(), None, &mut r, &mut c)
+            .unwrap();
+        assert_eq!(c.required_bytes, more.len() as u64 * 64);
+        assert!(more.len() < b.len());
+        s.verify_local(&map, options(), None, &mut r, &mut c)
+            .unwrap();
+        assert_eq!((c.requests, c.response_bytes), (0, 0));
+        let full = s.verify_ranges(&map, options(), None, &mut r).unwrap();
+        assert_eq!(
+            (extended.verified, extended.data_bytes),
+            (full.verified, full.data_bytes)
+        );
+        s.verify_local(&map, options(), None, &mut r, &mut c)
+            .unwrap();
+        assert_eq!(c.requests, 0);
+        assert_eq!(s.stats().data_bytes, 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(log.join().unwrap().len(), 5);
+    }
+    #[test]
+    fn old_node_prices_before_tree_and_dense_skips_probe() {
+        let data = sample_bytes();
+        let dir = tempdir().unwrap();
+        let (base, log) = server(vec![
+            (404, vec![]),
+            (404, vec![]),
+            (200, outboard(&data)),
+            (200, outboard(&data)),
+        ]);
+        let s = public_session(&base, dir.path(), &data);
+        let mut r = local_data(&data);
+        let mut c = MetadataCost::default();
+        let ranges = [span(G, 2 * G, 0)];
+        assert!(matches!(
+            s.verify_local(
+                &ranges,
+                ScanOptions {
+                    tree_bytes: 1024,
+                    ..options()
+                },
+                None,
+                &mut r,
+                &mut c
+            ),
+            Err(Error::Limit)
+        ));
+        assert_eq!(
+            (c.full_bytes, c.required_bytes, c.requests, c.response_bytes),
+            (8192, 8192, 1, 0)
+        );
+        let plan = s
+            .verify_local(&ranges, options(), None, &mut r, &mut c)
+            .unwrap();
+        assert_eq!((c.method, c.requests, plan.metadata_bytes), (1, 2, 8192));
+        let dense = public_session(&base, dir.path(), &data);
+        dense
+            .verify_local(&[span(0, SIZE, 0)], options(), None, &mut r, &mut c)
+            .unwrap();
+        assert_eq!((c.method, c.requests), (1, 1));
+        assert!(
+            log.join().unwrap()[2..]
+                .iter()
+                .all(|h| h.contains("/outboard "))
+        );
+    }
+    #[test]
+    fn knr_downgrade_and_probe_again() {
+        let data = sample_bytes();
+        let dir = tempdir().unwrap();
+        let (base, log) = server(vec![
+            (200, b"KNR1".to_vec()),
+            (405, vec![]),
+            (200, answer(&data, 0, G)),
+            (404, vec![]),
+            (200, answer(&data, G, 2 * G)),
+        ]);
+        let s = public_session(&base, dir.path(), &data);
+        for i in 0..2 {
+            s.prefetch_ranges(&[span(i * G, (i + 1) * G, 0)], None, |_, _| true)
+                .unwrap();
+        }
+        let log = log.join().unwrap();
+        assert!(log[3].contains("features/ranges"));
+        assert_eq!(s.stats().data_bytes, (2 * G) as u64);
+    }
+
+    #[test]
+    fn missing_proof_reports_unchecked_and_does_not_read_the_source() {
+        #[derive(Default)]
+        struct Unread(Vec<(u64, u64, u32, bool)>);
+        impl ScanReader for Unread {
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<usize, Error> {
+                panic!("read before proof")
+            }
+            fn run(&mut self, e: Extent, needs: bool) -> Result<(), Error> {
+                self.0.push((e.offset, e.len, e.status, needs));
+                Ok(())
+            }
+        }
+        let data = sample_bytes();
+        let dir = tempdir().unwrap();
+        let mut partial = pairs(&data, &indices(G, 2 * G));
+        partial.pop();
+        let (base, log) = server(vec![(200, b"KNP1".to_vec()), (200, partial)]);
+        let s = public_session(&base, dir.path(), &data);
+        let mut r = Unread::default();
+        let mut c = MetadataCost::default();
+        let ranges = [span(G, 2 * G, 0)];
+        assert!(matches!(
+            s.verify_local(
+                &ranges,
+                ScanOptions {
+                    tree_bytes: 64,
+                    ..options()
+                },
+                None,
+                &mut r,
+                &mut c
+            ),
+            Err(Error::Limit)
+        ));
+        assert_eq!((c.requests, c.working_bytes, c.response_bytes), (1, 512, 4));
+        assert!(matches!(
+            s.verify_local(&ranges, options(), None, &mut r, &mut c),
+            Err(Error::Integrity)
+        ));
+        assert_eq!(
+            (c.requests, c.unchecked, c.response_bytes),
+            (1, G as u64, 549)
+        );
+        assert_eq!(r.0, vec![(G as u64, G as u64, UNCHECKED, false); 2]);
+        assert_eq!(log.join().unwrap().len(), 2);
     }
 }

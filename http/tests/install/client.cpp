@@ -39,7 +39,8 @@ static void stats(const Client::Session &s) {
     std::cout << " data=" << r.data_bytes << " body=" << r.response_bytes
               << " repeated=" << r.repeated_bytes;
 }
-static void scan(Client &c, kn_blob blob, const std::string &path, bool big, bool dense) {
+static void scan(Client &c, kn_blob blob, const std::string &path, bool big, bool dense,
+                 bool automatic) {
     auto s = c.session(blob, 0);
     std::vector<kn_extent> runs;
     std::vector<kn_extent> ranges{{0, 2 * M, 0}, {2 * M, 731, KN_MISSING}};
@@ -78,7 +79,15 @@ static void scan(Client &c, kn_blob blob, const std::string &path, bool big, boo
                    return true;
                }};
     kn_scan_report plan{};
-    measure([&] { plan = s.verify_ranges(ranges, opts, input); });
+    kn_metadata_cost cost{};
+    auto verify = [&] {
+        return automatic ? s.verify_local(ranges, opts, input, cost)
+                         : s.verify_ranges(ranges, opts, input);
+    };
+    measure([&] { plan = verify(); });
+    if (automatic)
+        std::cout << " method=" << cost.method << " up=" << cost.request_bytes
+                  << " raw=" << cost.required_bytes;
     assert(s.stats().data_bytes == 0);
     std::cout << " cold_us=" << times.back() << " reader=" << plan.calls << " callbacks=" << callbacks
               << " metadata=" << plan.metadata_bytes << " delta=" << plan.data_bytes;
@@ -88,7 +97,7 @@ static void scan(Client &c, kn_blob blob, const std::string &path, bool big, boo
         assert(plan.data_bytes == 33499 && runs.size() == 3 && runs[0].offset == G &&
                runs[1].offset == 64 * G && runs[2].offset == 128 * G);
     measure([&] {
-        auto r = s.verify_ranges(ranges, opts, input);
+        auto r = verify();
         assert(r.metadata_bytes == 0);
     });
     std::cout << " warm_us=" << times.back();
@@ -126,6 +135,62 @@ static void resume(Client &c, kn_blob blob, const std::string &path) {
     assert(result.published && next.stats().data_bytes == 17115);
     std::cout << " before=" << s.stats().data_bytes << " after=" << next.stats().data_bytes;
 }
+static void route(Client &c, bool automatic) {
+    auto roots = hashes("KN_ROUTE");
+    assert(roots.size() == 16);
+    uint64_t full = 0, raw = 0, up = 0, down = 0, requests = 0, verified = 0, runs = 0;
+    double cold = 0, warm = 0;
+    for (size_t i = 0; i < 16; ++i) {
+        uint64_t groups = 65376 + (i < 6), tail = 8935 + (i == 15);
+        kn_blob blob{roots[i], groups * G + tail};
+        auto s = c.session(blob, 0);
+        uint64_t count = 69 + (i < 3), total = 529 + (i < 2);
+        std::vector<kn_extent> map;
+        for (uint64_t j = 0; j < count; ++j) {
+            uint64_t n = total / count + (j < total % count);
+            // Non-overlapping disjoint runs, the last one includes the short tail.
+            if (j + 1 == count)
+                map.push_back({(groups + 1 - n) * G, (n - 1) * G + tail, 0});
+            else
+                map.push_back({(j * groups / count + (12340 + i * 7) % 97) * G, n * G, 0});
+        }
+        runs += map.size();
+        Scan reader{[&](uint64_t off, uint8_t *buf, size_t n) -> int64_t {
+                        std::memset(buf, 0, n);
+                        if (off + n == blob.size)
+                            std::memset(buf + n - tail, static_cast<int>(i + 1), tail);
+                        return n;
+                    },
+                    {},
+                    {}};
+        kn_scan_options opts{blob.root, 8 * M, blob.size, M};
+        for (int pass = 0; pass < 2; ++pass) {
+            kn_metadata_cost cost{};
+            auto start = Clock::now();
+            auto report = automatic ? s.verify_local(map, opts, reader, cost)
+                                    : s.verify_ranges(map, opts, reader);
+            auto duration = elapsed(start);
+            assert(!report.data_bytes && !report.unchecked && !s.stats().data_bytes);
+            assert(report.verified == (total - 1) * G + tail);
+            if (pass == 0) {
+                cold += duration;
+                full += groups * 64;
+                raw += automatic ? cost.required_bytes : report.metadata_bytes;
+                requests += automatic ? cost.requests : 1;
+                up += cost.request_bytes;
+                down += report.metadata_bytes;
+                verified += report.verified;
+            } else {
+                warm += duration;
+                assert(!report.metadata_bytes && !cost.requests);
+            }
+        }
+    }
+    assert(verified == 138587761 && runs == 1107 && full == 66945408);
+    std::cout << " cold_us=" << cold << " warm_us=" << warm << " verified=" << verified
+              << " raw=" << raw << " up=" << up << " down=" << down << " calls=" << requests;
+}
+
 int main(int argc, char **argv) try {
     assert(argc == 3);
     const std::string mode = argv[2], base = argv[1], dir = std::getenv("KN_DIR"), ns = "bench:install";
@@ -134,7 +199,28 @@ int main(int argc, char **argv) try {
     Client c(base);
     kn_blob b{roots[0], N}, big{hashes("KN_BIG")[0], L};
     const std::string file = dir + "/stage";
-    if (mode == "pin") {
+    if (mode == "route-auto" || mode == "route-full") {
+        route(c, mode == "route-auto");
+    } else if (mode == "split") {
+        auto s = c.session(big, 0);
+        kn_metadata_cost cost{};
+        Scan source{[](uint64_t, uint8_t *dst, size_t n) -> int64_t {
+                        std::memset(dst, 0, n);
+                        return n;
+                    },
+                    {},
+                    {}};
+        kn_scan_options opts{big.root, M, big.size, M};
+        auto plan = s.verify_local({{0, 5000 * G, 0}}, opts, source, cost);
+        assert(plan.verified == 5000 * G && cost.requests == 3 && !s.stats().data_bytes);
+        assert(cost.required_bytes > 4096 * 64 && cost.method == KN_META_PAIRS);
+    } else if (mode == "probe48") {
+        for (int i = 0; i < 48; ++i) {
+            auto s = c.session(b, 0);
+            s.prefetch_ranges({{G, G, 0}});
+            assert(s.stats().data_bytes == G);
+        }
+    } else if (mode == "pin") {
         auto doc = c.release(issuer, ns, "suite", 1);
         assert(doc.version == "A");
         std::ofstream(dir + "/pin", std::ios::binary).write(reinterpret_cast<char *>(&doc.root), 32);
@@ -193,6 +279,18 @@ int main(int argc, char **argv) try {
                    },
                    {},
                    {}};
+        kn_metadata_cost cost{};
+        for (int i = 0; i < 2; ++i) {
+            auto report = s.verify_local({{0, G, 0}}, opts, input, cost, ticket);
+            assert(report.verified == G && cost.requests == (i ? 1 : 3));
+        }
+        try {
+            s.verify_local({{0, G, 0}}, opts, input, cost, "expired");
+            assert(false);
+        } catch (const Error &e) {
+            assert(e.result.http_status == 401 || e.result.http_status == 403);
+            assert(cost.unchecked == G);
+        }
         for (int i = 0; i < 2; ++i) {
             auto report = s.verify_ranges({{0, G, 0}}, opts, input, ticket);
             assert(report.verified == G && report.metadata_bytes == (i ? 0 : 8192));
@@ -213,8 +311,10 @@ int main(int argc, char **argv) try {
             assert(e.result.http_status == 401 || e.result.http_status == 403);
         }
         stats(s);
-    } else if (mode == "diagnose" || mode == "big" || mode == "dense")
-        scan(c, mode == "diagnose" ? b : big, file, mode != "diagnose", mode == "dense");
+    } else if (mode == "diagnose" || mode == "big" || mode == "dense" || mode == "dense-auto" ||
+               mode == "big-auto")
+        scan(c, mode == "diagnose" ? b : big, file, mode != "diagnose",
+             mode == "dense" || mode == "dense-auto", mode == "dense-auto" || mode == "big-auto");
     else if (mode == "resume") {
         Client cached(base, dir + "/cache" + base.substr(base.rfind(':') + 1));
         resume(cached, b, file);

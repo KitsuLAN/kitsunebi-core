@@ -33,8 +33,22 @@ impl Session {
         report: &mut ImportReport,
         check_warm: bool,
     ) -> Result<Arc<tree::Outboard>> {
+        self.load_tree_counted(budget, passport, report, check_warm, None)
+    }
+
+    pub(super) fn load_tree_counted(
+        &self,
+        budget: u64,
+        passport: Option<&str>,
+        report: &mut ImportReport,
+        check_warm: bool,
+        mut cost: Option<&mut scan::MetadataCost>,
+    ) -> Result<Arc<tree::Outboard>> {
         self.authorize(passport)?;
         let len = self.outboard_len();
+        if let Some(c) = cost.as_mut() {
+            c.working_bytes = len;
+        }
         if len > budget || len > isize::MAX as u64 {
             return Err(Error::Limit);
         }
@@ -49,7 +63,10 @@ impl Session {
             return Ok(tree);
         }
         let mut pairs = Vec::new();
-        if len != 0 || self.private {
+        if len != 0 || (self.private && cost.is_none()) {
+            if let Some(c) = cost.as_mut() {
+                c.requests += 1;
+            }
             let start = Instant::now();
             let mut response = self
                 .client
@@ -59,8 +76,16 @@ impl Session {
                 .map_err(|_| Error::Limit)?;
             pairs.resize(len as usize, 0);
             let mut reader = response.body_mut().as_reader();
-            self.receive_exact(&mut reader, &mut pairs)?;
+            let mut bounded = reader.by_ref().take(len);
+            let result = self.receive_exact(&mut bounded, &mut pairs);
+            if let Some(c) = cost.as_mut() {
+                c.response_bytes += len - bounded.limit();
+            }
+            result?;
             if reader.read(&mut [0]).map_err(|_| Error::Transport)? != 0 {
+                if let Some(c) = cost.as_mut() {
+                    c.response_bytes += 1;
+                }
                 self.state.lock().unwrap().stats.response_bytes += 1;
                 return Err(Error::Integrity);
             }
