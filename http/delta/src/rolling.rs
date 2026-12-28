@@ -25,6 +25,13 @@ fn number(data: &[u8]) -> u64 {
 fn tag(data: &[u8]) -> u64 {
     number(blake3::hash(data).as_bytes())
 }
+/// KRS1 lookup key. Always check actual contents against the target Bao root.
+pub fn signature(data: &[u8]) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&roll(data).to_le_bytes());
+    bytes[8..].copy_from_slice(&tag(data).to_le_bytes());
+    bytes
+}
 pub fn build(target: Object, mut input: impl Read, mut out: impl Write) -> Result<()> {
     index_size(target.1)?;
     out.write_all(b"KRS1")?;
@@ -36,8 +43,7 @@ pub fn build(target: Object, mut input: impl Read, mut out: impl Write) -> Resul
         let data = &mut buf[..(target.1 - at).min(GROUP as u64) as usize];
         input.read_exact(data)?;
         hash.update(data);
-        out.write_all(&roll(data).to_le_bytes())?;
-        out.write_all(&tag(data).to_le_bytes())?;
+        out.write_all(&signature(data))?;
     }
     if input.read(&mut [0])? != 0 || *hash.finalize().as_bytes() != target.0 {
         return Err(Error::Stale);

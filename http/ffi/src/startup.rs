@@ -299,3 +299,76 @@ unsafe extern "C" fn kn_session_from_shifted(
         Ok(s)
     })
 }
+
+use kitsunebi_http::{IndexOptions, IndexReport, LocalIndex, ShiftReport};
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_local_index(
+    client: Option<&Client>,
+    credentials: Option<&Credentials>,
+    paths: *const *const c_char,
+    count: usize,
+    opts: Option<&IndexOptions>,
+    cb: Option<Progress>,
+    context: *mut c_void,
+    report: Out<'_, IndexReport>,
+    out: Out<'_, *mut LocalIndex>,
+) -> Status {
+    handle(out, || {
+        if count > 65_536 {
+            return Err(Error::Limit);
+        }
+        if count != 0 && paths.is_null() {
+            return Err(Error::Invalid);
+        }
+        let slot = report.ok_or(Error::Invalid)?;
+        let mut files = Vec::with_capacity(count);
+        for i in 0..count {
+            files.push(Path::new(unsafe { string(*paths.add(i))? }));
+        }
+        let (index, stats) = client.ok_or(Error::Invalid)?.local_index(
+            &files,
+            *opts.ok_or(Error::Invalid)?,
+            unsafe { access(credentials)? },
+            |d, t| cb.is_none_or(|f| f(context, d, t) != 0),
+        )?;
+        slot.write(stats);
+        Ok(index)
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_local_index_free(index: *mut LocalIndex) {
+    if !index.is_null() {
+        drop(unsafe { Box::from_raw(index) })
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_session_from_index(
+    client: Option<&Client>,
+    blob: Option<&Blob>,
+    credentials: Option<&Credentials>,
+    index: Option<&LocalIndex>,
+    disk_bytes: u64,
+    tree_bytes: u64,
+    index_bytes: u64,
+    read_bytes: u64,
+    report: Out<'_, ShiftReport>,
+    out: Out<'_, *mut Session>,
+) -> Status {
+    handle(out, || {
+        let slot = report.ok_or(Error::Invalid)?;
+        let b = blob.ok_or(Error::Invalid)?;
+        let (s, r) = client
+            .ok_or(Error::Invalid)?
+            .blob(b.root.bytes, b.size, unsafe { access(credentials)? })?
+            .session_from_index(
+                index.ok_or(Error::Invalid)?,
+                disk_bytes,
+                tree_bytes,
+                index_bytes,
+                read_bytes,
+            )?;
+        slot.write(r);
+        Ok(s)
+    })
+}

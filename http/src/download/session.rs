@@ -20,7 +20,10 @@ mod profile;
 pub use profile::{StartupProfile, StartupRange};
 mod reuse;
 pub mod scan;
-pub use reuse::{LocalSource, ReuseReport, Seed, ShiftOptions, ShiftReport};
+pub use reuse::{
+    IndexOptions, IndexReport, LocalIndex, LocalSource, ReuseReport, Seed, ShiftOptions,
+    ShiftReport,
+};
 mod import;
 pub use import::ImportReport;
 

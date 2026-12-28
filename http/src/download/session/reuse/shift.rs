@@ -81,6 +81,47 @@ impl Blob<'_> {
         if !progress(0, limit) {
             return Err(Error::Cancelled);
         }
+        let Some(index) = self.rolling_index(len, &mut report, || progress(0, limit))? else {
+            // An older node still supports same-offset candidates.
+            session.sources.push(Source::Pinned(Pinned {
+                origin: Origin::File {
+                    source: 0,
+                    target: 0,
+                    end: limit.min(self.size),
+                },
+                file: Mutex::new(file),
+            }));
+            return Ok((session, report));
+        };
+        let offsets = rolling::locate(target, &index, &mut file, limit, |done, total| {
+            done == 0 && total > 0 || progress(done, total)
+        })?;
+        report.scanned_bytes = limit;
+        for (i, &pos) in offsets.iter().enumerate() {
+            if pos == rolling::NONE {
+                continue;
+            }
+            let at = i as u64 * G;
+            let n = G.min(self.size - at);
+            report.candidate_bytes += n;
+            if at != pos {
+                report.shifted_bytes += n
+            }
+        }
+        session.sources.push(Source::Pinned(Pinned {
+            origin: Origin::Shifted(offsets),
+            file: Mutex::new(file),
+        }));
+        Ok((session, report))
+    }
+
+    pub(super) fn rolling_index(
+        &self,
+        len: u64,
+        report: &mut ShiftReport,
+        mut progress: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let target = (self.root, self.size);
         let base = format!(
             "{}/updates/{}/rolling",
             self.path.strip_suffix("/verified").ok_or(Error::Invalid)?,
@@ -89,16 +130,7 @@ impl Blob<'_> {
         report.requests += 1;
         let raw = match self.client.get(&base, self.token, None, 4096) {
             Err(Error::Status(404 | 405 | 501)) => {
-                // An older node still supports same-offset candidates.
-                session.sources.push(Source {
-                    origin: Origin::File {
-                        source: 0,
-                        target: 0,
-                        end: limit.min(self.size),
-                    },
-                    file: Mutex::new(file),
-                });
-                return Ok((session, report));
+                return Ok(None);
             }
             r => r?,
         };
@@ -117,7 +149,7 @@ impl Blob<'_> {
         let route = format!("{base}/{}/verified", blake3::Hash::from(root));
         let mut index = Vec::with_capacity(len as usize);
         for at in (0..len).step_by(BLOCK as usize) {
-            if at != 0 && !progress(0, limit) {
+            if at != 0 && !progress() {
                 return Err(Error::Cancelled);
             }
             let end = (at + BLOCK).min(len);
@@ -134,25 +166,6 @@ impl Blob<'_> {
                 .extend(tree::decode(root, len, at, end, &response).map_err(|_| Error::Integrity)?);
         }
         report.index_bytes = len;
-        let offsets = rolling::locate(target, &index, &mut file, limit, |done, total| {
-            done == 0 && total > 0 || progress(done, total)
-        })?;
-        report.scanned_bytes = limit;
-        for (i, &pos) in offsets.iter().enumerate() {
-            if pos == rolling::NONE {
-                continue;
-            }
-            let at = i as u64 * G;
-            let n = G.min(self.size - at);
-            report.candidate_bytes += n;
-            if at != pos {
-                report.shifted_bytes += n
-            }
-        }
-        session.sources.push(Source {
-            origin: Origin::Shifted(offsets),
-            file: Mutex::new(file),
-        });
-        Ok((session, report))
+        Ok(Some(index))
     }
 }

@@ -154,6 +154,23 @@ typedef struct {
 kn_result kn_session_from_shifted(const kn_client *, const kn_blob *, const kn_access *,
     const char *path, const kn_shift_options *, kn_progress, void *, kn_shift_report *, kn_session **);
 
+/* Complete list of application-owned files for the current cache and access
+   context. Empty input clears this context's snapshot. Sessions retain a
+   reference to their immutable snapshot after kn_local_index_free. */
+typedef struct kn_block_index kn_block_index;
+typedef struct { uint64_t index_bytes, scan_bytes; } kn_index_options;
+typedef struct {
+    uint64_t files, reused_files, scanned_bytes, groups, unique_groups, index_bytes;
+} kn_index_report;
+kn_result kn_local_index(const kn_client *, const kn_access *, const char *const *paths,
+    size_t count, const kn_index_options *, kn_progress, void *, kn_index_report *, kn_block_index **);
+void kn_local_index_free(kn_block_index *);
+/* index_bytes limits the target KRS1 payload. read_bytes limits all candidate
+   probes in this session. Every match must still pass target Bao verification. */
+kn_result kn_session_from_index(const kn_client *, const kn_blob *, const kn_access *,
+    const kn_block_index *, uint64_t disk_bytes, uint64_t tree_bytes,
+    uint64_t index_bytes, uint64_t read_bytes, kn_shift_report *, kn_session **);
+
 typedef struct kn_profile kn_profile;
 typedef struct {
     kn_hash root;

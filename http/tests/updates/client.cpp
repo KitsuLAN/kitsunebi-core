@@ -173,6 +173,51 @@ static void adaptive(const char *url, const kn_blob& object, const kn_blob& a,
              <<" delta "<<update.estimate().transfer_bytes<<"\n";
 }
 
+static void inventory(const char *url, const kn_blob& b, const std::string& dir) {
+    using Clock = std::chrono::steady_clock;
+    constexpr uint64_t mib = 1 << 20, group = 16384;
+    auto cache = dir + "/inventory";
+    std::string data(b.size, 0);
+    assert(std::ifstream(dir+"/clean", std::ios::binary).read(data.data(), data.size()));
+    std::vector<std::string> paths{dir+"/duplicate", dir+"/install-a", dir+"/install-b"};
+    std::ofstream(paths[0],std::ios::binary).write(data.data(), group);
+    std::ofstream(paths[1],std::ios::binary).write(data.data()+mib, mib+731);
+    std::ofstream(paths[2],std::ios::binary).write(data.data(), mib);
+    kn_index_report cold{}, warm{}, refreshed{};
+    auto start = Clock::now();
+    {
+        kitsunebi::Client client(url,cache);
+        auto index = client.local_index(paths,{mib,4*mib},cold);
+        assert(cold.scanned_bytes==b.size+group && cold.files==3);
+        assert(cold.groups==130 && cold.unique_groups==129);
+    }
+    auto built = Clock::now();
+    kitsunebi::Client restarted(url,cache);
+    auto index = restarted.local_index(paths,{mib,0},warm);
+    auto reopened = Clock::now();
+    assert(warm.scanned_bytes==0 && warm.reused_files==3);
+    kn_shift_report hints{};
+    auto session = restarted.session_from_index(b,index,4*mib,mib,mib,4*mib,hints);
+    assert(hints.candidate_bytes==b.size);
+    // The first location is no longer usable. The second copy must still work.
+    std::ofstream(paths[0],std::ios::binary).put(data[0]^1);
+    auto plan = session.plan_install({4*mib,4*mib,64*mib,mib,10*mib,0,500*mib});
+    auto e = plan.estimate();
+    assert(e.local_bytes==b.size && !e.transfer_bytes);
+    plan.execute(session,dir+"/from-index");
+    assert(session.stats().data_bytes==0 && session.reuse_stats().probes==130);
+    std::string actual(data.size(),0);
+    assert(std::ifstream(dir+"/from-index",std::ios::binary).read(actual.data(),actual.size()));
+    assert(actual==data);
+    auto next = restarted.local_index(paths,{mib,1},refreshed);
+    assert(refreshed.scanned_bytes==1 && refreshed.reused_files==2);
+    std::cout << "KLI1 bytes " << cold.index_bytes << " cold_read " << cold.scanned_bytes
+              << " warm_read " << warm.scanned_bytes << " rebuild_read " << refreshed.scanned_bytes
+              << " cold_us " << std::chrono::duration_cast<std::chrono::microseconds>(built-start).count()
+              << " warm_us " << std::chrono::duration_cast<std::chrono::microseconds>(reopened-built).count()
+              << " metadata " << hints.metadata_bytes+e.metadata_bytes << " local " << e.local_bytes << "\n";
+}
+
 static void shifted(const char* url,const kn_blob& b,const std::string& dir){
     constexpr uint64_t mib=1<<20;
     kitsunebi::Client client(url,dir+"/shift-cache");
@@ -193,6 +238,7 @@ static void shifted(const char* url,const kn_blob& b,const std::string& dir){
     clean_plan.execute(clean,dir+"/clean");
     assert(!clean.stats().data_bytes && clean.reuse_stats().moved_bytes==b.size);
     std::cout<<"KRS1 clean metadata "<<clean_report.metadata_bytes+clean_plan.estimate().metadata_bytes<<"\n";
+    inventory(url,b,dir);
     // The local file can change after discovery. Only the damaged group must come from B.
     {
         std::fstream f(path,std::ios::in|std::ios::out|std::ios::binary);

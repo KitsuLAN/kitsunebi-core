@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
+mod index;
 mod shift;
+pub use index::{IndexOptions, IndexReport, LocalIndex};
 use kitsunebi_core::size;
 pub use shift::{ShiftOptions, ShiftReport};
 
@@ -60,7 +62,11 @@ enum Origin {
         end: u64,
     },
 }
-pub(super) struct Source {
+pub(super) enum Source {
+    Pinned(Pinned),
+    Indexed(index::Matches),
+}
+pub(super) struct Pinned {
     origin: Origin,
     file: Mutex<fs::File>,
 }
@@ -234,10 +240,10 @@ impl Blob<'_> {
                 report.source_unavailable = 1;
                 continue;
             };
-            target.sources.push(Source {
+            target.sources.push(Source::Pinned(Pinned {
                 origin,
                 file: Mutex::new(file),
-            });
+            }));
         }
         Ok(target)
     }
@@ -251,7 +257,8 @@ enum Candidate {
 
 impl Source {
     pub(super) fn check_access(&self, session: &Session, token: Option<&str>) -> Result<()> {
-        match &self.origin {
+        let Self::Pinned(p) = self else { return Ok(()) };
+        match &p.origin {
             Origin::Cache { path, spec, .. } => {
                 session.check_proof(path, spec.root, spec.size, token)
             }
@@ -259,6 +266,30 @@ impl Source {
         }
     }
 
+    fn probes(&self, at: u64, n: u64) -> impl Iterator<Item = Probe<'_>> {
+        let (pinned, indexed) = match self {
+            Self::Pinned(p) => (Some(p), None),
+            Self::Indexed(m) => (None, Some(m)),
+        };
+        pinned
+            .into_iter()
+            .flat_map(move |p| p.offsets(at, n).map(move |pos| Probe::Pinned(p, pos)))
+            .chain(indexed.into_iter().flat_map(move |m| m.probes(at, n)))
+    }
+}
+enum Probe<'a> {
+    Pinned(&'a Pinned, u64),
+    File(&'a Path, u64),
+}
+impl Probe<'_> {
+    fn read(self, n: u64) -> (u64, Candidate) {
+        match self {
+            Self::Pinned(p, at) => (at, p.candidate(at, n)),
+            Self::File(path, at) => (at, index::candidate(path, at, n)),
+        }
+    }
+}
+impl Pinned {
     // At most 1 + 2 * radius probes. Wrap only the full groups, never the tail.
     fn offsets(&self, at: u64, n: u64) -> impl Iterator<Item = u64> {
         let (size, radius, first) = match &self.origin {
@@ -462,7 +493,7 @@ impl Session {
         let n = G.min(self.size - at);
         let mut rejected = false;
         for old in &self.sources {
-            for pos in old.offsets(at, n) {
+            for probe in old.probes(at, n) {
                 if let Some(left) = &self.seed_bytes {
                     let mut remaining = left.lock().unwrap();
                     if *remaining < n {
@@ -471,7 +502,8 @@ impl Session {
                     *remaining -= n;
                 }
                 self.state.lock().unwrap().reuse.probes += 1;
-                let data = match old.candidate(pos, n) {
+                let (pos, candidate) = probe.read(n);
+                let data = match candidate {
                     Candidate::Absent => continue,
                     Candidate::Invalid => {
                         rejected = true;

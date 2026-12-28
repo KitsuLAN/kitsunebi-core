@@ -485,6 +485,40 @@ public:
         return Session(raw);
     }
 
+    class LocalIndex {
+        friend class Client;
+        std::unique_ptr<kn_block_index, decltype(&kn_local_index_free)> index_;
+        explicit LocalIndex(kn_block_index* raw) : index_(raw, kn_local_index_free) {}
+    public:
+        LocalIndex(LocalIndex&&) = default;
+        LocalIndex& operator=(LocalIndex&&) = default;
+    };
+
+    LocalIndex local_index(const std::vector<std::string>& paths, const kn_index_options& options,
+            kn_index_report& report, const Progress& progress = {}, const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        std::vector<const char*> names;
+        names.reserve(paths.size());
+        for (const auto& path : paths) names.push_back(detail::text(path));
+        kn_block_index* raw = nullptr;
+        Callback cb{progress, {}};
+        auto status = kn_local_index(client_.get(), access ? &auth : nullptr,
+            names.data(), names.size(), &options, progress?Callback::invoke:nullptr, &cb, &report, &raw);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(status);
+        return LocalIndex(raw);
+    }
+
+    Session session_from_index(const kn_blob& blob, const LocalIndex& index,
+            uint64_t disk_bytes, uint64_t tree_bytes, uint64_t index_bytes, uint64_t read_bytes,
+            kn_shift_report& report, const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        kn_session* raw = nullptr;
+        detail::check(kn_session_from_index(client_.get(), &blob, access ? &auth : nullptr,
+            index.index_.get(), disk_bytes, tree_bytes, index_bytes, read_bytes, &report, &raw));
+        return Session(raw);
+    }
+
     Session session_from_shifted(const kn_blob& blob, const std::string& path,
             const kn_shift_options& options, kn_shift_report& report,
             const Progress& progress = {}, const Access* access = nullptr) const {

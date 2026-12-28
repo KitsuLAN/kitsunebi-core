@@ -2505,3 +2505,204 @@ mod shifted {
         assert_eq!(log.join().unwrap().len(), 6);
     }
 }
+
+mod inventory {
+    use super::*;
+    use kitsunebi_http::IndexOptions;
+    fn options(scan_bytes: u64) -> IndexOptions {
+        IndexOptions {
+            scan_bytes,
+            index_bytes: 1 << 20,
+        }
+    }
+    fn private(owner: &str) -> Access<'_> {
+        Access::Private {
+            issuer: "issuer",
+            owner,
+            namespace: "test",
+            scope: "basic",
+            passport: "not-written-to-the-snapshot",
+        }
+    }
+    fn rolling(data: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let root = blake3::hash(data);
+        let mut bytes = Vec::new();
+        kitsunebi_delta::rolling::build((*root.as_bytes(), data.len() as u64), data, &mut bytes)
+            .unwrap();
+        let blob = serde_json::json!({"blake3":root.to_hex().to_string(),"size":data.len()});
+        let doc = serde_json::json!({"format":"kitsunebi-update/1","from":blob,"to":blob,
+        "artifacts":{"rolling":{"blake3":blake3::hash(&bytes).to_hex().to_string(),"size":bytes.len()}}});
+        vec![
+            (200, doc.to_string().into_bytes()),
+            (200, answer(&bytes, 0, bytes.len())),
+        ]
+    }
+
+    #[test]
+    fn refresh_is_atomic_bounded_and_scoped() {
+        let dir = tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let file = dir.path().join("secret-source-name");
+        let extra = dir.path().join("other");
+        fs::write(&file, vec![4; G]).unwrap();
+        fs::write(&extra, vec![5; M]).unwrap();
+        let client = Client::new("http://localhost:9001")
+            .unwrap()
+            .with_cache(&cache);
+        let build = |paths: &[&std::path::Path], budget| {
+            client.local_index(paths, options(budget), private("alice"), |_, _| true)
+        };
+        let (index, r) = build(&[&file, &file], G as u64).unwrap();
+        assert_eq!((r.files, r.groups, r.scanned_bytes), (1, 1, G as u64));
+        let path = fs::read_dir(&cache)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let image = fs::read(&path).unwrap();
+        for secret in ["secret-source-name", "not-written-to-the-snapshot", "alice"] {
+            assert!(!image.windows(secret.len()).any(|x| x == secret.as_bytes()));
+        }
+        assert!(matches!(build(&[&file, &extra], 1), Err(Error::Limit)));
+        assert!(matches!(
+            client.local_index(
+                &[&file, &extra],
+                options(M as u64),
+                private("alice"),
+                |d, _| d == 0
+            ),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), image);
+        assert_eq!(build(&[&file], 0).unwrap().1.reused_files, 1);
+        for access in [Access::Public, private("bob")] {
+            let target = client.blob([7; 32], 16, access).unwrap();
+            assert!(matches!(
+                target.session_from_index(&index, 0, 4096, 4096, 4096),
+                Err(Error::Invalid)
+            ));
+            assert!(matches!(
+                client.local_index(&[&file], options(0), access, |_, _| true),
+                Err(Error::Limit)
+            ));
+        }
+        let alternate = Client::new("http://localhost:9002")
+            .unwrap()
+            .with_cache(&cache);
+        let other = alternate.blob([7; 32], 16, private("alice")).unwrap();
+        assert!(matches!(
+            other.session_from_index(&index, 0, 4096, 4096, 4096),
+            Err(Error::Invalid)
+        ));
+        fs::write(&path, &image[..image.len() - 1]).unwrap();
+        assert!(matches!(build(&[&file], 0), Err(Error::Limit)));
+        assert_eq!(build(&[&file], G as u64).unwrap().1.scanned_bytes, G as u64);
+        assert_eq!(build(&[], 0).unwrap().1.files, 0);
+        assert!(matches!(build(&[&file], 0), Err(Error::Limit)));
+    }
+
+    #[test]
+    fn shared_snapshot_serves_distinct_roots_and_honors_read_budget() {
+        let input = sample_bytes();
+        let first = &input[..G];
+        let second = &input[G..2 * G];
+        let a = [first, second].concat();
+        let b = [second, first].concat();
+        let mut replies = rolling(&a);
+        replies.push((200, outboard(&a)));
+        replies.extend(rolling(&b));
+        replies.push((200, outboard(&b)));
+        replies.push((200, answer(&b, G, 2 * G)));
+        let (base, log) = server(replies);
+        let dir = tempdir().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..400 {
+            let path = dir.path().join(i.to_string());
+            fs::write(&path, if i == 399 { &a[..] } else { first }).unwrap();
+            paths.push(path);
+        }
+        let paths = paths.iter().map(|p| p.as_path()).collect::<Vec<_>>();
+        let client = Client::new(&base)
+            .unwrap()
+            .with_cache(dir.path().join("cache"));
+        let (index, r) = client
+            .local_index(&paths, options((401 * G) as u64), Access::Public, |_, _| {
+                true
+            })
+            .unwrap();
+        assert_eq!((r.files, r.unique_groups), (400, 2));
+        let session = |data: &[u8], budget| {
+            let blob = client
+                .blob(
+                    *blake3::hash(data).as_bytes(),
+                    data.len() as u64,
+                    Access::Public,
+                )
+                .unwrap();
+            let (s, r) = blob
+                .session_from_index(&index, 0, 4096, 4096, budget)
+                .unwrap();
+            assert_eq!(r.candidate_bytes, data.len() as u64);
+            s
+        };
+        let one = session(&a, 2 * G as u64);
+        assert_eq!(one.read(0..a.len() as u64, None).unwrap(), a);
+        assert_eq!(one.stats().data_bytes, 0);
+        let two = session(&b, G as u64);
+        drop(index);
+        assert_eq!(two.read(0..b.len() as u64, None).unwrap(), b);
+        assert_eq!(
+            (two.stats().data_bytes, two.reuse_stats().moved_bytes),
+            (G as u64, G as u64)
+        );
+        assert_eq!(log.join().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn revocation_checked_even_for_indexed_hot_groups() {
+        let data = &sample_bytes()[..2 * G];
+        let root = *blake3::hash(data).as_bytes();
+        let proof = kitsunebi_core::size::proof_from_answer(
+            root,
+            data.len() as u64,
+            &answer(data, G, 2 * G),
+        )
+        .unwrap();
+        let mut replies = rolling(data);
+        replies.extend([(200, proof), (200, outboard(data)), (403, vec![])]);
+        let (base, log) = server(replies);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("installed");
+        fs::write(&path, data).unwrap();
+        let client = Client::new(&base)
+            .unwrap()
+            .with_cache(dir.path().join("cache"));
+        let (index, _) = client
+            .local_index(
+                &[&path],
+                options(data.len() as u64),
+                private("alice"),
+                |_, _| true,
+            )
+            .unwrap();
+        let blob = client
+            .blob(root, data.len() as u64, private("alice"))
+            .unwrap();
+        let (s, _) = blob
+            .session_from_index(&index, 0, 4096, 4096, data.len() as u64)
+            .unwrap();
+        assert_eq!(s.read(0..3, Some("valid")).unwrap(), data[..3]);
+        assert!(matches!(
+            s.read(0..3, Some("expired")),
+            Err(Error::Status(403))
+        ));
+        assert!(
+            log.join()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains("bearer expired")
+        );
+    }
+}
