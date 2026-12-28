@@ -391,3 +391,119 @@ fn insert_one_group() {
     let row = run(dir.path(), &a, &b, "move", &[], &[(0, G)]);
     assert_eq!(row[8], N as u64);
 }
+
+#[test]
+fn shifted_update() {
+    use kitsunebi_http::{
+        Error,
+        scan::{Extent, ScanOptions, ScanReader},
+        update::Update,
+    };
+    struct Input {
+        data: Vec<u8>,
+        cancel: bool,
+    }
+    impl ScanReader for Input {
+        fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
+            buf.copy_from_slice(&self.data[at as usize..][..buf.len()]);
+            Ok(buf.len())
+        }
+        fn run(&mut self, _: Extent, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn progress(&mut self, done: u64, total: u64) -> Result<(), Error> {
+            if self.cancel && done > 0 && total < N as u64 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let a = bytes(N);
+    let mut b = a.clone();
+    b[..N - 731].rotate_right(1);
+    let mut map = Update::build(&a[..], &b[..]).unwrap();
+    map.refine(std::io::Cursor::new(&a), std::io::Cursor::new(&b))
+        .unwrap();
+    let raw = map.encode();
+    let report = map.analyze(std::io::Cursor::new(&a), &b[..]).unwrap();
+    println!("{report:?}");
+    assert_eq!(report.choose(0, 0).0, "mapped");
+    assert_eq!(report.aligned.data_bytes, N as u64 - 731);
+    assert_eq!(report.mapped.data_bytes, G as u64);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (ready, wait) = std::sync::mpsc::channel();
+    let data = b.clone();
+    let server = thread::spawn(move || serve(listener, &data, ready));
+    wait.recv().unwrap();
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("out");
+    fs::write(&dest, b"keep").unwrap();
+    let client = Client::new(&format!("http://{addr}"))
+        .unwrap()
+        .with_cache(dir.path());
+    let session = client
+        .blob(*blake3::hash(&b).as_bytes(), N as u64, Access::Public)
+        .unwrap()
+        .session(DISK)
+        .unwrap();
+    let opts = ScanOptions {
+        tree_bytes: 1 << 20,
+        read_bytes: N as u64,
+        buffer_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let map = session.decode_update(&raw, map.previous()).unwrap();
+    let mut input = Input {
+        data: a,
+        cancel: false,
+    };
+    let plan = session
+        .scan_update(&map, opts, None, &mut input, None)
+        .unwrap();
+    assert_eq!(plan.data_bytes, report.mapped.data_bytes);
+    assert_eq!(
+        plan.metadata_bytes + raw.len() as u64,
+        report.mapped.metadata_bytes
+    );
+    assert_eq!(plan.proof_bytes, report.mapped.proof_bytes);
+    assert_eq!(session.stats().data_bytes, 0);
+    // A changed source must be repriced before requesting even the first hole.
+    input.data[N / 2] ^= 1;
+    let revised = session
+        .scan_update(&map, opts, None, &mut input, Some((&plan, &dest)))
+        .unwrap();
+    assert_eq!(revised.changed, 1);
+    assert_eq!(session.stats().data_bytes, 0);
+    assert_eq!(fs::read(&dest).unwrap(), b"keep");
+    input.data[N / 2] ^= 1;
+    input.cancel = true;
+    assert!(matches!(
+        session.scan_update(&map, opts, None, &mut input, Some((&plan, &dest))),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(fs::read(&dest).unwrap(), b"keep");
+    input.cancel = false;
+    let done = session
+        .scan_update(&map, opts, None, &mut input, Some((&plan, &dest)))
+        .unwrap();
+    assert_eq!(done.published, 1);
+    assert_eq!(done.cached, G as u64);
+    assert_eq!(fs::read(&dest).unwrap(), b);
+    drop(TcpStream::connect(addr).unwrap());
+    let (ranges, meta, wire) = server.join().unwrap();
+    assert_eq!(
+        ranges.iter().map(|(a, b)| b - a).sum::<usize>() as u64,
+        plan.data_bytes
+    );
+    assert_eq!(
+        wire as u64,
+        plan.data_bytes + plan.proof_bytes + meta as u64
+    );
+    println!(
+        "{} requests, {wire} response bytes, {} map bytes",
+        ranges.len() + 1,
+        raw.len()
+    );
+}

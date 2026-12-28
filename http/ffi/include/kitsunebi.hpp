@@ -273,11 +273,23 @@ public:
                                     const std::string& dest, const std::string& passport = {}) const {
             return scan_impl(ranges,opts,scan,passport,&plan,detail::text(dest));
         }
+        kn_scan_report verify_update(const kn_blob& previous, const std::vector<uint8_t>& map,
+                                     kn_scan_options opts, const Scan& scan,
+                                     const std::string& passport = {}) const {
+            return scan_impl({}, opts, scan, passport, nullptr, nullptr, nullptr, &previous, &map);
+        }
+        kn_scan_report execute_update(const kn_blob& previous, const std::vector<uint8_t>& map,
+                                      kn_scan_options opts, const Scan& scan, const kn_scan_report& plan,
+                                      const std::string& dest, const std::string& passport = {}) const {
+            return scan_impl({}, opts, scan, passport, &plan, detail::text(dest), nullptr, &previous, &map);
+        }
     private:
         kn_scan_report scan_impl(const std::vector<kn_extent>& ranges, kn_scan_options opts,
                                  const Scan& scan, const std::string& passport,
                                  const kn_scan_report* plan, const char* dest,
-                                 kn_metadata_cost* cost = nullptr) const {
+                                 kn_metadata_cost* cost = nullptr,
+                                 const kn_blob* previous = nullptr,
+                                 const std::vector<uint8_t>* map = nullptr) const {
             struct Context { const Scan& s; std::exception_ptr failure; } ctx{scan,{}};
             kn_scan_reader reader{&ctx,
                 [](void* p, uint64_t a, uint8_t* b, size_t n) noexcept -> int64_t {
@@ -297,7 +309,10 @@ public:
                 }};
             kn_scan_report report{};
             auto token = passport.empty() ? nullptr : detail::text(passport);
-            auto status = cost
+            auto status = previous
+                ? kn_scan_update(handle_.get(), token, previous, map->data(), map->size(),
+                                 &opts, &reader, plan, dest, &report)
+                : cost
                 ? kn_verify_local(handle_.get(), token, ranges.data(), ranges.size(), &opts, &reader,
                                   cost, &report)
                 : kn_scan(handle_.get(), token, ranges.data(), ranges.size(), &opts, &reader,

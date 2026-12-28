@@ -414,3 +414,38 @@ impl Session {
         Ok(report)
     }
 }
+
+impl Session {
+    /// Read previous-file offsets and report target offsets. Execution always
+    /// rechecks the input against this session's root before filling holes.
+    pub fn scan_update(
+        &self,
+        map: &crate::update::Update,
+        opts: ScanOptions,
+        passport: Option<&str>,
+        reader: &mut impl ScanReader,
+        execution: Option<(&ScanReport, &Path)>,
+    ) -> Result<ScanReport> {
+        if map.target() != (self.root, self.size) {
+            return Err(Error::Stale);
+        }
+        let mut mapped = map.reader(reader);
+        let ranges = map.ranges();
+        match execution {
+            Some((plan, dest)) => {
+                self.execute_plan(&ranges, opts, passport, &mut mapped, plan, dest)
+            }
+            None => self.verify_ranges(&ranges, opts, passport, &mut mapped),
+        }
+    }
+}
+
+impl Session {
+    pub fn decode_update(
+        &self,
+        bytes: &[u8],
+        previous: crate::update::Object,
+    ) -> Result<crate::update::Update> {
+        crate::update::Update::decode(bytes, previous, (self.root, self.size))
+    }
+}

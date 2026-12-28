@@ -229,3 +229,35 @@ unsafe extern "C" fn kn_verify_local(
         )
     })
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_scan_update(
+    session: Option<&Session>,
+    auth: *const c_char,
+    previous: Option<&Blob>,
+    hints: *const u8,
+    len: usize,
+    opts: Option<&ScanOptions>,
+    reader: Option<&mut Reader>,
+    approved: Option<&ScanReport>,
+    destination: *const c_char,
+    out: Out<'_, ScanReport>,
+) -> Status {
+    output(out, || {
+        let s = session.ok_or(Error::Invalid)?;
+        let old = previous.ok_or(Error::Invalid)?;
+        let map = s.decode_update(unsafe { array(hints, len)? }, (old.root.bytes, old.size))?;
+        let execution = match approved {
+            Some(plan) => Some((plan, Path::new(unsafe { string(destination)? }))),
+            None if destination.is_null() => None,
+            None => return Err(Error::Invalid),
+        };
+        s.scan_update(
+            &map,
+            *opts.ok_or(Error::Invalid)?,
+            unsafe { passport(auth)? },
+            reader.ok_or(Error::Invalid)?,
+            execution,
+        )
+    })
+}

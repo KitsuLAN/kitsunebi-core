@@ -88,6 +88,13 @@ kn_result kn_scan(const kn_session *, const char *, const kn_extent *, size_t,
                   const kn_scan_options *, kn_scan_reader *, const kn_scan_report *approved,
                   const char *destination, kn_scan_report *out);
 
+/* KNM1 map, at most 98388 bytes. read uses previous-file offsets, emit uses
+   target offsets. As in kn_scan, pass both approved and destination or neither. */
+kn_result kn_scan_update(const kn_session *, const char *, const kn_blob *previous,
+                         const uint8_t *map, size_t map_size, const kn_scan_options *,
+                         kn_scan_reader *, const kn_scan_report *approved,
+                         const char *destination, kn_scan_report *out);
+
 enum { KN_META_NONE=0, KN_META_FULL=1, KN_META_PAIRS=2 };
 typedef struct {
     uint64_t full_bytes, required_bytes, working_bytes, request_bytes, response_bytes, requests, unchecked;

@@ -51,6 +51,38 @@ int main(int argc, char **argv) {
         const std::string digest = "5b4d7fc1b2c134bcf25b8b6d108e9a1407d3a9ab7be02b42e628d91dae48aa65";
         for (size_t i = 0; i < 32; ++i)
             target.root.bytes[i] = static_cast<uint8_t>(std::stoul(digest.substr(2*i, 2), nullptr, 16));
+        // One-group KNM1 fixture. Real applications use the publisher's map.
+        auto update = client.session(target, 0);
+        std::vector<uint8_t> hints{'K','N','M','1'};
+        auto put = [&](uint64_t n) {
+            for (int i = 0; i != 8; ++i) hints.push_back(static_cast<uint8_t>(n >> (8*i)));
+        };
+        for (auto object : {blob, target}) {
+            hints.insert(hints.end(), object.root.bytes, object.root.bytes + 32);
+            put(object.size);
+        }
+        put(1); put(0); put(12);
+        Scan input{};
+        input.read = [](uint64_t at, uint8_t* buf, size_t n) -> int64_t {
+            const std::string source = "Kitsunebi v1\n";
+            return source.copy(reinterpret_cast<char*>(buf), n, at);
+        };
+        kn_scan_options opts{};
+        opts.buffer_bytes = 16384;
+        opts.read_bytes = target.size;
+        // A structurally valid but false hint must not bypass the target hash.
+        assert(update.verify_update(blob,hints,opts,input).mismatch == 12);
+        hints[84] = 0;
+        auto plan = update.verify_update(blob,hints,opts,input);
+        assert(plan.verified == 12 && plan.data_bytes == 0);
+        const auto dest = std::string(argv[4]) + ".update";
+        input.progress = [](uint64_t, uint64_t) { return false; };
+        try {
+            update.execute_update(blob,hints,opts,input,plan,dest);
+            assert(false);
+        } catch (const Error& e) { assert(e.result.code == KN_CANCELLED); }
+        input.progress = {};
+        assert(update.execute_update(blob,hints,opts,input,plan,dest).published);
         Client reopened(argv[1], cache);
         auto reused = reopened.session_from(target, 65536, {blob, 65536, 0, 0});
         assert(reused.read(1, 4) == bytes);

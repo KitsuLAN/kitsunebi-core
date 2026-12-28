@@ -232,3 +232,4 @@ fn bearer(token: &str) -> Result<ureq::http::HeaderValue> {
 pub use download::scan;
 pub mod queue;
 pub mod selection;
+pub mod update;
