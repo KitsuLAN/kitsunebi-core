@@ -230,6 +230,7 @@ fn bearer(token: &str) -> Result<ureq::http::HeaderValue> {
     Ok(auth)
 }
 pub use download::scan;
+pub mod delta;
 pub mod queue;
 pub mod selection;
 pub mod update;

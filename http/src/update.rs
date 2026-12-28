@@ -221,7 +221,7 @@ impl Update {
         }
         out
     }
-    fn source(&self, at: u64) -> u64 {
+    pub(crate) fn source(&self, at: u64) -> u64 {
         let i = self.runs.partition_point(|r| r.new + r.len <= at);
         match self.runs.get(i) {
             Some(r) if at >= r.new => r.old + (at - r.new),

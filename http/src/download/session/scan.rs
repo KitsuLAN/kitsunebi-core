@@ -148,6 +148,25 @@ impl Session {
         result
     }
 
+    pub(super) fn check_download_access(&self, passport: Option<&str>) -> Result<()> {
+        let path = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
+        let response = self
+            .client
+            .agent
+            .head(format!("{}/v1/{path}", self.client.base))
+            .header(
+                "Authorization",
+                crate::bearer(passport.ok_or(Error::Invalid)?)?,
+            )
+            .call()
+            .map_err(|_| Error::Transport)?;
+        // 204 on this endpoint is the upload-only existence probe.
+        if response.status() != 200 {
+            return Err(Error::Status(response.status().as_u16()));
+        }
+        Ok(())
+    }
+
     fn scan(
         &self,
         ranges: &[Extent],
@@ -208,21 +227,7 @@ impl Session {
             if let Some(c) = adaptive.as_mut() {
                 c.requests += 1;
             }
-            let path = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
-            let response = self
-                .client
-                .agent
-                .head(format!("{}/v1/{path}", self.client.base))
-                .header(
-                    "Authorization",
-                    crate::bearer(passport.ok_or(Error::Invalid)?)?,
-                )
-                .call()
-                .map_err(|_| Error::Transport)?;
-            // 204 on this endpoint is the upload-only existence probe.
-            if response.status() != 200 {
-                return Err(Error::Status(response.status().as_u16()));
-            }
+            self.check_download_access(passport)?;
         }
         if reprice {
             report.changed = 1;

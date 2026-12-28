@@ -55,6 +55,13 @@ struct Manifest {
 struct Access { std::string issuer, owner, ns, scope, passport; };
 using Progress = std::function<bool(uint64_t, uint64_t)>;
 
+inline size_t choose_delivery(const std::vector<kn_delivery_offer>& offers,
+                              kn_delivery_policy policy = {0, 0, UINT64_MAX, UINT64_MAX}) {
+    size_t index = 0;
+    detail::check(kn_choose_delivery(offers.data(), offers.size(), &policy, &index));
+    return index;
+}
+
 struct Scan {
     std::function<int64_t(uint64_t,uint8_t*,size_t)> read;
     std::function<bool(kn_extent,bool)> emit;
@@ -241,6 +248,17 @@ public:
                           passport.empty() ? nullptr : detail::text(passport),
                           offset, data, length, budget, &report));
             return report;
+        }
+
+        void apply_delta(const kn_blob& previous, const kn_blob& patch, const std::string& source,
+                         const std::string& delta, const std::string& destination,
+                         const Progress& progress = {}, const std::string& passport = {}) const {
+            Callback cb{progress, {}};
+            auto status = kn_session_apply_delta(handle_.get(), passport.empty() ? nullptr : detail::text(passport),
+                &previous, &patch, detail::text(source), detail::text(delta), detail::text(destination),
+                progress ? Callback::invoke : nullptr, &cb);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(status);
         }
 
         kn_import_report repair(const std::string& source, const std::string& destination,

@@ -1717,3 +1717,112 @@ mod install {
         assert_eq!(log.join().unwrap().len(), 2);
     }
 }
+
+#[test]
+fn private_delta_rechecks_access_before_local_files() {
+    let (base, log) = server(vec![(403, vec![])]);
+    let s = Client::new(&base)
+        .unwrap()
+        .blob(
+            [1; 32],
+            32,
+            Access::Private {
+                issuer: "a",
+                owner: "b",
+                namespace: "c",
+                scope: "d",
+                passport: "initial",
+            },
+        )
+        .unwrap()
+        .session(0)
+        .unwrap();
+    let path = std::path::Path::new("nonexistent");
+    let paths = kitsunebi_http::delta::Paths {
+        source: path,
+        patch: path,
+        destination: path,
+    };
+    let result = s.apply_delta(
+        ([0; 32], 0),
+        ([0; 32], 0),
+        paths,
+        Some("revoked"),
+        |_, _| true,
+    );
+    assert!(matches!(result, Err(Error::Status(403))));
+    let requests = log.join().unwrap();
+    assert!(requests[0].starts_with("head "));
+    assert!(requests[0].contains("bearer revoked"));
+}
+
+#[test]
+fn delta_verified_download_and_apply() {
+    use kitsunebi_http::{delta, update::Update};
+    let mut a = vec![0; 16 * M];
+    blake3::Hasher::new()
+        .update(b"scatter-1")
+        .finalize_xof()
+        .fill(&mut a);
+    let mut b = a.clone();
+    for x in b.iter_mut().step_by(tree::GROUP) {
+        *x ^= 1;
+    }
+    let mut map = Update::build(&a[..], &b[..]).unwrap();
+    map.refine(std::io::Cursor::new(&a), std::io::Cursor::new(&b))
+        .unwrap();
+    let mut patch = vec![];
+    let info = delta::build(&map, std::io::Cursor::new(&a), &b[..], &mut patch).unwrap();
+    let expected = info.cost(a.len() as u64);
+    assert_eq!(expected.requests, 1);
+    let (base, log) = server(vec![(200, answer(&patch, 0, patch.len()))]);
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("old");
+    let destination = dir.path().join("installed");
+    let staged = dir.path().join("delta");
+    fs::write(&source, &a).unwrap();
+    let client = Client::new(&base).unwrap();
+    let hash = *blake3::Hash::from_hex(&info.root).unwrap().as_bytes();
+    let download = client
+        .blob(hash, info.size, Access::Public)
+        .unwrap()
+        .session(0)
+        .unwrap();
+    download.download(&staged, None, |_, _| true).unwrap();
+    let stats = download.stats();
+    let (root, size) = map.target();
+    let target = client
+        .blob(root, size, Access::Public)
+        .unwrap()
+        .session(0)
+        .unwrap();
+    target
+        .apply_delta(
+            map.previous(),
+            (hash, info.size),
+            delta::Paths {
+                source: &source,
+                patch: &staged,
+                destination: &destination,
+            },
+            None,
+            |_, _| true,
+        )
+        .unwrap();
+    assert_eq!(fs::read(destination).unwrap(), b);
+    assert_eq!(
+        stats.response_bytes,
+        expected.data_bytes + expected.proof_bytes
+    );
+    assert_eq!(stats.data_bytes, info.size);
+    assert_eq!(target.stats().data_bytes, 0);
+    let requests = log.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with(&format!("get /v1/public/{}/verified ", info.root)));
+    println!(
+        "KND1 loopback: {} request, {} patch bytes, {} response bytes",
+        requests.len(),
+        stats.data_bytes,
+        stats.response_bytes
+    );
+}

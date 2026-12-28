@@ -457,3 +457,48 @@ impl State {
         self.hot.push_back((at, bytes));
     }
 }
+
+impl Session {
+    /// Apply a locally staged, pinned KND1 object to this target. The caller
+    /// controls access to the source and patch files just as with repair().
+    pub fn apply_delta(
+        &self,
+        previous: crate::update::Object,
+        patch: crate::update::Object,
+        paths: crate::delta::Paths<'_>,
+        passport: Option<&str>,
+        progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<()> {
+        self.authorize(passport)?;
+        if self.private {
+            self.check_download_access(passport)?;
+        }
+        let old = fs::File::open(paths.source)?;
+        let delta = fs::File::open(paths.patch)?;
+        if old.metadata()?.len() != previous.1 {
+            return Err(Error::Stale);
+        }
+        if delta.metadata()?.len() != patch.1 {
+            return Err(Error::Integrity);
+        }
+        let mut staged =
+            NamedTempFile::new_in(paths.destination.parent().unwrap_or(Path::new(".")))?;
+        crate::delta::replay(
+            previous,
+            (self.root, self.size),
+            patch,
+            old,
+            delta,
+            &mut staged,
+            progress,
+        )?;
+        if staged.as_file().metadata()?.len() != self.size {
+            return Err(Error::Integrity);
+        }
+        staged
+            .persist(paths.destination)
+            .map_err(|e| Error::Io(e.error))?;
+        self.state.lock().unwrap().stats.published_bytes += self.size;
+        Ok(())
+    }
+}

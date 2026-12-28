@@ -164,6 +164,18 @@ kn_result kn_session_prepare_import(const kn_session *, const char *passport,
 kn_result kn_session_import_range(const kn_session *, const char *passport, uint64_t offset,
                                   const uint8_t *data, size_t len, uint64_t budget,
                                   kn_import_report *out);
+/* KND1. Both files are local. Progress counts patch + source + target.
+   The target session checks access before opening either input. */
+kn_result kn_session_apply_delta(const kn_session *, const char *passport,
+    const kn_blob *previous, const kn_blob *patch, const char *source, const char *delta,
+    const char *destination, kn_progress, void *);
+typedef struct {
+    uint64_t data_bytes, proof_bytes, metadata_bytes, requests, local_bytes, temp_bytes;
+} kn_delivery_offer;
+typedef struct { uint64_t request_price, read_mib_price, max_data, max_temp; } kn_delivery_policy;
+/* First cheapest feasible index. UINT64_MAX disables a cap. No match: KN_LIMIT. */
+kn_result kn_choose_delivery(const kn_delivery_offer *, size_t, const kn_delivery_policy *, size_t *out);
+
 kn_result kn_session_repair(const kn_session *, const char *passport, const char *source,
                             const char *destination, uint64_t budget, kn_progress progress,
                             void *context, kn_import_report *out);

@@ -208,3 +208,33 @@ extern "C" fn kn_session_reuse_stats(
 ) -> Status {
     output(out, || Ok(session.ok_or(Error::Invalid)?.reuse_stats()))
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_session_apply_delta(
+    session: Option<&Session>,
+    passport: *const c_char,
+    previous: Option<&Blob>,
+    patch: Option<&Blob>,
+    source: *const c_char,
+    delta: *const c_char,
+    destination: *const c_char,
+    cb: Option<Progress>,
+    context: *mut c_void,
+) -> Status {
+    run(|| {
+        let a = previous.ok_or(Error::Invalid)?;
+        let p = patch.ok_or(Error::Invalid)?;
+        let paths = kitsunebi_http::delta::Paths {
+            source: Path::new(unsafe { string(source)? }),
+            patch: Path::new(unsafe { string(delta)? }),
+            destination: Path::new(unsafe { string(destination)? }),
+        };
+        session.ok_or(Error::Invalid)?.apply_delta(
+            (a.root.bytes, a.size),
+            (p.root.bytes, p.size),
+            paths,
+            unsafe { token(passport)? },
+            |done, total| cb.is_none_or(|f| f(context, done, total) != 0),
+        )
+    })
+}

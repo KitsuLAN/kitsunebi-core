@@ -261,3 +261,18 @@ unsafe extern "C" fn kn_scan_update(
         )
     })
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_choose_delivery(
+    offers: *const kitsunebi_http::delta::Offer,
+    count: usize,
+    policy: Option<&kitsunebi_http::delta::Policy>,
+    out: Out<'_, usize>,
+) -> Status {
+    output(out, || {
+        kitsunebi_http::delta::choose(
+            unsafe { array(offers, count)? },
+            *policy.ok_or(Error::Invalid)?,
+        )
+    })
+}

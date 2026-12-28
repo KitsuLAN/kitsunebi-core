@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Offline object directory. Manifest paths are keys, never local file names.
 use kitsunebi_core::release::{MAX_FILES, Manifest};
+use kitsunebi_http::delta;
 use kitsunebi_http::update::{Cost, Object, Update};
 use serde_json::json;
 use std::{
@@ -103,6 +104,7 @@ pub fn check(args: &[OsString]) -> Result<()> {
             continue;
         }
         let full = Cost::full(n);
+        let mut patch = None;
         let report = if let Some(source) = prev {
             let input = || open(dir, source.0);
             let output = || open(dir, h);
@@ -111,17 +113,31 @@ pub fn check(args: &[OsString]) -> Result<()> {
                 return Err("object changed".into());
             }
             map.refine(input()?, output()?)?;
+            if args[1] == "release-delta" {
+                patch = Some(delta::build(&map, input()?, output()?, std::io::sink())?);
+            }
             Some(map.analyze(input()?, output()?)?)
         } else {
             None
         };
-        let (route, cost) = report.as_ref().map_or(("full", &full), |r| r.choose(0, 0));
+        let (mut route, mut cost) = report.as_ref().map_or(("full", &full), |r| r.choose(0, 0));
+        let delta = patch.as_ref().zip(prev).map(|(p, a)| p.cost(a.1));
+        if let Some(d) = &delta {
+            if d.score(0, 0) < cost.score(0, 0) {
+                route = "delta";
+                cost = d;
+            }
+        }
         sum.data_bytes += cost.data_bytes;
         sum.proof_bytes += cost.proof_bytes;
         sum.metadata_bytes += cost.metadata_bytes;
         sum.requests += cost.requests;
         sum.local_bytes += cost.local_bytes;
-        rows.push(json!({"target":hex(h),"size":n,"previous":prev.map(|p|hex(p.0)),"route":route,"cost":cost}));
+        let mut row = json!({"target":hex(h),"size":n,"previous":prev.map(|p|hex(p.0)),"route":route,"cost":cost});
+        if route == "delta" {
+            row["patch"] = json!(patch);
+        }
+        rows.push(row);
     }
     println!(
         "{}",

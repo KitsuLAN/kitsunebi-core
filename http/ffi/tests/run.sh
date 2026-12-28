@@ -12,3 +12,6 @@ build() {
 build "${CC:-cc}" -std=c11 ffi/tests/client.c -o "$work/c"
 build "${CXX:-c++}" -std=c++17 ffi/tests/client.cpp -o "$work/cpp"
 python3 ffi/tests/server.py "$work"
+cargo build --locked -p kitsunebi-http --bin kn-update --target-dir "${CARGO_TARGET_DIR:-target}"
+build "${CXX:-c++}" -std=c++17 ffi/tests/delta.cpp -o "$work/apply"
+python3 ffi/tests/delta.py "$work" "$lib"
