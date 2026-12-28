@@ -250,6 +250,24 @@ public:
             return report;
         }
 
+        void apply_bootstrap(const kn_blob& patch, const std::string& path, const std::string& dest,
+                             const Progress& progress = {}, const std::string& passport = {}) const {
+            Callback cb{progress, {}};
+            auto status = kn_session_apply_bootstrap(handle_.get(), passport.empty() ? nullptr : detail::text(passport),
+                &patch, detail::text(path), detail::text(dest), progress ? Callback::invoke : nullptr, &cb);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(status);
+        }
+
+        kn_import_report apply_range_patch(uint64_t offset, const uint8_t* source, size_t len,
+                const kn_blob& patch, const std::string& path, uint64_t metadata_budget,
+                const std::string& passport = {}) const {
+            kn_import_report report{};
+            detail::check(kn_session_apply_range_patch(handle_.get(), passport.empty() ? nullptr : detail::text(passport),
+                offset, source, len, &patch, detail::text(path), metadata_budget, &report));
+            return report;
+        }
+
         void apply_delta(const kn_blob& previous, const kn_blob& patch, const std::string& source,
                          const std::string& delta, const std::string& destination,
                          const Progress& progress = {}, const std::string& passport = {}) const {
@@ -512,6 +530,20 @@ public:
         detail::check(kn_read(client_.get(), &blob, access ? &auth : nullptr,
                               offset, bytes.data(), bytes.size()));
         return bytes;
+    }
+
+    kn_blob stage_variant(const kn_blob* previous, const kn_blob& target, uint64_t offset, uint64_t length,
+                          const std::string& destination = {}, uint64_t max_bytes = UINT64_MAX,
+                          const Progress& progress = {}, const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        Callback cb{progress, {}};
+        kn_blob result{};
+        auto status = kn_stage_variant(client_.get(), previous, &target, access ? &auth : nullptr, offset, length,
+            destination.empty() ? nullptr : detail::text(destination), max_bytes,
+            progress ? Callback::invoke : nullptr, &cb, &result);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(status);
+        return result;
     }
 
     kn_update_catalog updates(const kn_blob& previous, const kn_blob& target,

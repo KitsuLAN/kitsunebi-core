@@ -474,15 +474,101 @@ impl Session {
             self.check_download_access(passport)?;
         }
         let old = fs::File::open(paths.source)?;
-        let delta = fs::File::open(paths.patch)?;
         if old.metadata()?.len() != previous.1 {
             return Err(Error::Stale);
         }
+        self.publish_patch(
+            previous,
+            patch,
+            old,
+            paths.patch,
+            paths.destination,
+            progress,
+        )
+    }
+
+    pub fn apply_bootstrap(
+        &self,
+        patch: crate::update::Object,
+        path: &Path,
+        dest: &Path,
+        passport: Option<&str>,
+        progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<()> {
+        self.authorize(passport)?;
+        if self.private {
+            self.check_download_access(passport)?;
+        }
+        self.publish_patch(
+            (*blake3::hash(&[]).as_bytes(), 0),
+            patch,
+            std::io::Cursor::new([]),
+            path,
+            dest,
+            progress,
+        )
+    }
+
+    /// The local slice is only a candidate. Authenticate reconstructed groups
+    /// against the session's pinned full root before admitting them to cache.
+    pub fn apply_range_patch(
+        &self,
+        at: u64,
+        source: &[u8],
+        patch: crate::update::Object,
+        path: &Path,
+        budget: u64,
+        passport: Option<&str>,
+    ) -> Result<ImportReport> {
+        self.authorize(passport)?;
+        let n = source.len() as u64;
+        let end = at.checked_add(n).ok_or(Error::Invalid)?;
+        if n > 2_097_152
+            || !(84..n).contains(&patch.1)
+            || at % G != 0
+            || end > self.size
+            || (end != self.size && end % G != 0)
+        {
+            return Err(Error::Invalid);
+        }
+        if self.private {
+            self.check_download_access(passport)?;
+        }
+        let mut file = fs::File::open(path)?;
+        if file.metadata()?.len() != patch.1 {
+            return Err(Error::Integrity);
+        }
+        file.seek(SeekFrom::Start(44))?;
+        let mut claimed = [0u8; 32];
+        file.read_exact(&mut claimed)?;
+        file.rewind()?;
+        let mut data = Vec::with_capacity(source.len());
+        crate::delta::replay(
+            (*blake3::hash(source).as_bytes(), n),
+            (claimed, n),
+            patch,
+            std::io::Cursor::new(source),
+            file,
+            &mut data,
+            |_, _| true,
+        )?;
+        self.import_selected(at, &data, budget, passport)
+    }
+
+    fn publish_patch(
+        &self,
+        previous: crate::update::Object,
+        patch: crate::update::Object,
+        old: impl Read + Seek,
+        path: &Path,
+        dest: &Path,
+        progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<()> {
+        let delta = fs::File::open(path)?;
         if delta.metadata()?.len() != patch.1 {
             return Err(Error::Integrity);
         }
-        let mut staged =
-            NamedTempFile::new_in(paths.destination.parent().unwrap_or(Path::new(".")))?;
+        let mut staged = NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;
         crate::delta::replay(
             previous,
             (self.root, self.size),
@@ -495,9 +581,7 @@ impl Session {
         if staged.as_file().metadata()?.len() != self.size {
             return Err(Error::Integrity);
         }
-        staged
-            .persist(paths.destination)
-            .map_err(|e| Error::Io(e.error))?;
+        staged.persist(dest).map_err(|e| Error::Io(e.error))?;
         self.state.lock().unwrap().stats.published_bytes += self.size;
         Ok(())
     }

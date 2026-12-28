@@ -173,6 +173,17 @@ kn_result kn_download_update(const kn_client *, const kn_blob *previous, const k
                              const kn_access *, uint32_t kind, const kn_blob *artifact,
                              const char *destination, kn_progress, void *);
 
+/* NULL previous selects bootstrap (offset=0,length=target size).
+   NULL destination probes only. Absent variant returns size zero. */
+kn_result kn_stage_variant(const kn_client *, const kn_blob *previous, const kn_blob *target,
+    const kn_access *, uint64_t offset, uint64_t length, const char *destination,
+    uint64_t max_bytes, kn_progress, void *, kn_blob *out);
+kn_result kn_session_apply_bootstrap(const kn_session *, const char *passport,
+    const kn_blob *patch, const char *path, const char *destination, kn_progress, void *);
+kn_result kn_session_apply_range_patch(const kn_session *, const char *passport,
+    uint64_t offset, const uint8_t *source, size_t length, const kn_blob *patch,
+    const char *path, uint64_t metadata_budget, kn_import_report *out);
+
 /* KND1. Both files are local. Progress counts patch + source + target.
    The target session checks access before opening either input. */
 kn_result kn_session_apply_delta(const kn_session *, const char *passport,

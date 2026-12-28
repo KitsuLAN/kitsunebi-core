@@ -238,3 +238,95 @@ unsafe extern "C" fn kn_session_apply_delta(
         )
     })
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_session_apply_bootstrap(
+    session: Option<&Session>,
+    passport: *const c_char,
+    patch: Option<&Blob>,
+    path: *const c_char,
+    dest: *const c_char,
+    cb: Option<Progress>,
+    context: *mut c_void,
+) -> Status {
+    run(|| {
+        let p = patch.ok_or(Error::Invalid)?;
+        session.ok_or(Error::Invalid)?.apply_bootstrap(
+            (p.root.bytes, p.size),
+            Path::new(unsafe { string(path)? }),
+            Path::new(unsafe { string(dest)? }),
+            unsafe { token(passport)? },
+            |d, t| cb.is_none_or(|f| f(context, d, t) != 0),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_session_apply_range_patch(
+    session: Option<&Session>,
+    passport: *const c_char,
+    at: u64,
+    data: *const u8,
+    len: usize,
+    patch: Option<&Blob>,
+    path: *const c_char,
+    budget: u64,
+    out: Out<'_, ImportReport>,
+) -> Status {
+    output(out, || {
+        if data.is_null() || !(1..=2_097_152).contains(&len) {
+            return Err(Error::Invalid);
+        }
+        let p = patch.ok_or(Error::Invalid)?;
+        session.ok_or(Error::Invalid)?.apply_range_patch(
+            at,
+            unsafe { std::slice::from_raw_parts(data, len) },
+            (p.root.bytes, p.size),
+            Path::new(unsafe { string(path)? }),
+            budget,
+            unsafe { token(passport)? },
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_stage_variant(
+    client: Option<&Client>,
+    previous: Option<&Blob>,
+    target: Option<&Blob>,
+    credentials: Option<&Credentials>,
+    at: u64,
+    len: u64,
+    dest: *const c_char,
+    budget: u64,
+    cb: Option<Progress>,
+    context: *mut c_void,
+    out: Out<'_, Blob>,
+) -> Status {
+    output(out, || {
+        let b = target.ok_or(Error::Invalid)?;
+        let to = if dest.is_null() {
+            None
+        } else {
+            let path = unsafe { string(dest)? };
+            if path.is_empty() {
+                return Err(Error::Invalid);
+            }
+            Some((Path::new(path), budget))
+        };
+        let (bytes, size) = client
+            .ok_or(Error::Invalid)?
+            .blob(b.root.bytes, b.size, unsafe { access(credentials)? })?
+            .stage_variant(
+                previous.map(|a| (a.root.bytes, a.size)),
+                at..at.checked_add(len).ok_or(Error::Invalid)?,
+                to,
+                |d, t| cb.is_none_or(|f| f(context, d, t) != 0),
+            )?
+            .unwrap_or_default();
+        Ok(Blob {
+            root: Hash { bytes },
+            size,
+        })
+    })
+}

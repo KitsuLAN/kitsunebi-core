@@ -113,3 +113,67 @@ impl Blob<'_> {
         blob.download(destination, progress)
     }
 }
+
+impl Blob<'_> {
+    /// None as source selects a full bootstrap. A missing destination only probes cost.
+    pub fn stage_variant(
+        &self,
+        previous: Option<Object>,
+        range: std::ops::Range<u64>,
+        destination: Option<(&Path, u64)>,
+        progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<Option<Object>> {
+        let target = (self.root, self.size);
+        let len = range.end.checked_sub(range.start).ok_or(Error::Invalid)?;
+        let name = match previous {
+            None if range == (0..self.size) => "bootstrap".to_owned(),
+            Some((_, n))
+                if (1..=2_097_152).contains(&len)
+                    && range.end <= n.min(self.size)
+                    && range.start % 16384 == 0
+                    && (range.end == self.size || range.end % 16384 == 0) =>
+            {
+                format!("range-{}-{len}", range.start)
+            }
+            _ => return Err(Error::Invalid),
+        };
+        let source = previous.unwrap_or(target);
+        let path = format!("{}/{name}", self.transition(source.0)?);
+        let raw = match self.client.get(&path, self.token, None, 4096) {
+            Err(Error::Status(404 | 405)) => return Ok(None),
+            r => r?,
+        };
+        #[derive(Deserialize)]
+        struct Variant {
+            format: String,
+            from: Descriptor,
+            to: Descriptor,
+            artifacts: std::collections::BTreeMap<String, Descriptor>,
+        }
+        let mut doc: Variant = serde_json::from_slice(&raw).map_err(|_| Error::Integrity)?;
+        if doc.format != "kitsunebi-update/1"
+            || doc.from.object()? != source
+            || doc.to.object()? != target
+        {
+            return Err(Error::Stale);
+        }
+        let id = doc
+            .artifacts
+            .remove(&name)
+            .ok_or(Error::Integrity)?
+            .object()?;
+        if !(84..len).contains(&id.1) {
+            return Err(Error::Integrity);
+        }
+        if let Some((dest, budget)) = destination {
+            if id.1 > budget {
+                return Err(Error::Limit);
+            }
+            let mut blob = self.client.blob(id.0, id.1, self.access)?;
+            blob.path = format!("{path}/{}/verified", blake3::Hash::from(id.0));
+            blob.cache_key.update(blob.path.as_bytes());
+            blob.download(dest, progress)?;
+        }
+        Ok(Some(id))
+    }
+}

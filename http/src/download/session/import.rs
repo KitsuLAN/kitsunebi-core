@@ -132,15 +132,79 @@ impl Session {
     fn import_groups(
         &self,
         tree: &tree::Outboard,
-        mut at: u64,
+        at: u64,
         data: &[u8],
         report: &mut ImportReport,
         background: bool,
     ) -> Result<()> {
+        self.import_records(at, data, report, background, |pos, bytes| {
+            tree.verified_record(pos, bytes)
+        })
+    }
+
+    pub(super) fn import_selected(
+        &self,
+        at: u64,
+        data: &[u8],
+        budget: u64,
+        passport: Option<&str>,
+    ) -> Result<ImportReport> {
+        let len = data.len() as u64;
+        if self.outboard.lock().unwrap().is_some() {
+            return self.import_range(at, data, budget, passport);
+        }
+        let options = scan::ScanOptions {
+            tree_bytes: budget,
+            read_bytes: len,
+            buffer_bytes: BLOCK,
+            ..Default::default()
+        };
+        let mut cost = scan::MetadataCost {
+            full_bytes: self.outboard_len(),
+            ..Default::default()
+        };
+        let ranges = [scan::Extent {
+            offset: at,
+            len,
+            status: scan::VERIFIED,
+        }];
+        let start = Instant::now();
+        let Some(pairs) = self.select_pairs(&ranges, options, passport, &mut cost)? else {
+            return self.import_range(at, data, budget, passport);
+        };
+        let mut report = ImportReport {
+            outboard_bytes: cost.response_bytes,
+            fetch_ns: start.elapsed().as_nanos() as u64,
+            ..Default::default()
+        };
+        self.import_records(at, data, &mut report, false, |pos, bytes| {
+            if !self.check_local(&pairs, pos, bytes).ok()? {
+                return None;
+            }
+            let mut record = self.size.to_le_bytes().to_vec();
+            for step in tree::plan(self.size, pos, pos + bytes.len() as u64).2 {
+                match step {
+                    tree::Step::Parent(i) => record.extend_from_slice(pairs.get(&i)?),
+                    tree::Step::Leaf(..) => record.extend_from_slice(bytes),
+                }
+            }
+            Some(record)
+        })?;
+        Ok(report)
+    }
+
+    fn import_records(
+        &self,
+        mut at: u64,
+        data: &[u8],
+        report: &mut ImportReport,
+        background: bool,
+        record: impl Fn(u64, &[u8]) -> Option<Vec<u8>>,
+    ) -> Result<()> {
         let mut file = None;
         for bytes in data.chunks(tree::GROUP) {
             let n = bytes.len() as u64;
-            let Some(record) = tree.verified_record(at, bytes) else {
+            let Some(record) = record(at, bytes) else {
                 report.rejected_bytes += n;
                 at += n;
                 continue;
