@@ -22,6 +22,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args[i + 1].parse()?,
         ))
     };
+    if args.len() == 8 && args[1] == "apply" {
+        delta::replay(
+            id(2)?,
+            id(4)?,
+            id(6)?,
+            File::open("a")?,
+            File::open("knd1")?,
+            File::create_new("b")?,
+            |_, _| true,
+        )?;
+        return Ok(());
+    }
     if args.len() != 6 {
         return Err("expected mode and two object identities".into());
     }
