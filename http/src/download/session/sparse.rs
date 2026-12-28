@@ -193,7 +193,8 @@ impl Session {
                         {
                             return Err(Error::Integrity);
                         }
-                        self.receive(reader.by_ref().take(len), a, b, &mut file)?;
+                        let mut cursor = a;
+                        self.receive(reader.by_ref().take(len), &mut cursor, b, &mut file)?;
                         done += b - a;
                         if !progress(done, total) {
                             return Err(Error::Cancelled);
@@ -206,9 +207,7 @@ impl Session {
             }
             if !supported {
                 for &(a, b) in batch {
-                    let header = format!("bytes={a}-{}", b - 1);
-                    let mut response = self.client.open_get(&self.path, token, Some(&header))?;
-                    self.receive(response.body_mut().as_reader(), a, b, &mut file)?;
+                    self.fetch_range(a..b, token, false, false, &mut file)?;
                     done += b - a;
                     if !progress(done, total) {
                         return Err(Error::Cancelled);
@@ -220,7 +219,7 @@ impl Session {
         Ok(())
     }
 }
-struct Lane<'a>(&'a Session);
+pub(super) struct Lane<'a>(pub(super) &'a Session);
 impl Drop for Lane<'_> {
     fn drop(&mut self) {
         self.0.state.lock().unwrap().busy = false;

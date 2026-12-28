@@ -330,3 +330,39 @@ unsafe extern "C" fn kn_stage_variant(
         })
     })
 }
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_session_set_readahead(s: Option<&Session>, window: u64, budget: u64) -> Status {
+    run(|| s.ok_or(Error::Invalid)?.set_readahead(window, budget))
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_readahead_stats(
+    s: Option<&Session>,
+    out: Out<'_, kitsunebi_http::ReadaheadStats>,
+) -> Status {
+    output(out, || Ok(s.ok_or(Error::Invalid)?.readahead_stats()))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_readahead(
+    s: Option<&Session>,
+    passport: *const c_char,
+    wait_ms: u32,
+    out: Out<'_, u64>,
+) -> Status {
+    output(out, || {
+        s.ok_or(Error::Invalid)?
+            .readahead(wait_ms, unsafe { token(passport)? })
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_queue_readahead(
+    q: Option<&kitsunebi_http::queue::InstallQueue>,
+    s: Option<&Session>,
+    passport: *const c_char,
+    out: Out<'_, u64>,
+) -> Status {
+    output(out, || {
+        q.ok_or(Error::Invalid)?
+            .readahead(s.ok_or(Error::Invalid)?, unsafe { token(passport)? })
+    })
+}

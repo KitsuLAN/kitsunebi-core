@@ -99,7 +99,42 @@ unsafe extern "C" fn kn_prefetch_ranges(
         )
     })
 }
-use kitsunebi_http::queue::{InstallQueue, Job, QueueStats};
+use kitsunebi_http::queue::{AdaptiveStats, BalanceStats, InstallQueue, Job, QueueStats};
+#[unsafe(no_mangle)]
+extern "C" fn kn_queue_set_balance(
+    q: Option<&InstallQueue>,
+    rate: u64,
+    hold_ms: u32,
+    ramp_ms: u32,
+) -> Status {
+    run(|| q.ok_or(Error::Invalid)?.set_balance(rate, hold_ms, ramp_ms))
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_queue_balance_stats(
+    q: Option<&InstallQueue>,
+    out: Out<'_, BalanceStats>,
+) -> Status {
+    output(out, || Ok(q.ok_or(Error::Invalid)?.balance_stats()))
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_queue_new_adaptive(
+    parallel: u64,
+    budget: u64,
+    rate: u64,
+    minimum: u64,
+    out: Out<'_, *mut InstallQueue>,
+) -> Status {
+    handle(out, || {
+        InstallQueue::new_adaptive(parallel, budget, rate, minimum)
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_queue_adaptive_stats(
+    q: Option<&InstallQueue>,
+    out: Out<'_, AdaptiveStats>,
+) -> Status {
+    output(out, || Ok(q.ok_or(Error::Invalid)?.adaptive_stats()))
+}
 #[unsafe(no_mangle)]
 extern "C" fn kn_queue_new(
     parallel: u64,

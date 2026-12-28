@@ -492,6 +492,63 @@ unsafe extern "C" fn kn_download_update(
     })
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct MirrorReport {
+    sources: [kitsunebi_http::MirrorStats; 8],
+    count: u32,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_with_mirrors(
+    client: Option<&Client>,
+    mirrors: *const *const c_char,
+    count: usize,
+    out: Out<'_, *mut Client>,
+) -> Status {
+    handle(out, || {
+        if count > 7 || (count != 0 && mirrors.is_null()) {
+            return Err(Error::Invalid);
+        }
+        let mut urls = Vec::with_capacity(count);
+        for i in 0..count {
+            // SAFETY: count borrowed C strings are valid through this call.
+            urls.push(unsafe { string(*mirrors.add(i))? });
+        }
+        client.ok_or(Error::Invalid)?.with_mirrors(&urls)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_with_recovery(
+    client: Option<&Client>,
+    attempts: u32,
+    budget_ms: u32,
+    out: Out<'_, *mut Client>,
+) -> Status {
+    handle(out, || {
+        client
+            .ok_or(Error::Invalid)?
+            .with_recovery(attempts, budget_ms)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_source_stats(
+    client: Option<&Client>,
+    out: Out<'_, MirrorReport>,
+) -> Status {
+    output(out, || {
+        let stats = client.ok_or(Error::Invalid)?.source_stats();
+        let mut report = MirrorReport {
+            count: stats.len() as u32,
+            ..Default::default()
+        };
+        report.sources[..stats.len()].copy_from_slice(&stats);
+        Ok(report)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

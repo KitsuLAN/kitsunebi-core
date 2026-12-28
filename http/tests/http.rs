@@ -29,6 +29,9 @@ fn server_with_hook(
             while !headers.ends_with("\r\n\r\n") {
                 assert!(reader.read_line(&mut headers).unwrap() > 0);
             }
+            if headers == "STOP\r\n\r\n" {
+                break;
+            }
             if headers.starts_with("POST ") {
                 use std::io::Read;
                 let n = headers
@@ -2705,4 +2708,705 @@ mod inventory {
                 .contains("bearer expired")
         );
     }
+}
+
+mod ahead {
+    use super::*;
+    use kitsunebi_http::queue::{InstallQueue, Job};
+    use std::{sync::mpsc, time::Duration};
+
+    const GROUP: u64 = G as u64;
+    fn read(s: &kitsunebi_http::Session, i: u64) {
+        s.read(i * GROUP..(i + 1) * GROUP, None).unwrap();
+    }
+    fn sequence(data: &[u8], count: usize) -> Vec<(u16, Vec<u8>)> {
+        (0..count)
+            .map(|i| (200, answer(data, i * G, (i + 1) * G)))
+            .collect()
+    }
+    #[test]
+    fn disabled_then_growth_budget_and_seek_reset() {
+        let data = sample_bytes();
+        let mut replies = sequence(&data, 4);
+        replies.push((200, answer(&data, 4 * G, 6 * G)));
+        replies.push((200, answer(&data, 6 * G, 7 * G)));
+        let (base, log) = server(replies);
+        let tmp = tempdir().unwrap();
+        let s = public_session(&base, tmp.path(), &data);
+        for i in 0..3 {
+            read(&s, i);
+        }
+        assert_eq!(s.readahead(0, None).unwrap(), 0);
+        assert!(s.set_readahead(17, GROUP).is_err());
+        s.set_readahead(4 * GROUP, 4 * GROUP).unwrap();
+        for i in 0..2 {
+            read(&s, i);
+            assert_eq!(s.readahead(0, None).unwrap(), 0);
+        }
+        read(&s, 2);
+        assert_eq!(s.readahead(0, None).unwrap(), GROUP);
+        assert_eq!(s.readahead(0, None).unwrap(), 0);
+        read(&s, 3);
+        assert_eq!(s.readahead(0, None).unwrap(), 2 * GROUP);
+        read(&s, 4);
+        assert_eq!(s.readahead(0, None).unwrap(), GROUP);
+        read(&s, 5);
+        assert_eq!(s.readahead_stats().window_bytes, 4 * GROUP);
+        assert_eq!(s.readahead(0, None).unwrap(), 0);
+        read(&s, 1);
+        let stats = s.readahead_stats();
+        assert_eq!(
+            (stats.window_bytes, stats.resets, stats.remaining_bytes),
+            (0, 1, 0)
+        );
+        assert_eq!(
+            (stats.requests, stats.verified_bytes, stats.used_bytes),
+            (3, 4 * GROUP, 3 * GROUP)
+        );
+        assert_eq!(s.stats().repeated_bytes, 0);
+        assert_eq!(log.join().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn tail_local_hits_pause_and_queue_admission() {
+        let data = sample_bytes();
+        let first = 2 * M - 3 * G;
+        let (base, log) = server(vec![
+            (200, answer(&data, first, 2 * M)),
+            (200, answer(&data, 2 * M, SIZE)),
+        ]);
+        let tmp = tempdir().unwrap();
+        let s = public_session(&base, tmp.path(), &data);
+        s.read(first as u64..2 * M as u64, None).unwrap();
+        s.set_readahead(4 * GROUP, 731).unwrap();
+        let q = InstallQueue::new(1, GROUP, 0).unwrap();
+        let run = |class| {
+            for i in 0..3 {
+                q.read(
+                    &s,
+                    Job {
+                        offset: (first + i * G) as u64,
+                        len: GROUP,
+                        class,
+                        generation: 0,
+                        rank: 0,
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+        };
+        run(2);
+        run(1);
+        assert_eq!(q.readahead(&s, None).unwrap(), 0);
+        s.pause(true);
+        run(0);
+        assert_eq!(q.readahead(&s, None).unwrap(), 0);
+        s.pause(false);
+        run(0);
+        q.pause(true);
+        assert_eq!(q.readahead(&s, None).unwrap(), 0);
+        q.pause(false);
+        q.set_balance(1, 5000, 1000).unwrap();
+        run(0);
+        q.read(
+            &s,
+            Job {
+                offset: first as u64,
+                len: GROUP,
+                class: 2,
+                generation: 0,
+                rank: 0,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(q.readahead(&s, None).unwrap(), 0);
+        assert_eq!(q.balance_stats().limited_bytes, GROUP);
+        q.set_balance(0, 0, 0).unwrap();
+        assert_eq!(q.readahead(&s, None).unwrap(), 731);
+        assert_eq!(
+            s.read(2 * M as u64..SIZE as u64, None).unwrap(),
+            data[2 * M..]
+        );
+        assert_eq!(s.readahead_stats().used_bytes, 731);
+        q.cancel();
+        assert!(matches!(q.readahead(&s, None), Err(Error::Cancelled)));
+        assert_eq!(log.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn speculative_failure_preserves_demand_and_allows_retry() {
+        let data = sample_bytes();
+        let mut replies = sequence(&data, 3);
+        let mut bad = answer(&data, 3 * G, 4 * G);
+        *bad.last_mut().unwrap() ^= 1;
+        replies.push((200, bad));
+        replies.push((200, answer(&data, 3 * G, 4 * G)));
+        let (base, log) = server(replies);
+        let tmp = tempdir().unwrap();
+        let s = public_session(&base, tmp.path(), &data);
+        s.set_readahead(GROUP, GROUP).unwrap();
+        for i in 0..3 {
+            read(&s, i);
+        }
+        assert!(matches!(s.readahead(0, None), Err(Error::Integrity)));
+        let r = s.readahead_stats();
+        assert_eq!((r.errors, r.verified_bytes, r.remaining_bytes), (1, 0, 0));
+        assert_eq!(
+            s.read(3 * GROUP..4 * GROUP, None).unwrap(),
+            data[3 * G..4 * G]
+        );
+        assert_eq!(log.join().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn waiter_wakes_and_urgent_read_joins_active_step() {
+        let data = sample_bytes();
+        let (sent, rx) = mpsc::channel();
+        let (open, gate) = mpsc::channel();
+        let (base, log) = server_with_hook(sequence(&data, 4), move |i| {
+            if i == 4 {
+                sent.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+        });
+        let tmp = tempdir().unwrap();
+        let s = public_session(&base, tmp.path(), &data);
+        s.set_readahead(GROUP, 4 * GROUP).unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| s.readahead(3000, None));
+            for i in 0..3 {
+                read(&s, i);
+            }
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(s.readahead(0, None).unwrap(), 0);
+            let urgent = scope.spawn(|| read(&s, 3));
+            let start = std::time::Instant::now();
+            while s.stats().active_reads == 0 {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::yield_now();
+            }
+            open.send(()).unwrap();
+            assert_eq!(worker.join().unwrap().unwrap(), GROUP);
+            urgent.join().unwrap();
+        });
+        assert_eq!(s.readahead_stats().used_bytes, GROUP);
+        assert_eq!(s.stats().repeated_bytes, 0);
+        assert_eq!(log.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn truncated_window_preserves_only_verified_prefix() {
+        let data = sample_bytes();
+        let mut replies = sequence(&data, 4);
+        let mut cut = answer(&data, 4 * G, 6 * G);
+        cut.truncate(cut.len() - G / 2);
+        replies.push((0, cut));
+        replies.push((200, answer(&data, 5 * G, 6 * G)));
+        let (base, log) = server(replies);
+        let tmp = tempdir().unwrap();
+        let s = public_session(&base, tmp.path(), &data);
+        s.set_readahead(4 * GROUP, 3 * GROUP).unwrap();
+        for i in 0..3 {
+            read(&s, i);
+        }
+        s.readahead(0, None).unwrap();
+        read(&s, 3);
+        assert!(s.readahead(0, None).is_err());
+        let stats = s.readahead_stats();
+        assert_eq!(
+            (stats.verified_bytes, stats.requested_bytes, stats.errors),
+            (2 * GROUP, 3 * GROUP, 1)
+        );
+        assert_eq!(
+            s.read(4 * GROUP..6 * GROUP, None).unwrap(),
+            data[4 * G..6 * G]
+        );
+        assert_eq!(requested(log.join().unwrap()).last(), Some(&(5 * G, 6 * G)));
+    }
+
+    #[test]
+    fn cached_group_and_failed_item_do_not_trigger_network() {
+        let data = sample_bytes();
+        let (base, log) = server(vec![(200, answer(&data, 0, 4 * G))]);
+        let tmp = tempdir().unwrap();
+        let s = public_session(&base, tmp.path(), &data);
+        s.read(0..4 * GROUP, None).unwrap();
+        s.set_readahead(4 * GROUP, 4 * GROUP).unwrap();
+        read(&s, 0);
+        read(&s, 1);
+        assert!(matches!(
+            s.read_item(2 * GROUP, GROUP, [0; 32], None),
+            Err(Error::Integrity)
+        ));
+        assert_eq!(s.readahead(0, None).unwrap(), 0);
+        for i in 0..3 {
+            read(&s, i);
+        }
+        assert_eq!(s.readahead(0, None).unwrap(), GROUP);
+        assert_eq!(s.readahead_stats().requests, 0);
+        read(&s, 3);
+        read(&s, 0);
+        assert_eq!(s.readahead(0, None).unwrap(), 0);
+        s.set_readahead(0, 0).unwrap();
+        assert_eq!(s.readahead(1000, None).unwrap(), 0);
+        assert_eq!(log.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn private_revocation_prevents_delivery_of_prefetched_group() {
+        let data = sample_bytes();
+        let root = *blake3::hash(&data).as_bytes();
+        let proof =
+            kitsunebi_core::size::proof_from_answer(root, SIZE as u64, &answer(&data, 2 * M, SIZE))
+                .unwrap();
+        let mut replies = sequence(&data, 3);
+        replies.extend([
+            (200, proof.clone()),
+            (200, answer(&data, 3 * G, 4 * G)),
+            (403, vec![]),
+            (200, proof),
+        ]);
+        let (base, log) = server(replies);
+        let client = Client::new(&base).unwrap();
+        let s = client
+            .blob(
+                root,
+                SIZE as u64,
+                Access::Private {
+                    issuer: "issuer",
+                    owner: "alice",
+                    namespace: "test",
+                    scope: "basic",
+                    passport: "initial",
+                },
+            )
+            .unwrap()
+            .session(0)
+            .unwrap();
+        s.set_readahead(GROUP, GROUP).unwrap();
+        for i in 0..3 {
+            s.read(i * GROUP..(i + 1) * GROUP, Some("user")).unwrap();
+        }
+        assert_eq!(s.readahead(0, Some("worker")).unwrap(), GROUP);
+        assert!(matches!(
+            s.read(3 * GROUP..4 * GROUP, Some("expired")),
+            Err(Error::Status(403))
+        ));
+        assert_eq!(s.readahead_stats().used_bytes, 0);
+        assert_eq!(
+            s.read(3 * GROUP..4 * GROUP, Some("user")).unwrap(),
+            data[3 * G..4 * G]
+        );
+        let log = log.join().unwrap();
+        assert!(log[3].contains("bearer worker") && log[5].contains("bearer expired"));
+    }
+}
+
+#[test]
+fn mirror_resume_and_isolation() {
+    let data = sample_bytes();
+    let root = *blake3::hash(&data).as_bytes();
+    let mut broken = answer(&data, 0, 2 * G);
+    *broken.last_mut().unwrap() ^= 1;
+    let (base, log) = server(vec![(200, broken), (403, vec![])]);
+    let (other, mirror) = server(vec![
+        (200, answer(&data, G, 2 * G)),
+        (200, answer(&data, SIZE - 731, SIZE)),
+    ]);
+    let plain = Client::new(&base).unwrap();
+    assert!(plain.with_mirrors(&[&format!("{base}/")]).is_err());
+    assert!(plain.with_mirrors(&[other.as_str(); 8]).is_err());
+    let client = plain
+        .with_mirrors(&[&other])
+        .unwrap()
+        .with_recovery(4, 5000)
+        .unwrap();
+    let s = client
+        .blob(root, SIZE as u64, Access::Public)
+        .unwrap()
+        .session(0)
+        .unwrap();
+    assert_eq!(s.read(0..(2 * G) as u64, None).unwrap(), data[..2 * G]);
+    assert_eq!(
+        s.read((SIZE - 731) as u64..SIZE as u64, None).unwrap(),
+        data[SIZE - 731..]
+    );
+    let private = client
+        .blob(
+            root,
+            SIZE as u64,
+            Access::Private {
+                issuer: "issuer",
+                owner: "alice",
+                namespace: "test",
+                scope: "basic",
+                passport: "initial",
+            },
+        )
+        .unwrap()
+        .session(0)
+        .unwrap();
+    assert!(matches!(
+        private.read(0..1, Some("user")),
+        Err(Error::Status(403))
+    ));
+    let stats = client.source_stats();
+    assert_eq!(
+        (
+            stats[0].failures,
+            stats[0].verified_bytes,
+            stats[1].successes
+        ),
+        (1, G as u64, 2)
+    );
+    assert!(plain.source_stats().is_empty());
+    assert_eq!(log.join().unwrap().len(), 2);
+    let requests = mirror.join().unwrap();
+    assert!(requests.iter().all(|r| !r.contains("authorization")));
+    assert_eq!(requested(requests), [(G, 2 * G), (SIZE - 731, SIZE)]);
+}
+
+#[test]
+fn mirror_latency() {
+    use std::time::{Duration, Instant};
+    let data = sample_bytes();
+    let root = *blake3::hash(&data).as_bytes();
+    let body = answer(&data, 0, G);
+    let slow = || {
+        server_with_hook(vec![(200, body.clone()); 12], |_| {
+            thread::sleep(Duration::from_millis(20))
+        })
+    };
+    let run = |client: &Client| {
+        let start = Instant::now();
+        for _ in 0..12 {
+            let session = client
+                .blob(root, SIZE as u64, Access::Public)
+                .unwrap()
+                .session(0)
+                .unwrap();
+            assert_eq!(session.read(0..G as u64, None).unwrap(), data[..G]);
+        }
+        start.elapsed()
+    };
+    let (base, log) = slow();
+    let single = run(&Client::new(&base).unwrap());
+    assert_eq!(log.join().unwrap().len(), 12);
+    let (primary, first) = slow();
+    let (other, second) = server(vec![(200, body); 12]);
+    let client = Client::new(&primary)
+        .unwrap()
+        .with_mirrors(&[&other])
+        .unwrap();
+    let routed = run(&client);
+    let stats = client.source_stats();
+    for (url, handle) in [(primary, first), (other, second)] {
+        let mut stop = std::net::TcpStream::connect(url.strip_prefix("http://").unwrap()).unwrap();
+        stop.write_all(b"STOP\r\n\r\n").unwrap();
+        handle.join().unwrap();
+    }
+    eprintln!("single {single:?} adaptive {routed:?} {stats:?}");
+    assert_eq!(stats[0].requests + stats[1].requests, 12);
+    assert!(stats[1].successes > stats[0].successes);
+}
+
+#[test]
+fn mirror_missing_is_object_specific() {
+    let data = sample_bytes();
+    let (base, first) = server(vec![(404, vec![]), (403, vec![])]);
+    let (other, second) = server(vec![
+        (200, answer(&data, 0, G)),
+        (200, answer(&data, G, 2 * G)),
+    ]);
+    let client = Client::new(&base).unwrap().with_mirrors(&[&other]).unwrap();
+    let s = client
+        .blob(*blake3::hash(&data).as_bytes(), SIZE as u64, Access::Public)
+        .unwrap()
+        .session(0)
+        .unwrap();
+    assert_eq!(s.read(0..1, None).unwrap(), data[..1]);
+    assert_eq!(
+        s.read(G as u64..G as u64 + 1, None).unwrap(),
+        data[G..G + 1]
+    );
+    let other_object = client
+        .blob([7; 32], G as u64, Access::Public)
+        .unwrap()
+        .session(0)
+        .unwrap();
+    assert!(matches!(
+        other_object.read(0..1, None),
+        Err(Error::Status(403))
+    ));
+    assert_eq!(requested(first.join().unwrap()), [(0, G), (0, G)]);
+    assert_eq!(requested(second.join().unwrap()), [(0, G), (G, 2 * G)]);
+    assert_eq!(client.source_stats()[1].requests, 2);
+}
+
+fn recovery_session(client: &Client, data: &[u8]) -> kitsunebi_http::Session {
+    client
+        .blob(
+            *blake3::hash(data).as_bytes(),
+            data.len() as u64,
+            Access::Public,
+        )
+        .unwrap()
+        .session(0)
+        .unwrap()
+}
+
+#[test]
+fn recovery_resumes_after_eof() {
+    let data = &sample_bytes()[..2 * G + 731];
+    let mut partial = answer(data, 0, data.len());
+    partial.truncate(partial.len() - G);
+    let (base, log) = server(vec![(200, partial), (200, answer(data, G, data.len()))]);
+    let client = Client::new(&base).unwrap().with_recovery(2, 5000).unwrap();
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("target");
+    let start = std::time::Instant::now();
+    recovery_session(&client, data)
+        .download(&out, None, |_, _| true)
+        .unwrap();
+    eprintln!("resume {:?} {:?}", start.elapsed(), client.source_stats());
+    assert_eq!(fs::read(out).unwrap(), data);
+    assert_eq!(
+        requested(log.join().unwrap()),
+        [(0, data.len()), (G, data.len())]
+    );
+    assert_eq!(client.source_stats()[0].verified_bytes, data.len() as u64);
+}
+
+#[test]
+fn recovery_limits_and_permanent_failures() {
+    let data = &sample_bytes()[..G];
+    let mut broken = answer(data, 0, G);
+    *broken.last_mut().unwrap() ^= 1;
+    let (base, log) = server(vec![
+        (503, vec![]),
+        (429, vec![]),
+        (403, vec![]),
+        (404, vec![]),
+        (200, broken),
+    ]);
+    let plain = Client::new(&base).unwrap();
+    for (n, ms) in [(0, 1), (17, 1), (1, 0), (1, 120001)] {
+        assert!(matches!(plain.with_recovery(n, ms), Err(Error::Invalid)));
+    }
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("target");
+    fs::write(&out, b"old").unwrap();
+    for (n, ms, status) in [
+        (1, 5000, 503),
+        (3, 500, 429),
+        (3, 5000, 403),
+        (3, 5000, 404),
+        (3, 5000, 0),
+    ] {
+        let client = plain.with_recovery(n, ms).unwrap();
+        let err = recovery_session(&client, data)
+            .download(&out, None, |_, _| true)
+            .unwrap_err();
+        match err {
+            Error::Status(s) => assert_eq!(s, status),
+            Error::Integrity => assert_eq!(status, 0),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(client.source_stats()[0].requests, 1);
+        assert_eq!(fs::read(&out).unwrap(), b"old");
+    }
+    assert_eq!(log.join().unwrap().len(), 5);
+}
+
+#[test]
+fn recovery_stalled_source_switches_to_mirror() {
+    use std::time::Duration;
+    let data = &sample_bytes()[..G];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let body = answer(data, 0, G);
+    let slow = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut headers).unwrap() > 0);
+        }
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(900));
+        // A valid but late response. The client should have closed this socket.
+        let _ = socket.write_all(&body);
+    });
+    let (other, fast) = server(vec![(200, answer(data, 0, G))]);
+    let client = Client::new(&base)
+        .unwrap()
+        .with_mirrors(&[&other])
+        .unwrap()
+        .with_recovery(2, 1200)
+        .unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(
+        recovery_session(&client, data).read(0..1, None).unwrap(),
+        data[..1]
+    );
+    eprintln!("failover {:?} {:?}", start.elapsed(), client.source_stats());
+    assert_eq!(client.source_stats()[0].failures, 1);
+    slow.join().unwrap();
+    assert_eq!(fast.join().unwrap().len(), 1);
+}
+
+#[test]
+fn adaptive_queue_load() {
+    use kitsunebi_http::queue::{InstallQueue, Job};
+    use std::time::{Duration, Instant};
+    let data = &sample_bytes()[..G];
+    let body = answer(data, 0, G);
+    let background = Job {
+        class: 2,
+        offset: 0,
+        len: G as u64,
+        rank: 0,
+        generation: 0,
+    };
+    for (max, min) in [(1, 0), (4, 0), (4, 1)] {
+        let q = InstallQueue::new_adaptive(max, 4 * G as u64, 0, min).unwrap();
+        let workers: Vec<_> = (0..6)
+            .map(|_| {
+                server_with_hook(vec![(200, body.clone()); 6], |_| {
+                    thread::sleep(Duration::from_millis(15))
+                })
+            })
+            .collect();
+        let start = Instant::now();
+        thread::scope(|scope| {
+            for (url, _) in &workers {
+                scope.spawn(|| {
+                    let client = Client::new(url).unwrap();
+                    for _ in 0..6 {
+                        let session = recovery_session(&client, data);
+                        assert_eq!(q.read(&session, background, None).unwrap(), data);
+                    }
+                });
+            }
+        });
+        let elapsed = start.elapsed();
+        for (_, handle) in workers {
+            assert_eq!(handle.join().unwrap().len(), 6);
+        }
+        let report = q.adaptive_stats();
+        eprintln!(
+            "queue {max}/{min} {elapsed:?} peak {} {report:?}",
+            q.stats().peak_jobs
+        );
+        assert_eq!(q.stats().bytes[2], 36 * G as u64);
+        assert!(q.stats().peak_jobs <= max && q.stats().peak_bytes <= 4 * G as u64);
+        assert_eq!(report.active_background, 0);
+        if min > 0 {
+            assert!(report.increases > 0 && q.stats().peak_jobs > 1);
+            let (url, handle) = server(vec![(503, vec![]), (200, body.clone())]);
+            let session = recovery_session(&Client::new(&url).unwrap(), data);
+            assert!(matches!(
+                q.read(&session, background, None),
+                Err(Error::Status(503))
+            ));
+            assert_eq!(q.adaptive_stats().errors, 1);
+            assert_eq!(q.adaptive_stats().limit, (report.limit / 2).max(1));
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("stage");
+            q.stage(&session, background, None, &path).unwrap();
+            assert_eq!(fs::read(path).unwrap(), data);
+            let samples = q.adaptive_stats().samples;
+            assert_eq!(q.read(&session, background, None).unwrap(), data);
+            assert_eq!(q.adaptive_stats().samples, samples);
+            q.pause(true);
+            assert_eq!(
+                q.read(
+                    &session,
+                    Job {
+                        class: 0,
+                        ..background
+                    },
+                    None
+                )
+                .unwrap(),
+                data
+            );
+            assert_eq!(q.adaptive_stats().limit, 1);
+            assert_eq!(handle.join().unwrap().len(), 2);
+        } else {
+            assert_eq!(report.samples, 0);
+        }
+    }
+}
+
+#[test]
+fn balance_interactive_and_background() {
+    use kitsunebi_http::queue::{InstallQueue, Job};
+    use std::time::{Duration, Instant};
+    let data = &sample_bytes()[..G];
+    let (url, log) = server(vec![(200, answer(data, 0, G)); 17]);
+    let client = Client::new(&url).unwrap();
+    let hot = recovery_session(&client, data);
+    hot.read(0..1, None).unwrap();
+    let q = InstallQueue::new_adaptive(4, 4 * G as u64, 4 << 20, 1).unwrap();
+    q.set_balance(256 << 10, 5000, 1000).unwrap();
+    let bg = Job {
+        class: 2,
+        offset: 0,
+        len: G as u64,
+        generation: 0,
+        rank: 0,
+    };
+    let run = || {
+        let start = Instant::now();
+        for _ in 0..8 {
+            assert_eq!(
+                q.read(&recovery_session(&client, data), bg, None).unwrap(),
+                data
+            );
+        }
+        start.elapsed()
+    };
+    let idle = run();
+    q.pause(true);
+    let mut times = Vec::new();
+    for _ in 0..1502 {
+        let start = Instant::now();
+        assert_eq!(
+            q.read(
+                &hot,
+                Job {
+                    class: 0,
+                    len: 1,
+                    ..bg
+                },
+                None
+            )
+            .unwrap(),
+            data[..1]
+        );
+        times.push(start.elapsed());
+    }
+    times.sort();
+    assert_eq!(q.stats().calls, [1502, 0, 8]);
+    q.pause(false);
+    let active = run();
+    let report = q.balance_stats();
+    assert_eq!(
+        (report.limited_jobs, report.limited_bytes),
+        (8, 8 * G as u64)
+    );
+    assert!(active >= Duration::from_micros(437500));
+    assert_eq!(log.join().unwrap().len(), 17);
+    eprintln!(
+        "balance idle {idle:?} active {active:?} urgent p50 {:?} p95 {:?}",
+        times[751], times[1426]
+    );
 }

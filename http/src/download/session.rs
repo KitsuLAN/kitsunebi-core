@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use crate::queue::Sample;
+mod ahead;
+pub use ahead::ReadaheadStats;
 mod bootstrap;
 pub use bootstrap::{
     BootstrapReport,
@@ -65,6 +68,7 @@ pub struct Session {
 
 #[derive(Default)]
 struct State {
+    ahead: ahead::Ahead,
     meta_requests: u64,
     meta_sent: u64,
     busy: bool,
@@ -156,7 +160,11 @@ impl Session {
     }
 
     pub fn pause(&self, paused: bool) {
-        self.state.lock().unwrap().paused = paused;
+        let mut s = self.state.lock().unwrap();
+        s.paused = paused;
+        if paused {
+            s.ahead.reset();
+        }
         self.changed.notify_all();
     }
 
@@ -178,6 +186,16 @@ impl Session {
         track: bool,
         expected: Option<[u8; 32]>,
     ) -> Result<Vec<u8>> {
+        self.read_measured(range, passport, track, expected, &mut Sample::default())
+    }
+    pub(crate) fn read_measured(
+        &self,
+        range: Range<u64>,
+        passport: Option<&str>,
+        track: bool,
+        expected: Option<[u8; 32]>,
+        sample: &mut Sample,
+    ) -> Result<Vec<u8>> {
         self.authorize(passport)?;
         if range.start > range.end || range.end > self.size || range.end - range.start > BLOCK {
             return Err(Error::Invalid);
@@ -197,18 +215,44 @@ impl Session {
         } else {
             None
         };
-        let force = self.force_first(passport)?;
-        self.state.lock().unwrap().stats.active_reads += 1;
-        let result = self.collect(range.clone(), passport, true, force);
+        let mut s = self.state.lock().unwrap();
+        s.stats.active_reads += 1;
+        let proof_first = self.private
+            && self.sources.is_empty()
+            && s.ahead.enabled()
+            && !range.is_empty()
+            && (s.ahead.needs_proof(range.start / G * G)
+                || s.hot.iter().any(|(at, _)| *at == range.start / G * G));
+        drop(s);
+        let result = (|| {
+            let force = if proof_first {
+                self.check_proof(&self.path, self.root, self.size, passport)?;
+                false
+            } else {
+                self.force_first(passport)?
+            };
+            self.collect(range.clone(), passport, true, force, sample)
+        })();
+        let mismatch = result.as_ref().is_ok_and(|bytes| {
+            expected.is_some_and(|hash| blake3::hash(bytes).as_bytes() != &hash)
+        });
         let mut state = self.state.lock().unwrap();
         state.stats.active_reads -= 1;
+        if track && state.ahead.enabled() && !range.is_empty() {
+            if result.is_ok() && !mismatch {
+                let paused = state.paused;
+                state.ahead.observe(&range, paused);
+            } else {
+                state.ahead.reset();
+            }
+        }
         if let Ok(bytes) = &result {
             state.stats.read_bytes += bytes.len() as u64;
         }
         self.changed.notify_all();
         drop(state);
         let bytes = result?;
-        if expected.is_some_and(|hash| blake3::hash(&bytes).as_bytes() != &hash) {
+        if mismatch {
             return Err(Error::Integrity);
         }
         if !range.is_empty() {
@@ -252,7 +296,13 @@ impl Session {
         loop {
             let end = (start + BLOCK).min(self.size);
             prepare(start, end)?;
-            let bytes = self.collect(start..end, passport, false, start == 0 && force_first)?;
+            let bytes = self.collect(
+                start..end,
+                passport,
+                false,
+                start == 0 && force_first,
+                &mut Sample::default(),
+            )?;
             temp.write_all(&bytes)?;
             hash.update(&bytes);
             if !progress(end, self.size) {
@@ -280,6 +330,7 @@ impl Session {
         token: Option<&str>,
         urgent: bool,
         mut force: bool,
+        sample: &mut Sample,
     ) -> Result<Vec<u8>> {
         let mut at = r.start.min(self.size.saturating_sub(1)) / G * G;
         let mut out = Vec::with_capacity((r.end - r.start) as usize);
@@ -301,7 +352,7 @@ impl Session {
                 if allowed && !s.busy {
                     s.busy = true;
                     drop(s);
-                    let result = self.fill(at, r.end, token, force, &mut file);
+                    let result = self.fill(at, r.end, token, force, &mut file, sample);
                     s = self.state.lock().unwrap();
                     s.busy = false;
                     self.changed.notify_all();
@@ -374,6 +425,7 @@ impl Session {
         token: Option<&str>,
         force: bool,
         file: &mut Option<fs::File>,
+        sample: &mut Sample,
     ) -> Result<u64> {
         let mut end = (at + G).min(self.size);
         if !force {
@@ -396,22 +448,52 @@ impl Session {
                 end = (end + G).min(self.size);
             }
         }
+        sample.measure(end - at, || {
+            self.fetch_range(at..end, token, force, false, file)
+        })?;
+        Ok(end)
+    }
+
+    fn fetch_range(
+        &self,
+        range: Range<u64>,
+        token: Option<&str>,
+        force: bool,
+        once: bool,
+        file: &mut Option<fs::File>,
+    ) -> Result<()> {
+        let mut at = range.start;
+        let end = range.end;
+        if let Some(pool) = self.client.pool.as_ref().filter(|_| {
+            !self.private
+                && !force
+                && token.is_none()
+                && self.path == format!("public/{}/verified", blake3::Hash::from(self.root))
+        }) {
+            return pool.fetch(
+                &self.path,
+                range,
+                once,
+                self.client.recovery,
+                |reader, cursor| self.receive(reader, cursor, end, file),
+            );
+        }
         let header = (end > 0).then(|| format!("bytes={at}-{}", end - 1));
         let mut response = self.client.open_get(&self.path, token, header.as_deref())?;
         if force {
             *file = self.disk.as_ref().map(Disk::open).transpose()?;
         }
-        self.receive(response.body_mut().as_reader(), at, end, file)?;
-        Ok(end)
+        self.receive(response.body_mut().as_reader(), &mut at, end, file)
     }
 
     fn receive(
         &self,
         mut reader: impl Read,
-        start: u64,
+        cursor: &mut u64,
         end: u64,
         file: &mut Option<fs::File>,
     ) -> Result<()> {
+        let start = *cursor;
         let mut decoder = tree::Decoder::new(self.root, self.size, start, end);
         let mut parents = HashMap::new();
         let mut size = [0; 8];
@@ -453,7 +535,12 @@ impl Session {
                         if piece.offset != at || piece.data.len() != n {
                             return Err(Error::Integrity);
                         }
-                        self.remember(at, piece.data);
+                        {
+                            let mut s = self.state.lock().unwrap();
+                            s.ahead.verified(at, n as u64);
+                            s.remember(at, piece.data.into());
+                            self.changed.notify_all();
+                        }
                         if let (Some(disk), Some(file)) = (&self.disk, file.as_mut()) {
                             let mut record = size.to_vec();
                             for part in tree::plan(self.size, at, at + n as u64).2 {
@@ -467,6 +554,7 @@ impl Session {
                             disk.seek(file, at)?;
                             file.write_all(&record)?;
                         }
+                        *cursor = at + n as u64;
                     }
                 }
             }
@@ -509,7 +597,9 @@ impl State {
     fn remember(&mut self, at: u64, bytes: Arc<[u8]>) {
         self.hot.retain(|(pos, _)| *pos != at);
         if self.hot.len() == HOT {
-            self.hot.pop_front();
+            if let Some((old, _)) = self.hot.pop_front() {
+                self.ahead.evicted(old);
+            }
         }
         self.hot.push_back((at, bytes));
     }

@@ -374,8 +374,13 @@ impl Session {
                 while bits != 0 {
                     let at = (i as u64 * 64 + bits.trailing_zeros() as u64) * G;
                     bits &= bits - 1;
-                    let bytes =
-                        self.collect(at..(at + G).min(self.size), passport, false, false)?;
+                    let bytes = self.collect(
+                        at..(at + G).min(self.size),
+                        passport,
+                        false,
+                        false,
+                        &mut crate::queue::Sample::default(),
+                    )?;
                     temp.seek(SeekFrom::Start(at))?;
                     temp.write_all(&bytes)?;
                     done += bytes.len() as u64;

@@ -8,15 +8,18 @@ use ureq::{Agent, http::Uri};
 mod batch;
 mod download;
 mod parallel;
+mod sources;
 pub use parallel::{ParallelReport, SourceReport};
+pub use sources::MirrorStats;
 mod events;
 pub use events::{SnapshotEvent, Subscription};
 mod snapshots;
 pub use batch::{BatchError, BatchItem, BatchResult};
 pub use download::{
     Access, Blob, BootstrapReport, DownloadBlock, ImportReport, IndexOptions, IndexReport,
-    InstallEstimate, InstallOptions, InstallPlan, LocalIndex, LocalSource, ReuseReport, Seed,
-    Session, SessionStats, ShiftOptions, ShiftReport, StartupProfile, StartupRange,
+    InstallEstimate, InstallOptions, InstallPlan, LocalIndex, LocalSource, ReadaheadStats,
+    ReuseReport, Seed, Session, SessionStats, ShiftOptions, ShiftReport, StartupProfile,
+    StartupRange,
 };
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 
@@ -26,6 +29,8 @@ pub use kitsunebi_delta::{Error, delta, update};
 #[derive(Clone)]
 pub struct Client {
     agent: Agent,
+    pool: Option<Arc<sources::Pool>>,
+    recovery: Option<sources::Recovery>,
     pub(crate) ranges_supported: Arc<Mutex<bool>>,
     pub(crate) pairs_supported: Arc<Mutex<bool>>,
     base: String,
@@ -71,6 +76,8 @@ impl Client {
             .into();
         Ok(Self {
             agent,
+            pool: None,
+            recovery: None,
             ranges_supported: Default::default(),
             pairs_supported: Default::default(),
             base: base.trim_end_matches('/').into(),
@@ -100,7 +107,20 @@ impl Client {
         token: Option<&str>,
         range: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.open_get_timed(path, token, range, None)
+    }
+
+    fn open_get_timed(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        range: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut req = self.agent.get(format!("{}/v1/{path}", self.base));
+        if timeout.is_some() {
+            req = req.config().timeout_global(timeout).build();
+        }
         if let Some(t) = token {
             req = req.header("Authorization", bearer(t)?);
         }

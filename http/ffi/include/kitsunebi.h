@@ -111,6 +111,20 @@ typedef struct kn_queue kn_queue;
 typedef struct { uint64_t offset, len, generation; uint32_t priority_class, rank; } kn_job;
 typedef struct { uint64_t calls[3], bytes[3], peak_bytes, peak_jobs; } kn_queue_report;
 kn_result kn_queue_new(uint64_t parallel, uint64_t bytes, uint64_t background_bytes_per_sec, kn_queue **);
+/* Only class 2 adapts. minimum=0 selects fixed admission. */
+typedef struct {
+    uint64_t minimum, limit, active_background, samples, increases, slowdowns, errors, urgent_cuts;
+} kn_queue_adaptive_report;
+kn_result kn_queue_new_adaptive(uint64_t parallel, uint64_t bytes, uint64_t background_bytes_per_sec,
+                                uint64_t minimum, kn_queue **);
+kn_result kn_queue_adaptive_stats(const kn_queue *, kn_queue_adaptive_report *);
+/* Rate applies to class 2. Three zeros disable automatic balancing. */
+enum { KN_BALANCE_OFF=0, KN_BALANCE_IDLE=1, KN_BALANCE_ACTIVE=2, KN_BALANCE_RAMP=3 };
+typedef struct {
+    uint64_t phase, bytes_per_second, active_urgent, limited_jobs, limited_bytes;
+} kn_queue_balance_report;
+kn_result kn_queue_set_balance(const kn_queue *, uint64_t interactive_rate, uint32_t hold_ms, uint32_t ramp_ms);
+kn_result kn_queue_balance_stats(const kn_queue *, kn_queue_balance_report *);
 void kn_queue_free(kn_queue *);
 /* 0 unpause, 1 pause, 2 freeze writes and drain, 3 resume new generation, 4 cancel */
 kn_result kn_queue_control(const kn_queue *, uint32_t op, uint64_t generation);
@@ -209,6 +223,18 @@ kn_result kn_session_read(const kn_session *, const char *passport, uint64_t off
                           uint8_t *dst, size_t len);
 kn_result kn_session_download(const kn_session *, const char *passport, const char *destination,
                               kn_progress progress, void *context);
+/* Optional sequential read-ahead. Use (0,0) to disable. The budget counts
+   speculative payload requested, including failed requests. Run one step
+   on an application worker. A zero result means no work was performed. */
+typedef struct {
+    uint64_t window_bytes, remaining_bytes, requests, requested_bytes;
+    uint64_t verified_bytes, used_bytes, evicted_bytes, resets, errors;
+} kn_readahead_report;
+kn_result kn_session_set_readahead(const kn_session *, uint64_t max_window, uint64_t budget);
+kn_result kn_readahead_stats(const kn_session *, kn_readahead_report *);
+kn_result kn_readahead(const kn_session *, const char *passport, uint32_t wait_ms, uint64_t *processed);
+kn_result kn_queue_readahead(const kn_queue *, const kn_session *, const char *passport, uint64_t *processed);
+
 kn_result kn_session_pause(const kn_session *, int32_t paused);
 kn_result kn_session_stats(const kn_session *, kn_session_report *out);
 
@@ -291,6 +317,19 @@ kn_result kn_session_repair(const kn_session *, const char *passport, const char
                             const char *destination, uint64_t budget, kn_progress progress,
                             void *context, kn_import_report *out);
 #define KN_MAX_SOURCES 8u
+/* Public Session verified GETs only. The new client owns its routing history. */
+typedef struct {
+    uint64_t requests, successes, failures, verified_bytes, header_us, bytes_per_second, active;
+} kn_mirror_stats;
+typedef struct {
+    kn_mirror_stats sources[KN_MAX_SOURCES];
+    uint32_t count;
+} kn_mirror_report;
+kn_result kn_client_with_mirrors(const kn_client *, const char *const *mirrors, size_t count, kn_client **out);
+/* New client. Per public Session range, including first GET: 1..16 attempts, 1..120000 ms. */
+kn_result kn_client_with_recovery(const kn_client *, uint32_t attempts, uint32_t budget_ms, kn_client **out);
+kn_result kn_client_source_stats(const kn_client *, kn_mirror_report *out);
+
 typedef struct {
     uint64_t requests, body_bytes, payload_bytes, unique_bytes, shortened;
     uint32_t failed;

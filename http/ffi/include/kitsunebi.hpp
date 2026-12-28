@@ -166,6 +166,8 @@ struct ParallelReport {
 
 class InstallQueue;
 class Client {
+    explicit Client(kn_client* raw) { client_.reset(raw); }
+
 
     static std::vector<BatchItem> unpack_batch(kn_result result, kn_batch* raw) {
         std::unique_ptr<kn_batch, decltype(&kn_batch_free)> handle(raw, kn_batch_free);
@@ -366,6 +368,19 @@ public:
             return report;
         }
 
+        void set_readahead(uint64_t max_window, uint64_t budget) const {
+            detail::check(kn_session_set_readahead(handle_.get(),max_window,budget));
+        }
+        kn_readahead_report readahead_stats() const {
+            kn_readahead_report report{};
+            detail::check(kn_readahead_stats(handle_.get(),&report));
+            return report;
+        }
+        uint64_t readahead(uint32_t wait_ms = 0, const std::string& passport = {}) const {
+            uint64_t done = 0;
+            detail::check(kn_readahead(handle_.get(), passport.empty()?nullptr:detail::text(passport),wait_ms,&done));
+            return done;
+        }
         void pause(bool paused) const { detail::check(kn_session_pause(handle_.get(), paused)); }
 
         kn_scan_report verify_ranges(const std::vector<kn_extent>& ranges, kn_scan_options opts,
@@ -567,6 +582,27 @@ public:
         return plan;
     }
 
+    Client with_mirrors(const std::vector<std::string>& mirrors) const {
+        if (mirrors.size() >= KN_MAX_SOURCES) throw Error({KN_INVALID,0,0});
+        std::vector<const char*> urls;
+        for (const auto& url : mirrors) urls.push_back(detail::text(url));
+        kn_client* raw = nullptr;
+        detail::check(kn_client_with_mirrors(client_.get(), urls.data(), urls.size(), &raw));
+        return Client(raw);
+    }
+
+    Client with_recovery(uint32_t attempts, uint32_t budget_ms) const {
+        kn_client* raw = nullptr;
+        detail::check(kn_client_with_recovery(client_.get(), attempts, budget_ms, &raw));
+        return Client(raw);
+    }
+
+    std::vector<kn_mirror_stats> source_stats() const {
+        kn_mirror_report report{};
+        detail::check(kn_client_source_stats(client_.get(), &report));
+        return {report.sources, report.sources + report.count};
+    }
+
     explicit Client(const std::string& base, const std::string& cache = {}) {
         if (kn_abi_version() != KN_ABI_VERSION)
             throw std::runtime_error("Kitsunebi ABI mismatch");
@@ -755,6 +791,24 @@ public:
         detail::check(kn_queue_new(parallel,bytes,rate,&raw));
         q_.reset(raw);
     }
+    InstallQueue(uint64_t parallel,uint64_t bytes,uint64_t rate,uint64_t minimum) {
+        kn_queue* raw=nullptr;
+        detail::check(kn_queue_new_adaptive(parallel,bytes,rate,minimum,&raw));
+        q_.reset(raw);
+    }
+    void set_balance(uint64_t interactive_rate,uint32_t hold_ms,uint32_t ramp_ms) const {
+        detail::check(kn_queue_set_balance(q_.get(),interactive_rate,hold_ms,ramp_ms));
+    }
+    kn_queue_balance_report balance_stats() const {
+        kn_queue_balance_report r{};
+        detail::check(kn_queue_balance_stats(q_.get(),&r));
+        return r;
+    }
+    kn_queue_adaptive_report adaptive_stats() const {
+        kn_queue_adaptive_report r{};
+        detail::check(kn_queue_adaptive_stats(q_.get(),&r));
+        return r;
+    }
     void pause(bool on) const { control(on?1:0); }
     void freeze() const { control(2); }
     void resume(uint64_t generation) const { control(3,generation); }
@@ -770,6 +824,11 @@ public:
         detail::check(kn_queue_run(q_.get(),s.handle_.get(),pass.empty()?nullptr:detail::text(pass),
                                    job,data.data(),nullptr));
         return data;
+    }
+    uint64_t readahead(const Client::Session& s, const std::string& passport = {}) const {
+        uint64_t done = 0;
+        detail::check(kn_queue_readahead(q_.get(),s.handle_.get(),passport.empty()?nullptr:detail::text(passport),&done));
+        return done;
     }
     void stage(const Client::Session& s,kn_job job,const std::string& path,const std::string& pass={}) const {
         detail::check(kn_queue_run(q_.get(),s.handle_.get(),pass.empty()?nullptr:detail::text(pass),

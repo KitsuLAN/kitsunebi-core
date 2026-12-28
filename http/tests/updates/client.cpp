@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "kitsunebi.hpp"
 #include <cassert>
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <filesystem>
@@ -256,11 +257,73 @@ static void shifted(const char* url,const kn_blob& b,const std::string& dir){
              <<" proof "<<e.metadata_bytes<<" local "<<e.local_bytes<<" transfer "<<e.transfer_bytes<<"\n";
 }
 
+static void readahead(const char* url, const kn_blob& b) {
+    constexpr uint64_t group=16384;
+    assert(b.size==128*group);
+    kitsunebi::Client client(url);
+    std::vector<uint8_t> reference;
+    for(int mode=0; mode<3; ++mode) {
+        auto s=client.session(b,0);
+        kitsunebi::InstallQueue queue(1,16*group);
+        if(mode) s.set_readahead(16*group,b.size);
+        uint64_t demand=0;
+        auto start=std::chrono::steady_clock::now();
+        for(uint64_t i=0; i<128; ++i) {
+            uint64_t offset=(mode==2 ? (i*37)%128 : i)*group;
+            auto before=s.stats().data_bytes;
+            auto data=s.read(offset,group);
+            if(s.stats().data_bytes!=before) ++demand;
+            if(!mode) reference.insert(reference.end(),data.begin(),data.end());
+            else assert(std::equal(data.begin(),data.end(),reference.begin()+offset));
+            // Deterministic service between reads, including the cost of the worker.
+            if(mode==1) queue.readahead(s);
+            if(mode==2) assert(s.readahead()==0);
+        }
+        auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now()-start).count();
+        auto a=s.readahead_stats();
+        assert(s.stats().data_bytes==b.size && !s.stats().repeated_bytes);
+        if(mode==1) {
+            assert(demand==3 && demand+a.requests<32);
+            assert(a.verified_bytes==a.used_bytes && a.used_bytes==125*group);
+        } else assert(demand==128 && a.requests==0);
+        std::cout<<"Readahead mode "<<mode<<" demand "<<demand<<" background "<<a.requests
+                 <<" used "<<a.used_bytes<<" responses "<<s.stats().response_bytes
+                 <<" elapsed_us "<<elapsed<<"\n";
+    }
+}
+
 int main(int argc, char** argv) {
     assert(argc==9 || argc==10);
     kitsunebi::Client client(argv[1]);
     const auto a=blob(argv[2],argv[4]), b=blob(argv[3],argv[4]);
     const std::string dir=argv[5];
+    assert(client.source_stats().empty());
+    auto routed=client.with_mirrors({"https://unused.invalid"});
+    auto resilient=routed.with_recovery(3,8000);
+    assert(resilient.session(b,0).read(0,1).size()==1);
+    try {
+        client.with_recovery(0,100);
+        assert(false);
+    } catch (const kitsunebi::Error& e) {assert(e.result.code==KN_INVALID);}
+    auto stats=routed.source_stats();
+    assert(stats.size()==2 && stats[0].verified_bytes==16384 && stats[1].requests==0);
+    kitsunebi::InstallQueue adaptive_queue(4,4*16384,0,1);
+    auto queued=client.session(b,0);
+    kn_job background{0,16384,0,2,0};
+    auto first=adaptive_queue.read(queued,background);
+    assert(adaptive_queue.read(queued,background)==first);
+    auto window=adaptive_queue.adaptive_stats();
+    assert(window.limit==1 && window.samples==1 && window.active_background==0);
+    assert(adaptive_queue.balance_stats().phase==KN_BALANCE_OFF);
+    adaptive_queue.set_balance(262144,5000,1000);
+    assert(adaptive_queue.balance_stats().phase==KN_BALANCE_IDLE);
+    assert(adaptive_queue.read(queued,kn_job{0,16384,0,0,0})==first);
+    auto balance=adaptive_queue.balance_stats();
+    assert(balance.phase==KN_BALANCE_ACTIVE && balance.bytes_per_second==262144);
+    adaptive_queue.set_balance(0,0,0);
+    assert(adaptive_queue.balance_stats().phase==KN_BALANCE_OFF);
+    readahead(argv[1],b);
     if(argc==10) shifted(argv[1],blob(argv[9],"2097883"),dir);
     selective(argv[1],blob(argv[7],argv[8]),dir);
     adaptive(argv[1],blob(argv[7],argv[8]),a,b,dir);
