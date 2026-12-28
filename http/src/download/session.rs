@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+mod bootstrap;
+pub use bootstrap::{
+    BootstrapReport,
+    planner::{InstallEstimate, InstallOptions, InstallPlan},
+};
 mod pairs;
 mod sparse;
 use super::{
@@ -11,9 +16,11 @@ use std::{
     time::Instant,
 };
 
+mod profile;
+pub use profile::{StartupProfile, StartupRange};
 mod reuse;
 pub mod scan;
-pub use reuse::{LocalSource, ReuseReport};
+pub use reuse::{LocalSource, ReuseReport, Seed};
 mod import;
 pub use import::ImportReport;
 
@@ -36,12 +43,16 @@ pub struct SessionStats {
 }
 
 pub struct Session {
+    identity: Arc<()>,
     client: Client,
     root: [u8; 32],
     size: u64,
     path: String,
     private: bool,
-    source: Option<reuse::Source>,
+    sources: Vec<reuse::Source>,
+    seed_budget: Option<u64>,
+    seed_bytes: Option<Mutex<u64>>,
+    profile: Mutex<Option<StartupProfile>>,
     disk: Option<Disk>,
     outboard: Mutex<Option<Arc<tree::Outboard>>>,
     pairs: Mutex<Arc<pairs::Pairs>>,
@@ -51,6 +62,8 @@ pub struct Session {
 
 #[derive(Default)]
 struct State {
+    meta_requests: u64,
+    meta_sent: u64,
     busy: bool,
     paused: bool,
     hot: VecDeque<(u64, Arc<[u8]>)>,
@@ -87,12 +100,16 @@ impl Blob<'_> {
         }
         let disk = self.disk(disk_bytes);
         Ok(Session {
+            identity: Arc::new(()),
             client: self.client.clone(),
             root: self.root,
             size: self.size,
             path: self.path.clone(),
             private: self.token.is_some(),
-            source: None,
+            sources: Vec::new(),
+            seed_budget: None,
+            seed_bytes: None,
+            profile: Mutex::new(None),
             disk,
             outboard: Mutex::new(None),
             pairs: Default::default(),
@@ -148,23 +165,55 @@ impl Session {
     }
 
     pub fn read(&self, range: Range<u64>, passport: Option<&str>) -> Result<Vec<u8>> {
+        self.read_checked(range, passport, true, None)
+    }
+
+    pub(crate) fn read_checked(
+        &self,
+        range: Range<u64>,
+        passport: Option<&str>,
+        track: bool,
+        expected: Option<[u8; 32]>,
+    ) -> Result<Vec<u8>> {
         self.authorize(passport)?;
         if range.start > range.end || range.end > self.size || range.end - range.start > BLOCK {
             return Err(Error::Invalid);
         }
         if range.is_empty() && !self.private && self.size != 0 {
+            if expected.is_some_and(|hash| blake3::hash(&[]).as_bytes() != &hash) {
+                return Err(Error::Integrity);
+            }
             return Ok(Vec::new());
         }
+        let ticket = if track {
+            self.profile
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(StartupProfile::ticket)
+        } else {
+            None
+        };
         let force = self.force_first(passport)?;
         self.state.lock().unwrap().stats.active_reads += 1;
-        let result = self.collect(range, passport, true, force);
+        let result = self.collect(range.clone(), passport, true, force);
         let mut state = self.state.lock().unwrap();
         state.stats.active_reads -= 1;
         if let Ok(bytes) = &result {
             state.stats.read_bytes += bytes.len() as u64;
         }
         self.changed.notify_all();
-        result
+        drop(state);
+        let bytes = result?;
+        if expected.is_some_and(|hash| blake3::hash(&bytes).as_bytes() != &hash) {
+            return Err(Error::Integrity);
+        }
+        if !range.is_empty() {
+            if let Some(ticket) = ticket {
+                ticket.record(self.root, self.size, range);
+            }
+        }
+        Ok(bytes)
     }
 
     pub fn download(
@@ -328,13 +377,18 @@ impl Session {
             if file.is_none() {
                 *file = self.disk.as_ref().map(Disk::open).transpose()?;
             }
-            if self.cached(at, file)? || self.reuse(at, token, file)? {
+            let ranges = [scan::Extent {
+                offset: at,
+                len: (limit.div_ceil(G) * G).min(self.size).min(at + BLOCK) - at,
+                status: 0,
+            }];
+            if self.cached(at, file)? || self.reuse(at, token, file, &ranges)? {
                 return Ok(0);
             }
             while end < limit
                 && end - at < BLOCK
                 && !self.cached(end, file)?
-                && !self.reuse(end, token, file)?
+                && !self.reuse(end, token, file, &ranges)?
             {
                 end = (end + G).min(self.size);
             }

@@ -3,13 +3,29 @@ use super::scan::Extent;
 use super::*;
 const MAX: u64 = 4 * BLOCK;
 
+pub(super) enum Delivery<'a> {
+    Normal,
+    Bootstrap(&'a mut bootstrap::Transfer),
+    Probe(&'a mut Vec<(u64, u64)>),
+    Planned(&'a bootstrap::planner::Step, &'a mut bootstrap::Transfer),
+}
 impl Session {
     /// Warm only missing groups. A verified prefix survives a truncated stream.
     pub fn prefetch_ranges(
         &self,
         ranges: &[Extent],
         token: Option<&str>,
+        progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<()> {
+        self.warm_ranges(ranges, token, progress, Delivery::Normal)
+    }
+
+    pub(super) fn warm_ranges(
+        &self,
+        ranges: &[Extent],
+        token: Option<&str>,
         mut progress: impl FnMut(u64, u64) -> bool,
+        mut delivery: Delivery<'_>,
     ) -> Result<()> {
         self.authorize(token)?;
         if ranges.is_empty() || ranges.len() > 64 {
@@ -39,6 +55,9 @@ impl Session {
         }
         if self.private {
             self.check_proof(&self.path, self.root, self.size, token)?;
+            for old in &self.sources {
+                old.check_access(self, token)?;
+            }
         }
         let mut s = self.state.lock().unwrap();
         while s.busy || s.paused || s.stats.active_reads != 0 {
@@ -49,8 +68,27 @@ impl Session {
         let release = Lane(self);
         let mut file = self.disk.as_ref().map(Disk::open).transpose()?;
         let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut missing = Vec::new();
         for at in groups {
-            if self.cached(at, &mut file)? {
+            if !self.cached(at, &mut file)? {
+                missing.push(at);
+            }
+        }
+        let groups = missing;
+        let wanted: Vec<_> = if self.seed_budget.is_some() {
+            groups
+                .iter()
+                .map(|&at| Extent {
+                    offset: at,
+                    len: G.min(self.size - at),
+                    status: 0,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for at in groups {
+            if self.reuse(at, token, &mut file, &wanted)? {
                 continue;
             }
             let end = (at + G).min(self.size);
@@ -62,6 +100,10 @@ impl Session {
             }
             runs.push((at, end));
         }
+        if let Delivery::Probe(out) = delivery {
+            *out = runs;
+            return Ok(());
+        }
         if runs.is_empty() {
             return Ok(());
         }
@@ -69,7 +111,30 @@ impl Session {
         if !progress(0, total) {
             return Err(Error::Cancelled);
         }
-        let mut supported = {
+        let planned = match &mut delivery {
+            Delivery::Planned(step, transfer) => {
+                if runs != step.runs {
+                    return Err(Error::Stale);
+                }
+                if let Some(range) = step.frame.clone() {
+                    if !transfer.restore(self, &runs, token, &mut file, range)? {
+                        return Err(Error::Stale);
+                    }
+                    return Ok(());
+                }
+                Some(step.batch)
+            }
+            _ => None,
+        };
+        if let Delivery::Bootstrap(transfer) = delivery {
+            if transfer.fill(self, &runs, token, &mut file)? {
+                return Ok(());
+            }
+            transfer.report.fallback_bytes += total;
+        }
+        let mut supported = if let Some(supported) = planned {
+            supported
+        } else {
             let mut cached = self.client.ranges_supported.lock().unwrap();
             if !*cached {
                 *cached = match self.client.get("features/ranges", None, None, 32) {
@@ -101,6 +166,9 @@ impl Session {
                 let mut response = req.send(body.as_slice()).map_err(|_| Error::Transport)?;
                 if matches!(response.status().as_u16(), 404 | 405 | 501) {
                     *self.client.ranges_supported.lock().unwrap() = false;
+                    if planned.is_some() {
+                        return Err(Error::Stale);
+                    }
                     supported = false;
                 } else {
                     if response.status() != 200 {

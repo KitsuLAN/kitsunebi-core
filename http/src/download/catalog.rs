@@ -58,37 +58,42 @@ impl Blob<'_> {
             Err(Error::Status(404 | 405)) => return Ok(Catalog::default()),
             result => result?,
         };
-        let doc: Document = serde_json::from_slice(&raw).map_err(|_| Error::Integrity)?;
-        if doc.format != "kitsunebi-update/1"
-            || doc.from.object()? != previous
-            || doc.to.object()? != (self.root, self.size)
-        {
-            return Err(Error::Stale);
-        }
-        let catalog = Catalog {
-            knm1: doc.artifacts.knm1.map(Descriptor::object).transpose()?,
-            knd1: doc.artifacts.knd1.map(Descriptor::object).transpose()?,
-        };
-        for (kind, obj) in [
-            (Artifact::Map, catalog.knm1),
-            (Artifact::Delta, catalog.knd1),
-        ] {
-            if let Some((_, n)) = obj {
-                self.valid_size(kind, n)?
-            }
-        }
-        Ok(catalog)
+        parse(&raw, previous, (self.root, self.size))
     }
-    fn valid_size(&self, kind: Artifact, n: u64) -> Result<()> {
-        if n < 84
-            || n >= self.size
-            || matches!(kind, Artifact::Map)
-                && (n > crate::update::MAX_BYTES as u64 || (n - 84) % 24 != 0)
-        {
-            return Err(Error::Integrity);
-        }
-        Ok(())
+}
+pub(super) fn parse(raw: &[u8], previous: Object, target: Object) -> Result<Catalog> {
+    let doc: Document = serde_json::from_slice(raw).map_err(|_| Error::Integrity)?;
+    if doc.format != "kitsunebi-update/1"
+        || doc.from.object()? != previous
+        || doc.to.object()? != target
+    {
+        return Err(Error::Stale);
     }
+    let catalog = Catalog {
+        knm1: doc.artifacts.knm1.map(Descriptor::object).transpose()?,
+        knd1: doc.artifacts.knd1.map(Descriptor::object).transpose()?,
+    };
+    for (kind, obj) in [
+        (Artifact::Map, catalog.knm1),
+        (Artifact::Delta, catalog.knd1),
+    ] {
+        if let Some((_, n)) = obj {
+            valid_size(target.1, kind, n)?
+        }
+    }
+    Ok(catalog)
+}
+fn valid_size(size: u64, kind: Artifact, n: u64) -> Result<()> {
+    if n < 84
+        || n >= size
+        || matches!(kind, Artifact::Map)
+            && (n > crate::update::MAX_BYTES as u64 || (n - 84) % 24 != 0)
+    {
+        return Err(Error::Integrity);
+    }
+    Ok(())
+}
+impl Blob<'_> {
     /// Fetch the exact selected artifact. Only apply against the original pinned A/B.
     pub fn download_update(
         &self,
@@ -98,7 +103,7 @@ impl Blob<'_> {
         destination: &Path,
         progress: impl FnMut(u64, u64) -> bool,
     ) -> Result<()> {
-        self.valid_size(kind, artifact.1)?;
+        valid_size(self.size, kind, artifact.1)?;
         let name = match kind {
             Artifact::Map => "knm1",
             Artifact::Delta => "knd1",

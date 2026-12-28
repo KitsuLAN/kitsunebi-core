@@ -98,6 +98,7 @@ impl Session {
         report.verify_ns = start.elapsed().as_nanos() as u64;
         let mut s = self.state.lock().unwrap();
         s.reuse.outboard_bytes += report.outboard_bytes;
+        s.meta_requests += u64::from(len != 0 || (self.private && cost.is_none()));
         s.reuse.fetch_ns += report.fetch_ns;
         s.reuse.verify_ns += report.verify_ns;
         *slot = Some(tree.clone());
@@ -178,19 +179,30 @@ impl Session {
             ..Default::default()
         };
         self.import_records(at, data, &mut report, false, |pos, bytes| {
-            if !self.check_local(&pairs, pos, bytes).ok()? {
-                return None;
-            }
-            let mut record = self.size.to_le_bytes().to_vec();
-            for step in tree::plan(self.size, pos, pos + bytes.len() as u64).2 {
-                match step {
-                    tree::Step::Parent(i) => record.extend_from_slice(pairs.get(&i)?),
-                    tree::Step::Leaf(..) => record.extend_from_slice(bytes),
-                }
-            }
-            Some(record)
+            self.pair_record(&pairs, pos, bytes).ok().flatten()
         })?;
         Ok(report)
+    }
+
+    pub(super) fn pair_record(
+        &self,
+        pairs: &pairs::Pairs,
+        pos: u64,
+        bytes: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        if !self.check_local(pairs, pos, bytes)? {
+            return Ok(None);
+        }
+        let mut record = self.size.to_le_bytes().to_vec();
+        for step in tree::plan(self.size, pos, pos + bytes.len() as u64).2 {
+            match step {
+                tree::Step::Parent(i) => {
+                    record.extend_from_slice(pairs.get(&i).ok_or(Error::Integrity)?)
+                }
+                tree::Step::Leaf(..) => record.extend_from_slice(bytes),
+            }
+        }
+        Ok(Some(record))
     }
 
     fn import_records(
@@ -249,7 +261,7 @@ impl Session {
         }
         let mut report = ImportReport::default();
         let tree = self.metadata(budget, passport, &mut report)?;
-        if let Some(old) = &self.source {
+        for old in &self.sources {
             if self.private {
                 old.check_access(self, passport)?;
             }

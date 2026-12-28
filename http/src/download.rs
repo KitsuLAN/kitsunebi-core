@@ -334,7 +334,10 @@ impl Blob<'_> {
 }
 mod session;
 pub use session::scan;
-pub use session::{ImportReport, LocalSource, ReuseReport, Session, SessionStats};
+pub use session::{
+    BootstrapReport, ImportReport, InstallEstimate, InstallOptions, InstallPlan, LocalSource,
+    ReuseReport, Seed, Session, SessionStats, StartupProfile, StartupRange,
+};
 
 mod catalog;
 pub use catalog::{Artifact, Catalog};

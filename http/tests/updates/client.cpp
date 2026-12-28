@@ -2,6 +2,7 @@
 #include "kitsunebi.hpp"
 #include <cassert>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
 
 static kn_blob blob(const std::string& hex, const char* size) {
@@ -12,17 +13,179 @@ static kn_blob blob(const std::string& hex, const char* size) {
     return b;
 }
 
+static void startup(kitsunebi::Client& client, const kn_blob& b, const std::string& dir) {
+    constexpr uint64_t group = 16384, half = 524288, budget = 2 * half;
+    auto training = client.session(b, 0);
+    kitsunebi::StartupProfile profile(128);
+    training.track(&profile);
+    std::vector<uint8_t> expected;
+    for (int run = 0; run < 2; ++run) {
+        profile.begin_run();
+        expected = training.read(0, half);
+        training.read(b.size - half, half);
+        training.read(0, 100);
+        assert(profile.end_run() == 0);
+    }
+    training.track(nullptr);
+    profile.save(dir + "/route");
+    kitsunebi::StartupProfile replay(128, dir + "/route");
+    auto plan = replay.plan(budget);
+    assert(plan.size() == budget / group && plan[0].runs == 2 && plan[0].hits == 4);
+    // The test fixture rotates the old file by one byte. Only use its prefix
+    // and the suffix from a different local file, with disjoint target ranges.
+    std::string old = dir + "/old", staged = dir + "/out";
+    kn_seed left{}, right{};
+    left.path = old.c_str();
+    left.source = 1;
+    left.len = half;
+    right.path = staged.c_str();
+    right.source = right.target = b.size - half;
+    right.len = half;
+    auto local = client.session_from_many(b, 0, 1 << 20, {left, right});
+    auto cold = client.session(b, 0);
+    assert(cold.prefetch_profile(replay, budget) == budget);
+    assert(local.prefetch_profile(replay, budget) == budget);
+    auto prior = local.stats().response_bytes;
+    assert(local.read(0, half) == expected);
+    assert(local.read(b.size - half, half) == cold.read(b.size - half, half));
+    assert(local.prefetch_profile(replay, budget) == budget);
+    assert(local.stats().response_bytes == prior);
+    assert(local.reuse_stats().accepted_bytes == budget);
+    assert(local.stats().data_bytes == 0 && cold.stats().data_bytes == budget);
+    std::filesystem::create_directories(dir+"/seeds/nested");
+    std::filesystem::copy_file(staged, dir+"/seeds/nested/renamed");
+    auto discovered = client.session_from_directory(b, 0, 6000, dir+"/seeds", 8, budget);
+    assert(discovered.prefetch_profile(replay, budget) == budget);
+    assert(discovered.read(0, half) == expected);
+    assert(discovered.stats().data_bytes == 0);
+    assert(discovered.reuse_stats().accepted_bytes == budget);
+    assert(discovered.reuse_stats().outboard_bytes < 6000);
+    std::cout << "Directory KNP1 " << discovered.reuse_stats().outboard_bytes << "\n";
+    std::cout << "Startup groups " << plan.size() << " cold " << cold.stats().data_bytes
+              << " reused " << local.reuse_stats().accepted_bytes
+              << " metadata " << local.reuse_stats().outboard_bytes
+              << " warm " << local.stats().response_bytes - prior << "\n";
+}
+
+static void selective(const char* url, const kn_blob& object, const std::string& dir) {
+    constexpr uint64_t mib = 1 << 20;
+    kitsunebi::Client client(url, dir+"/blocks");
+    auto full = client.stage_variant(nullptr,object,0,object.size);
+    auto session = client.session(object,16*mib);
+    auto piece = session.prefetch_bootstrap(2*mib+3,mib-6,8192);
+    assert(piece.frames==1 && piece.imported_bytes==mib && !piece.fallback_bytes);
+    assert(piece.patch_bytes>0 && piece.patch_bytes<full.size && session.stats().data_bytes==0);
+    auto again = session.prefetch_bootstrap(2*mib,mib,8192);
+    assert(!again.patch_bytes && !again.catalog_bytes && !again.fallback_bytes);
+    try {
+        session.prefetch_bootstrap(0,2*mib,8192,[](auto done,auto){return done==0;});
+        assert(false);
+    } catch (const kitsunebi::Error& e) { assert(e.result.code==KN_CANCELLED); }
+    auto resumed=client.session(object,16*mib);
+    auto rest=resumed.prefetch_bootstrap(0,3*mib,8192);
+    assert(rest.frames==1 && rest.imported_bytes==mib);
+    auto tiny=resumed.prefetch_bootstrap(3*mib,1,8192);
+    assert(tiny.fallback_bytes==16384 && !tiny.patch_bytes);
+    auto tail=resumed.prefetch_bootstrap(object.size-731,731,8192);
+    assert(tail.fallback_bytes+tail.imported_bytes==731);
+    resumed.download(dir+"/completed");
+    assert(resumed.stats().data_bytes==object.size-3*mib-tail.imported_bytes);
+    std::cout << "Indexed bootstrap full " << full.size << " patch " << piece.patch_bytes
+              << " catalog " << piece.catalog_bytes << " index " << piece.index_bytes
+              << " metadata " << piece.metadata_bytes << " retry " << rest.imported_bytes << "\n";
+}
+
+static void adaptive(const char *url, const kn_blob& object, const kn_blob& a,
+                     const kn_blob& b, const std::string& dir) {
+    constexpr uint64_t mib=1<<20;
+    kitsunebi::Client client(url);
+    auto training=client.session(object,0);
+    kitsunebi::StartupProfile profile(64);
+    training.track(&profile);
+    profile.begin_run();
+    auto expected=training.read(2*mib,mib);
+    assert(profile.end_run()==0);
+    kn_install_options opts{16*mib,16*mib,64*mib,mib,10*mib,0,500*mib};
+    auto session=client.session(object,0);
+    auto warm=session.plan_install(opts,&profile,mib);
+    auto e=warm.estimate();
+    assert(e.strategy==KN_INSTALL_INDEXED && e.frames==1 && e.fits && e.transfer_bytes<mib);
+    assert(!session.stats().data_bytes);
+    warm.execute(session);
+    assert(session.read(2*mib,mib)==expected && session.stats().data_bytes==0);
+    auto hit=session.plan_install(opts,&profile,mib).estimate();
+    assert(hit.local_bytes==mib && !hit.transfer_bytes && !hit.metadata_bytes);
+    auto other=client.session(object,0);
+    try {warm.execute(other);assert(false);} catch(const kitsunebi::Error& ex){assert(ex.result.code==KN_INVALID);}
+    opts.latency_us=200000;
+    auto slow=other.plan_install(opts,&profile,mib);
+    assert(slow.estimate().strategy==KN_INSTALL_DIRECT);
+    slow.execute(other);
+    assert(other.stats().data_bytes==mib);
+    opts.network_budget=mib/2;
+    auto capped=client.session(object,0);
+    auto reduced=capped.plan_install(opts,&profile,mib).estimate();
+    assert(reduced.fits && reduced.strategy==KN_INSTALL_INDEXED);
+    opts.latency_us=0;
+    opts.network_budget=100;
+    auto target=client.session(object,0);
+    auto denied=target.plan_install(opts);
+    assert(!denied.estimate().fits);
+    auto dest=dir+"/planned";
+    std::ofstream(dest)<<"previous";
+    try {denied.execute(target,dest);assert(false);}catch(const kitsunebi::Error& ex){assert(ex.result.code==KN_LIMIT);}
+    opts.network_budget=16*mib;
+    auto whole=target.plan_install(opts);
+    assert(whole.estimate().strategy==KN_INSTALL_BOOTSTRAP);
+    whole.execute(target,dir+"/whole");
+    opts.disk_budget=object.size;
+    auto install=target.plan_install(opts);
+    assert(install.estimate().frames==6);
+    try {install.execute(target,dest,[](auto d,auto){return d==0;});assert(false);}
+    catch(const kitsunebi::Error& ex){assert(ex.result.code==KN_CANCELLED);}
+    std::string prior;
+    std::ifstream(dest)>>prior;
+    assert(prior=="previous");
+    auto retry=target.plan_install(opts);
+    assert(retry.estimate().local_bytes==mib);
+    retry.execute(target,dest);
+    assert(std::filesystem::file_size(dest)==object.size);
+    opts.disk_budget=16*mib;
+    auto next=client.session(b,0);
+    auto mapped=next.plan_install(opts,nullptr,0,&a,dir+"/old");
+    assert(mapped.estimate().strategy==KN_INSTALL_MAP);
+    mapped.execute(next,dir+"/mapped");
+    auto delta=client.session(b,0);
+    opts.decode_bytes_per_second=0;
+    auto update=delta.plan_install(opts,nullptr,0,&a,dir+"/old");
+    assert(update.estimate().strategy==KN_INSTALL_DELTA);
+    std::filesystem::copy_file(dir+"/old",dir+"/candidate");
+    auto stale=delta.plan_install(opts,nullptr,0,&a,dir+"/candidate");
+    std::ofstream(dir+"/candidate")<<"changed";
+    try {stale.execute(delta,dir+"/upgraded");assert(false);}
+    catch(const kitsunebi::Error& ex){assert(ex.result.code==KN_STALE);}
+    assert(!std::filesystem::exists(dir+"/upgraded"));
+    update.execute(delta,dir+"/upgraded");
+    std::cout<<"Adaptive profile metadata "<<e.metadata_bytes<<" wire "<<e.transfer_bytes
+             <<" requests "<<e.planning_requests+e.transfer_requests<<" us "<<e.estimated_us
+             <<" direct "<<slow.estimate().transfer_bytes<<" full "<<install.estimate().transfer_bytes
+             <<" delta "<<update.estimate().transfer_bytes<<"\n";
+}
+
 int main(int argc, char** argv) {
-    assert(argc==7);
+    assert(argc==9);
     kitsunebi::Client client(argv[1]);
     const auto a=blob(argv[2],argv[4]), b=blob(argv[3],argv[4]);
     const std::string dir=argv[5];
+    selective(argv[1],blob(argv[7],argv[8]),dir);
+    adaptive(argv[1],blob(argv[7],argv[8]),a,b,dir);
     auto cat=client.updates(a,b);
     assert(cat.knm1.size && cat.knd1.size);
     client.download_update(a,b,KN_UPDATE_MAP,cat.knm1,dir+"/map");
     client.download_update(a,b,KN_UPDATE_DELTA,cat.knd1,dir+"/patch");
     auto session=client.session(b,0);
     session.apply_delta(a,cat.knd1,dir+"/old",dir+"/patch",dir+"/out");
+    startup(client, b, dir);
     const auto fresh=blob(argv[6],argv[4]);
     auto offer=client.stage_variant(nullptr,fresh,0,fresh.size);
     assert(offer.size && offer.size<fresh.size);

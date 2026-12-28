@@ -150,7 +150,7 @@ impl InstallQueue {
     }
     pub fn read(&self, session: &Session, j: Job, token: Option<&str>) -> Result<Vec<u8>> {
         let _permit = self.enter(j, false)?;
-        let data = session.read(j.offset..j.offset + j.len, token)?;
+        let data = session.read_checked(j.offset..j.offset + j.len, token, j.class == 0, None)?;
         self.state.lock().unwrap().stats.bytes[j.class as usize] += j.len;
         Ok(data)
     }
@@ -167,7 +167,7 @@ impl InstallQueue {
             Ok(())
         };
         check(&self.state.lock().unwrap())?;
-        let data = session.read(j.offset..j.offset + j.len, token)?;
+        let data = session.read_checked(j.offset..j.offset + j.len, token, false, None)?;
         {
             let mut s = self.state.lock().unwrap();
             check(&s)?;

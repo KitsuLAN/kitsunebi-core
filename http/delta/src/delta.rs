@@ -406,3 +406,116 @@ pub fn compare(
     let i = choose(&offers, policy)?;
     Ok((["full", "aligned", "mapped", "delta"][i], offers[i]))
 }
+
+/// KBI1 is a disposable offset index over a fully replayed bootstrap.
+pub fn bootstrap_index(
+    target: Object,
+    patch: Object,
+    mut input: impl Read + Seek,
+    mut out: impl Write,
+) -> Result<()> {
+    input.rewind()?;
+    let mut h = [0; HEADER as usize];
+    input.read_exact(&mut h)?;
+    if h[..] != header((*blake3::hash(&[]).as_bytes(), 0), target) {
+        return Err(Error::Integrity);
+    }
+    out.write_all(b"KBI1")?;
+    for (root, size) in [target, patch] {
+        out.write_all(&root)?;
+        out.write_all(&size.to_le_bytes())?;
+    }
+    let mut pos = HEADER;
+    out.write_all(&pos.to_le_bytes())?;
+    for at in (0..target.1).step_by(BLOCK) {
+        input.seek(SeekFrom::Start(pos))?;
+        let mut row = [0; RECORD as usize];
+        input.read_exact(&mut row)?;
+        let n = (target.1 - at).min(BLOCK as u64) as usize;
+        let m = bootstrap_header(&row, n)?;
+        pos = pos.checked_add(RECORD + m as u64).ok_or(Error::Integrity)?;
+        if pos > patch.1 {
+            return Err(Error::Integrity);
+        }
+        out.write_all(&pos.to_le_bytes())?;
+    }
+    if pos != patch.1 || input.seek(SeekFrom::End(0))? != pos {
+        return Err(Error::Integrity);
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn bootstrap_header(row: &[u8], expected: usize) -> Result<usize> {
+    if row.len() < RECORD as usize
+        || !(1..=BLOCK).contains(&expected)
+        || row[1..9] != [0; 8]
+        || u32::from_le_bytes(row[9..13].try_into().unwrap()) as usize != expected
+    {
+        return Err(Error::Integrity);
+    }
+    let m = u32::from_le_bytes(row[13..17].try_into().unwrap()) as usize;
+    match row[0] {
+        RAW if m == expected => Ok(m),
+        ZSTD if m > 0 && m < expected => Ok(m),
+        _ => Err(Error::Integrity),
+    }
+}
+
+/// Decode a single literal record. The caller must authenticate it against B.
+pub fn bootstrap_record(record: &[u8], expected: usize) -> Result<Vec<u8>> {
+    let m = bootstrap_header(record, expected)?;
+    let bytes = &record[RECORD as usize..];
+    if bytes.len() != m {
+        return Err(Error::Integrity);
+    }
+    if record[0] == RAW {
+        return Ok(bytes.to_vec());
+    }
+    if zstd::zstd_safe::find_frame_compressed_size(bytes) != Ok(m) {
+        return Err(Error::Integrity);
+    }
+    let mut decoder = zstd::bulk::Decompressor::new()?;
+    decoder.window_log_max(20)?;
+    let mut output = vec![0; expected];
+    if decoder
+        .decompress_to_buffer(bytes, output.as_mut_slice())
+        .map_err(|_| Error::Integrity)?
+        != expected
+    {
+        return Err(Error::Integrity);
+    }
+    Ok(output)
+}
+
+#[test]
+fn indexed_bootstrap_frames() {
+    let data = vec![7; BLOCK + 731];
+    let b = (*blake3::hash(&data).as_bytes(), data.len() as u64);
+    let mut patch = Vec::new();
+    build_with_spans(
+        (*blake3::hash(&[]).as_bytes(), 0),
+        b,
+        [],
+        std::io::Cursor::new([]),
+        data.as_slice(),
+        &mut patch,
+    )
+    .unwrap();
+    let mut index = Vec::new();
+    bootstrap_index(
+        b,
+        (*blake3::hash(&patch).as_bytes(), patch.len() as u64),
+        std::io::Cursor::new(&patch),
+        &mut index,
+    )
+    .unwrap();
+    assert_eq!(&index[..4], b"KBI1");
+    assert_eq!(index.len(), 108);
+    let at = u64::from_le_bytes(index[92..100].try_into().unwrap()) as usize;
+    assert_eq!(bootstrap_record(&patch[at..], 731).unwrap(), data[BLOCK..]);
+    assert!(bootstrap_record(&patch[at..], 732).is_err());
+    patch[at] = COPY;
+    assert!(bootstrap_record(&patch[at..], 731).is_err());
+    assert!(bootstrap_record(&[], 731).is_err());
+}

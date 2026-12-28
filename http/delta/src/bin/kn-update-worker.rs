@@ -65,6 +65,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             io::sink(),
             |_, _| true,
         )?;
+        if args[1] == "bootstrap" {
+            delta::bootstrap_index(
+                b,
+                (hash, stats.size),
+                File::open("knd1")?,
+                io::BufWriter::new(File::create_new("kbi1")?),
+            )?;
+        }
         return Ok(());
     }
     let mut map = Update::from_indexes(

@@ -14,7 +14,9 @@ pub use events::{SnapshotEvent, Subscription};
 mod snapshots;
 pub use batch::{BatchError, BatchItem, BatchResult};
 pub use download::{
-    Access, Blob, DownloadBlock, ImportReport, LocalSource, ReuseReport, Session, SessionStats,
+    Access, Blob, BootstrapReport, DownloadBlock, ImportReport, InstallEstimate, InstallOptions,
+    InstallPlan, LocalSource, ReuseReport, Seed, Session, SessionStats, StartupProfile,
+    StartupRange,
 };
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 

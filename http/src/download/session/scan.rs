@@ -366,7 +366,7 @@ impl Session {
                 report.changed = 1;
                 return Ok(report);
             }
-            if self.private && self.source.is_some() {
+            if self.private && !self.sources.is_empty() {
                 self.force_first(passport)?;
             }
             let mut done = 0;

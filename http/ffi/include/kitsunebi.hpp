@@ -44,6 +44,34 @@ inline const char* text(const std::string& s) {
 inline std::string copy(kn_text t) { return std::string(t.data, t.len); }
 } // namespace detail
 
+class StartupProfile {
+    std::unique_ptr<kn_profile, decltype(&kn_profile_free)> handle_{nullptr, kn_profile_free};
+public:
+    explicit StartupProfile(size_t max_groups, const std::string& path = {}) {
+        kn_profile* p = nullptr;
+        detail::check(kn_profile_new(max_groups, path.empty() ? nullptr : detail::text(path), &p));
+        handle_.reset(p);
+    }
+    const kn_profile* get() const { return handle_.get(); }
+    void begin_run() { detail::check(kn_profile_begin(get())); }
+    uint64_t end_run() {
+        uint64_t dropped = 0;
+        detail::check(kn_profile_end(get(), &dropped));
+        return dropped;
+    }
+    void save(const std::string& path) const { detail::check(kn_profile_save(get(), detail::text(path))); }
+    std::vector<kn_startup_range> plan(uint64_t budget) const {
+        size_t n = 0;
+        detail::check(kn_profile_plan(get(), budget, nullptr, 0, &n));
+        std::vector<kn_startup_range> rows(n);
+        if (n) {
+            detail::check(kn_profile_plan(get(), budget, rows.data(), rows.size(), &n));
+            rows.resize(n);
+        }
+        return rows;
+    }
+};
+
 struct File { std::string path; kn_blob blob; };
 struct Manifest {
     std::string name, version, notes;
@@ -250,6 +278,52 @@ public:
             return report;
         }
 
+        class InstallPlan {
+            friend class Session;
+            std::unique_ptr<kn_install_plan, decltype(&kn_install_plan_free)> plan_;
+            explicit InstallPlan(kn_install_plan* p) : plan_(p, kn_install_plan_free) {}
+        public:
+            kn_install_estimate estimate() const {
+                kn_install_estimate out{};
+                detail::check(kn_install_estimate_get(plan_.get(), &out));
+                return out;
+            }
+            void execute(const Session& session, const std::string& destination = {},
+                         const Progress& progress = {}, const std::string& passport = {}) const {
+                Callback cb{progress, {}};
+                auto status = kn_install_execute(plan_.get(), session.handle_.get(),
+                    passport.empty()?nullptr:detail::text(passport),
+                    destination.empty()?nullptr:detail::text(destination),
+                    progress?Callback::invoke:nullptr, &cb);
+                if (cb.failure) std::rethrow_exception(cb.failure);
+                detail::check(status);
+            }
+        };
+        InstallPlan plan_install(const kn_install_options& opts,
+                const StartupProfile* profile = nullptr, uint64_t selected = 0,
+                const kn_blob* previous = nullptr, const std::string& source = {},
+                const Progress& progress = {}, const std::string& passport = {}) const {
+            kn_install_plan* out = nullptr;
+            Callback cb{progress, {}};
+            auto status = kn_plan_install(handle_.get(), passport.empty()?nullptr:detail::text(passport),
+                &opts, profile?profile->get():nullptr, selected, previous,
+                source.empty()?nullptr:detail::text(source), progress?Callback::invoke:nullptr, &cb, &out);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(status);
+            return InstallPlan(out);
+        }
+
+        kn_bootstrap_report prefetch_bootstrap(uint64_t offset, uint64_t length, uint64_t tree_bytes,
+                const Progress& progress = {}, const std::string& passport = {}) const {
+            kn_bootstrap_report report{};
+            Callback cb{progress, {}};
+            auto status = kn_prefetch_bootstrap(handle_.get(), passport.empty()?nullptr:detail::text(passport),
+                offset, length, tree_bytes, progress?Callback::invoke:nullptr, &cb, &report);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(status);
+            return report;
+        }
+
         void apply_bootstrap(const kn_blob& patch, const std::string& path, const std::string& dest,
                              const Progress& progress = {}, const std::string& passport = {}) const {
             Callback cb{progress, {}};
@@ -359,6 +433,20 @@ public:
         }
     public:
 
+        void track(const StartupProfile* profile) const {
+            detail::check(kn_session_track(handle_.get(), profile ? profile->get() : nullptr));
+        }
+        uint64_t prefetch_profile(const StartupProfile& profile, uint64_t budget,
+                                  const Progress& progress = {}, const std::string& passport = {}) const {
+            uint64_t selected = 0;
+            Callback cb{progress, {}};
+            auto status = kn_prefetch_profile(handle_.get(), passport.empty()?nullptr:detail::text(passport),
+                profile.get(), budget, progress?Callback::invoke:nullptr, &cb, &selected);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(status);
+            return selected;
+        }
+
         void prefetch_ranges(const std::vector<kn_extent>& ranges, const Progress& progress = {},
                              const std::string& passport = {}) const {
             Callback cb{progress, {}};
@@ -394,6 +482,24 @@ public:
         auto auth = credentials(access);
         kn_session* raw = nullptr;
         detail::check(kn_session_new(client_.get(), &blob, access ? &auth : nullptr, disk_bytes, &raw));
+        return Session(raw);
+    }
+
+    Session session_from_directory(const kn_blob& blob, uint64_t disk_bytes, uint64_t tree_bytes,
+            const std::string& path, size_t max_files, uint64_t read_bytes, const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        kn_session* raw = nullptr;
+        detail::check(kn_session_from_directory(client_.get(), &blob, access ? &auth : nullptr,
+                      disk_bytes, tree_bytes, detail::text(path), max_files, read_bytes, &raw));
+        return Session(raw);
+    }
+
+    Session session_from_many(const kn_blob& blob, uint64_t disk_bytes, uint64_t tree_bytes,
+                              const std::vector<kn_seed>& seeds, const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        kn_session* raw = nullptr;
+        detail::check(kn_session_from_many(client_.get(), &blob, access ? &auth : nullptr,
+                      disk_bytes, tree_bytes, seeds.data(), seeds.size(), &raw));
         return Session(raw);
     }
 

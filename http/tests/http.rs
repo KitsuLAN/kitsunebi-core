@@ -1884,3 +1884,525 @@ fn catalog_fallback_identity_and_denial() {
             .all(|r| r.contains("authorization: bearer ticket"))
     );
 }
+
+mod startup {
+    use super::*;
+    use kitsunebi_http::{Seed, StartupProfile};
+
+    #[test]
+    fn combine_cache_and_unaligned_file_ranges_with_verified_fallback() {
+        let data = sample_bytes();
+        let mut a = data.clone();
+        a[G] ^= 1;
+        let (base, log) = server(vec![
+            (200, answer(&a, 0, G)),
+            (404, vec![]),
+            (200, outboard(&data)),
+            (200, answer(&data, 2 * G, 3 * G)),
+        ]);
+        let dir = tempdir().unwrap();
+        public_session(&base, dir.path(), &a)
+            .read(0..1, None)
+            .unwrap();
+        let body = dir.path().join("fragment");
+        let tail = dir.path().join("tail");
+        let short = dir.path().join("short");
+        fs::write(&short, b"short").unwrap();
+        fs::write(&body, [b"prefix".as_slice(), &data[G..3 * G]].concat()).unwrap();
+        fs::write(&tail, &data[2 * M..]).unwrap();
+        let client = Client::new(&base).unwrap().with_cache(dir.path());
+        let target = client
+            .blob(*blake3::hash(&data).as_bytes(), SIZE as u64, Access::Public)
+            .unwrap();
+        let old = local_source(&a);
+        let seeds = [
+            Seed::Cache {
+                object: (old.root, old.size),
+                disk_bytes: old.disk_bytes,
+                radius: 0,
+            },
+            Seed::File {
+                path: &short,
+                source: 0,
+                target: G as u64,
+                len: G as u64,
+            },
+            Seed::File {
+                path: &body,
+                source: 6,
+                target: G as u64,
+                len: (2 * G) as u64,
+            },
+            Seed::File {
+                path: &tail,
+                source: 0,
+                target: (2 * M) as u64,
+                len: 731,
+            },
+        ];
+        let s = target.session_from_many(3 << 20, 1 << 20, &seeds).unwrap();
+        fs::write(
+            &body,
+            [b"prefix".as_slice(), &data[G..2 * G], &vec![0; G]].concat(),
+        )
+        .unwrap();
+        assert_eq!(s.read(0..(3 * G) as u64, None).unwrap(), data[..3 * G]);
+        assert_eq!(
+            s.read((2 * M) as u64..SIZE as u64, None).unwrap(),
+            data[2 * M..]
+        );
+        let report = s.reuse_stats();
+        assert_eq!(report.accepted_bytes, (2 * G + 731) as u64);
+        assert_eq!(report.moved_bytes, (G + 731) as u64);
+        assert_eq!(report.rejected_bytes, G as u64);
+        assert_eq!(s.stats().data_bytes, G as u64);
+        assert_eq!(
+            target
+                .session_from_many(0, 0, &seeds)
+                .unwrap()
+                .reuse_stats()
+                .tree_limit,
+            1
+        );
+        assert!(matches!(
+            target.session_from_many(0, 0, &[seeds[0]; 65]),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            target.session_from_many(
+                0,
+                0,
+                &[Seed::File {
+                    path: &body,
+                    source: u64::MAX,
+                    target: 0,
+                    len: 16384
+                }]
+            ),
+            Err(Error::Invalid)
+        ));
+        drop(s);
+        let reopened = target.session(3 << 20).unwrap();
+        assert_eq!(
+            reopened.read(0..(3 * G) as u64, None).unwrap(),
+            data[..3 * G]
+        );
+        assert_eq!(reopened.stats().response_bytes, 0);
+        let requests = log.join().unwrap();
+        assert!(requests[2].contains("/outboard "));
+        assert_eq!(requested(requests[3..].to_vec()), [(2 * G, 3 * G)]);
+    }
+
+    #[test]
+    fn profile_aggregates_runs_and_replays_missing_only() {
+        let data = sample_bytes();
+        let b = b"other object";
+        let (base, log) = server(vec![
+            (200, answer(&data, 0, G)),
+            (200, answer(b, 0, b.len())),
+            (200, answer(&data, 2 * M, SIZE)),
+            (200, answer(&data, G, 2 * G)),
+            (404, vec![]),
+            (200, answer(&data, 0, G)),
+        ]);
+        let client = Client::new(&base).unwrap();
+        let blob = client
+            .blob(*blake3::hash(&data).as_bytes(), SIZE as u64, Access::Public)
+            .unwrap();
+        let s = blob.session(0).unwrap();
+        let t = client
+            .blob(*blake3::hash(b).as_bytes(), b.len() as u64, Access::Public)
+            .unwrap()
+            .session(0)
+            .unwrap();
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("startup");
+        let p = StartupProfile::new(4).unwrap();
+        s.track(Some(&p));
+        t.track(Some(&p));
+        p.begin_run().unwrap();
+        assert!(p.begin_run().is_err());
+        assert!(p.save(&file).is_err());
+        use kitsunebi_http::queue::{InstallQueue, Job};
+        let q = InstallQueue::new(1, G as u64, 0).unwrap();
+        let job = Job {
+            class: 0,
+            rank: 0,
+            generation: 0,
+            offset: 4,
+            len: 4,
+        };
+        q.read(&s, job, None).unwrap();
+        q.read(&s, Job { class: 2, ..job }, None).unwrap();
+        assert!(matches!(
+            s.read_item(4, 4, [0; 32], None),
+            Err(Error::Integrity)
+        ));
+
+        t.read(0..3, None).unwrap();
+        s.read((SIZE - 1) as u64..SIZE as u64, None).unwrap();
+        s.read(6..8, None).unwrap();
+        assert_eq!(p.end_run(), 0);
+        s.read(G as u64..G as u64 + 1, None).unwrap();
+        p.save(&file).unwrap();
+        let p = StartupProfile::load(&file, 4).unwrap();
+        s.track(Some(&p));
+        p.begin_run().unwrap();
+        s.read(0..4, None).unwrap();
+        assert_eq!(p.end_run(), 0);
+        let plan = p.plan(u64::MAX);
+        assert_eq!(plan.len(), 3);
+        assert_eq!((plan[0].runs, plan[0].hits, plan[0].first), (2, 3, 1));
+        assert_eq!(plan[1].len, b.len() as u64);
+        assert_eq!(plan[2].len, 731);
+        assert_eq!(p.plan(G as u64), plan[..1]);
+        let cold = blob.session(0).unwrap();
+        cold.track(Some(&p));
+        p.begin_run().unwrap();
+        assert!(matches!(
+            cold.prefetch_profile(&p, G as u64, None, |_, _| false),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            cold.prefetch_profile(&p, G as u64, None, |_, _| true)
+                .unwrap(),
+            G as u64
+        );
+        cold.prefetch_profile(&p, G as u64, None, |_, _| true)
+            .unwrap();
+        p.end_run();
+        assert_eq!(p.plan(u64::MAX), plan);
+        assert_eq!(cold.read(0..5, None).unwrap(), data[..5]);
+        assert_eq!(cold.stats().data_bytes, G as u64);
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[30] ^= 1;
+        fs::write(&file, bytes).unwrap();
+        assert!(matches!(
+            StartupProfile::load(&file, 4),
+            Err(Error::Integrity)
+        ));
+        let reqs = log.join().unwrap();
+        assert!(reqs[4].contains("features/ranges"));
+        assert_eq!(requested(reqs[5..].to_vec()), [(0, G)]);
+    }
+
+    #[test]
+    fn private_file_profile_never_bypasses_revocation() {
+        let data = sample_bytes();
+        let root = *blake3::hash(&data).as_bytes();
+        let proof =
+            kitsunebi_core::size::proof_from_answer(root, SIZE as u64, &answer(&data, 2 * M, SIZE))
+                .unwrap();
+        let (base, log) = server(vec![
+            (200, proof),
+            (404, vec![]),
+            (200, outboard(&data)),
+            (403, vec![]),
+            (403, vec![]),
+        ]);
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("old");
+        fs::write(&file, &data).unwrap();
+        let client = Client::new(&base).unwrap();
+        let session = client
+            .blob(
+                root,
+                SIZE as u64,
+                Access::Private {
+                    issuer: "issuer",
+                    owner: "alice",
+                    namespace: "demo",
+                    scope: "scope",
+                    passport: "initial",
+                },
+            )
+            .unwrap()
+            .session_from_many(
+                0,
+                1 << 20,
+                &[Seed::File {
+                    path: &file,
+                    source: 0,
+                    target: 0,
+                    len: SIZE as u64,
+                }],
+            )
+            .unwrap();
+        let profile = StartupProfile::new(1).unwrap();
+        session.track(Some(&profile));
+        profile.begin_run().unwrap();
+        assert_eq!(
+            session.read(0..(G + 1) as u64, Some("valid")).unwrap(),
+            data[..G + 1]
+        );
+        assert!(matches!(
+            session.read(0..1, Some("expired")),
+            Err(Error::Status(403))
+        ));
+        assert_eq!(profile.dropped(), 1);
+        assert_eq!(profile.plan(u64::MAX)[0].hits, 1);
+        profile.end_run();
+        assert!(matches!(
+            session.prefetch_profile(&profile, G as u64, Some("expired"), |_, _| true),
+            Err(Error::Status(403))
+        ));
+        assert_eq!(session.stats().data_bytes, 0);
+        assert!(log.join().unwrap().iter().all(|q| !q.contains("initial")));
+    }
+
+    #[test]
+    fn directory_budget_is_cumulative_and_excludes_links() {
+        let data = sample_bytes();
+        let dir = tempdir().unwrap();
+        let seeds = dir.path().join("seeds");
+        fs::create_dir(&seeds).unwrap();
+        let actual = dir.path().join("elsewhere");
+        fs::write(&actual, &data).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&actual, seeds.join("a")).unwrap();
+        fs::write(seeds.join("b"), &data).unwrap();
+        let (base, log) = server(vec![
+            (404, vec![]),
+            (200, outboard(&data)),
+            (200, answer(&data, G, 2 * G)),
+        ]);
+        let c = Client::new(&base).unwrap();
+        let target = c
+            .blob(*blake3::hash(&data).as_bytes(), SIZE as u64, Access::Public)
+            .unwrap();
+        let session = target
+            .session_from_directory(0, 1 << 20, &seeds, 1, G as u64)
+            .unwrap();
+        fs::write(&actual, b"changed").unwrap();
+        assert_eq!(session.read(0..1, None).unwrap(), data[..1]);
+        assert_eq!(
+            session.read(G as u64..G as u64 + 1, None).unwrap(),
+            data[G..G + 1]
+        );
+        assert_eq!(session.reuse_stats().accepted_bytes, G as u64);
+        assert_eq!(session.stats().data_bytes, G as u64);
+        let requests = log.join().unwrap();
+        assert!(requests[0].contains("features/pairs"));
+        assert!(requests[1].contains("/outboard"));
+    }
+
+    fn policy() -> kitsunebi_http::InstallOptions {
+        kitsunebi_http::InstallOptions {
+            network_budget: 8 << 20,
+            disk_budget: 8 << 20,
+            memory_budget: 32 << 20,
+            tree_bytes: 1 << 20,
+            bytes_per_second: 1 << 20,
+            latency_us: 20000,
+            decode_bytes_per_second: 0,
+        }
+    }
+
+    #[test]
+    fn install_old_node_estimate_and_atomic_tail() {
+        let data = sample_bytes();
+        let mut replies = vec![(404, vec![])];
+        for at in (0..SIZE).step_by(M) {
+            replies.push((200, answer(&data, at, SIZE.min(at + M))));
+        }
+        let wire = replies.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
+        let (base, log) = server(replies);
+        let dir = tempdir().unwrap();
+        let s = public_session(&base, dir.path(), &data);
+        let mut o = policy();
+        o.memory_budget = 1;
+        assert!(matches!(
+            s.plan_install(o, None, None, None, |_, _| true),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            s.plan_install(policy(), None, None, None, |_, _| false),
+            Err(Error::Cancelled)
+        ));
+        let plan = s
+            .plan_install(policy(), None, None, None, |_, _| true)
+            .unwrap();
+        let e = plan.estimate();
+        assert_eq!(
+            (e.transfer_bytes, e.transfer_requests, e.planning_requests),
+            (wire, 3, 1)
+        );
+        assert_eq!(s.stats().data_bytes, 0);
+        let dest = dir.path().join("ready");
+        plan.execute(&s, Some(&dest), None, |_, _| true).unwrap();
+        assert_eq!(fs::read(dest).unwrap(), data);
+        assert_eq!(log.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn install_private_revoked_between_plan_and_execution() {
+        let data = sample_bytes();
+        let root = *blake3::hash(&data).as_bytes();
+        let proof =
+            kitsunebi_core::size::proof_from_answer(root, SIZE as u64, &answer(&data, 2 * M, SIZE))
+                .unwrap();
+        let (base, log) = server(vec![
+            (200, proof.clone()),
+            (200, proof.clone()),
+            (200, proof),
+            (403, vec![]),
+        ]);
+        let s = Client::new(&base)
+            .unwrap()
+            .blob(
+                root,
+                SIZE as u64,
+                Access::Private {
+                    issuer: "issuer",
+                    owner: "alice",
+                    namespace: "demo",
+                    scope: "scope",
+                    passport: "initial",
+                },
+            )
+            .unwrap()
+            .session(0)
+            .unwrap();
+        let mut o = policy();
+        o.tree_bytes = 0;
+        let plan = s
+            .plan_install(o, None, None, Some("valid"), |_, _| true)
+            .unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ready");
+        fs::write(&path, b"old").unwrap();
+        assert!(matches!(
+            plan.execute(&s, Some(&path), Some("expired"), |_, _| true),
+            Err(Error::Status(403))
+        ));
+        assert_eq!(fs::read(path).unwrap(), b"old");
+        assert!(log.join().unwrap()[3].contains("bearer expired"));
+    }
+
+    #[test]
+    fn adaptive_sparse_batch_accounts_for_request_and_response() {
+        let data = sample_bytes();
+        let mut body = b"KNR1".to_vec();
+        body.extend(blake3::hash(&data).as_bytes());
+        body.extend(2u16.to_be_bytes());
+        for at in [0, M] {
+            let frame = answer(&data, at, at + G);
+            for n in [at, at + G, frame.len()] {
+                body.extend((n as u64).to_be_bytes());
+            }
+            body.extend(frame);
+        }
+        let wire = body.len() as u64 + 38;
+        let (base, log) = server(vec![
+            (200, answer(&data, 0, G)),
+            (200, answer(&data, M, M + G)),
+            (200, b"KNR1".to_vec()),
+            (200, body),
+        ]);
+        let dir = tempdir().unwrap();
+        let train = public_session(&base, &dir.path().join("train"), &data);
+        let profile = StartupProfile::new(8).unwrap();
+        train.track(Some(&profile));
+        profile.begin_run().unwrap();
+        for at in [0, M as u64] {
+            train.read(at..at + 1, None).unwrap();
+        }
+        profile.end_run();
+        let s = public_session(&base, dir.path(), &data);
+        let plan = s
+            .plan_install(
+                policy(),
+                Some((&profile, 2 * G as u64)),
+                None,
+                None,
+                |_, _| true,
+            )
+            .unwrap();
+        let e = plan.estimate();
+        assert_eq!(
+            (e.metadata_bytes, e.transfer_bytes, e.transfer_requests),
+            (4, wire, 1)
+        );
+        plan.execute(&s, None, None, |_, _| true).unwrap();
+        assert_eq!(s.stats().data_bytes, 2 * G as u64);
+        assert!(log.join().unwrap()[3].starts_with("post "));
+    }
+
+    #[test]
+    fn bootstrap_old_node_and_denial() {
+        let data = sample_bytes();
+        let (base, log) = server(vec![
+            (404, vec![]),
+            (404, vec![]),
+            (200, answer(&data, 0, G)),
+            (403, vec![]),
+        ]);
+        let dir = tempdir().unwrap();
+        let s = public_session(&base, dir.path(), &data);
+        let r = s
+            .prefetch_bootstrap(1..10, 4096, None, |_, _| true)
+            .unwrap();
+        assert_eq!(r.fallback_bytes, G as u64);
+        assert_eq!(s.read(1..10, None).unwrap(), data[1..10]);
+        assert!(matches!(
+            s.prefetch_bootstrap(G as u64..G as u64 + 1, 4096, None, |_, _| true),
+            Err(Error::Status(403))
+        ));
+        let reqs = log.join().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[0].contains("bootstrap-index"));
+    }
+
+    #[test]
+    fn bootstrap_checks_index_and_target_independently() {
+        use kitsunebi_http::delta;
+        let data = sample_bytes()[..M].to_vec();
+        let other = vec![0; M];
+        let b = (*blake3::hash(&data).as_bytes(), M as u64);
+        let wrong = (*blake3::hash(&other).as_bytes(), M as u64);
+        let mut patch = vec![];
+        delta::build_with_spans(
+            (*blake3::hash(&[]).as_bytes(), 0),
+            wrong,
+            [],
+            std::io::Cursor::new([]),
+            other.as_slice(),
+            &mut patch,
+        )
+        .unwrap();
+        let mut index = vec![];
+        delta::bootstrap_index(
+            wrong,
+            (*blake3::hash(&patch).as_bytes(), patch.len() as u64),
+            std::io::Cursor::new(&patch),
+            &mut index,
+        )
+        .unwrap();
+        index[4..36].copy_from_slice(&b.0);
+        let desc = |data: &[u8]| serde_json::json!({"blake3":blake3::hash(data).to_string(),"size":data.len()});
+        let catalog=serde_json::to_vec(&serde_json::json!({"format":"kitsunebi-update/1","from":desc(&data),"to":desc(&data),"artifacts":{"bootstrap":desc(&patch),"bootstrap-index":desc(&index)}})).unwrap();
+        let good = answer(&index, 0, index.len());
+        let mut corrupt = good.clone();
+        corrupt[9] ^= 1;
+        let (base, log) = server(vec![
+            (200, catalog.clone()),
+            (200, corrupt),
+            (200, catalog),
+            (200, good),
+            (200, outboard(&data)),
+            (200, answer(&patch, 0, patch.len())),
+            (200, answer(&data, 0, G)),
+        ]);
+        let dir = tempdir().unwrap();
+        let s = public_session(&base, dir.path(), &data);
+        for _ in 0..2 {
+            assert!(matches!(
+                s.prefetch_bootstrap(0..M as u64, 4096, None, |_, _| true),
+                Err(Error::Integrity)
+            ));
+        }
+        assert_eq!(s.read(0..1, None).unwrap(), data[..1]);
+        assert_eq!(s.stats().data_bytes, G as u64);
+        assert_eq!(log.join().unwrap().len(), 7);
+    }
+}

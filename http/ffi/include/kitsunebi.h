@@ -128,6 +128,41 @@ kn_result kn_plan_set(const kn_client *, const kn_hash *, const char *build,
 kn_result kn_read_item(const kn_session *, const char *, uint64_t offset, size_t len,
                        const kn_hash *expected, uint8_t *dst);
 
+/* Up to 64 ordered seeds. NULL path selects a same-context SDK cache.
+   Otherwise map [source,source+len) from a regular file to target. */
+typedef struct {
+    kn_blob blob;
+    uint64_t disk_bytes;
+    uint32_t radius;
+    const char *path;
+    uint64_t source, target, len;
+} kn_seed;
+kn_result kn_session_from_many(const kn_client *, const kn_blob *, const kn_access *,
+    uint64_t disk_bytes, uint64_t tree_bytes, const kn_seed *, size_t count, kn_session **out);
+
+/* Trusted directory, up to 64 candidate files, cumulative local read budget. */
+kn_result kn_session_from_directory(const kn_client *, const kn_blob *, const kn_access *,
+    uint64_t disk_bytes, uint64_t tree_bytes, const char *path, size_t max_files,
+    uint64_t read_bytes, kn_session **out);
+
+typedef struct kn_profile kn_profile;
+typedef struct {
+    kn_hash root;
+    uint64_t size, offset, len, runs, hits, first;
+} kn_startup_range;
+/* NULL path creates an empty profile. Stop before saving. NULL rows queries count. */
+kn_result kn_profile_new(size_t max_groups, const char *path, kn_profile **out);
+void kn_profile_free(kn_profile *);
+kn_result kn_profile_begin(const kn_profile *);
+kn_result kn_profile_end(const kn_profile *, uint64_t *dropped);
+kn_result kn_profile_save(const kn_profile *, const char *path);
+kn_result kn_profile_plan(const kn_profile *, uint64_t budget, kn_startup_range *rows,
+                          size_t capacity, size_t *count);
+/* Session shares ownership. Pass NULL to detach. */
+kn_result kn_session_track(const kn_session *, const kn_profile *);
+kn_result kn_prefetch_profile(const kn_session *, const char *passport, const kn_profile *,
+    uint64_t budget, kn_progress, void *, uint64_t *selected);
+
 /* Previous object in the same access context. disk_bytes is its original
    cache budget. radius 0 checks only equal offsets, maximum 8. */
 typedef struct {
@@ -172,6 +207,36 @@ kn_result kn_updates(const kn_client *, const kn_blob *previous, const kn_blob *
 kn_result kn_download_update(const kn_client *, const kn_blob *previous, const kn_blob *target,
                              const kn_access *, uint32_t kind, const kn_blob *artifact,
                              const char *destination, kn_progress, void *);
+
+typedef struct {
+    uint64_t frames, imported_bytes, fallback_bytes, catalog_bytes;
+    uint64_t index_bytes, patch_bytes, metadata_bytes;
+} kn_bootstrap_report;
+/* Planning may fetch metadata and verify local sources. No content download.
+   Provide a profile for warm-up only, or NULL for a complete installation.
+   The same session must be supplied at execution. No passport is retained. */
+typedef struct kn_install_plan kn_install_plan;
+typedef struct {
+    uint64_t network_budget, disk_budget, memory_budget, tree_bytes;
+    uint64_t bytes_per_second, latency_us, decode_bytes_per_second;
+} kn_install_options;
+enum { KN_INSTALL_DIRECT=0, KN_INSTALL_INDEXED=1, KN_INSTALL_DELTA=2, KN_INSTALL_MAP=3, KN_INSTALL_BOOTSTRAP=4 };
+typedef struct {
+    uint64_t selected_bytes, local_bytes, metadata_bytes, planning_requests;
+    uint64_t transfer_bytes, transfer_requests, frames, temp_bytes, memory_bytes, estimated_us;
+    uint32_t strategy, fits;
+} kn_install_estimate;
+kn_result kn_plan_install(const kn_session *, const char *passport, const kn_install_options *,
+    const kn_profile *, uint64_t selected, const kn_blob *previous, const char *source,
+    kn_progress, void *, kn_install_plan **out);
+kn_result kn_install_estimate_get(const kn_install_plan *, kn_install_estimate *);
+kn_result kn_install_execute(const kn_install_plan *, const kn_session *, const char *passport,
+    const char *destination, kn_progress, void *);
+void kn_install_plan_free(kn_install_plan *);
+
+/* Warm rounded groups, with ordinary verified fallback for unsupported nodes. */
+kn_result kn_prefetch_bootstrap(const kn_session *, const char *passport, uint64_t offset,
+    uint64_t length, uint64_t tree_bytes, kn_progress, void *, kn_bootstrap_report *out);
 
 /* NULL previous selects bootstrap (offset=0,length=target size).
    NULL destination probes only. Absent variant returns size zero. */

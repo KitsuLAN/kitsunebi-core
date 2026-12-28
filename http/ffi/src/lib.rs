@@ -4,6 +4,7 @@ mod batch;
 mod install;
 mod session;
 mod snapshots;
+mod startup;
 use kitsunebi_core::release::Manifest;
 use kitsunebi_http::{Access, Client, Error};
 use std::{

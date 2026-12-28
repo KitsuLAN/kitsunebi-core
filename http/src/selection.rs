@@ -101,13 +101,11 @@ impl Session {
         expected: [u8; 32],
         passport: Option<&str>,
     ) -> Result<Vec<u8>> {
-        let bytes = self.read(
+        self.read_checked(
             offset..offset.checked_add(len).ok_or(Error::Invalid)?,
             passport,
-        )?;
-        if blake3::hash(&bytes).as_bytes() != &expected {
-            return Err(Error::Integrity);
-        }
-        Ok(bytes)
+            true,
+            Some(expected),
+        )
     }
 }
