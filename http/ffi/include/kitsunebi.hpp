@@ -514,6 +514,25 @@ public:
         return bytes;
     }
 
+    kn_update_catalog updates(const kn_blob& previous, const kn_blob& target,
+                              const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        kn_update_catalog catalog{};
+        detail::check(kn_updates(client_.get(), &previous, &target, access ? &auth : nullptr, &catalog));
+        return catalog;
+    }
+
+    void download_update(const kn_blob& previous, const kn_blob& target, uint32_t kind,
+                         const kn_blob& artifact, const std::string& destination,
+                         const Progress& progress = {}, const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        Callback cb{progress, {}};
+        auto result = kn_download_update(client_.get(), &previous, &target, access ? &auth : nullptr,
+            kind, &artifact, detail::text(destination), progress ? Callback::invoke : nullptr, &cb);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(result);
+    }
+
     ParallelReport download_parallel(const kn_blob& blob, const std::string& destination,
                                      const std::vector<std::string>& mirrors,
                                      const Progress& progress = {}) const {

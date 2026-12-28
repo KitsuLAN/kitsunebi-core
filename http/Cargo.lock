@@ -306,18 +306,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "kitsunebi-http"
+name = "kitsunebi-delta"
 version = "0.4.0"
 dependencies = [
  "blake3",
  "fastcdc",
  "kitsunebi-core",
  "serde",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
+name = "kitsunebi-http"
+version = "0.4.0"
+dependencies = [
+ "blake3",
+ "kitsunebi-core",
+ "kitsunebi-delta",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "ureq",
- "zstd",
 ]
 
 [[package]]

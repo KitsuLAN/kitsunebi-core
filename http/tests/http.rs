@@ -1826,3 +1826,61 @@ fn delta_verified_download_and_apply() {
         stats.response_bytes
     );
 }
+
+#[test]
+fn catalog_fallback_identity_and_denial() {
+    use kitsunebi_http::Artifact;
+    let a = ([1; 32], 1024);
+    let b = ([2; 32], 2048);
+    let data = vec![42u8; 108];
+    let descriptor = |root: [u8; 32], size: u64| serde_json::json!({"blake3":blake3::Hash::from(root).to_string(),"size":size});
+    let doc = |size| {
+        serde_json::to_vec(&serde_json::json!({
+            "format":"kitsunebi-update/1", "from":descriptor(a.0,size),"to":descriptor(b.0,b.1),
+            "artifacts":{"knm1":descriptor(*blake3::hash(&data).as_bytes(),108)}
+        }))
+        .unwrap()
+    };
+    let (url, log) = server(vec![
+        (404, vec![]),
+        (403, vec![]),
+        (200, doc(42)),
+        (200, doc(a.1)),
+        (200, answer(&data, 0, 108)),
+        (403, vec![]),
+    ]);
+    let dir = tempdir().unwrap();
+    let client = Client::new(&url).unwrap().with_cache(dir.path());
+    let blob = client
+        .blob(
+            b.0,
+            b.1,
+            Access::Private {
+                issuer: "a",
+                namespace: "ns",
+                owner: "b",
+                scope: "test",
+                passport: "ticket",
+            },
+        )
+        .unwrap();
+    assert_eq!(blob.updates(a).unwrap(), Default::default());
+    assert!(matches!(blob.updates(a), Err(Error::Status(403))));
+    assert!(matches!(blob.updates(a), Err(Error::Stale)));
+    let map = blob.updates(a).unwrap().knm1.unwrap();
+    let path = dir.path().join("map");
+    blob.download_update(a.0, Artifact::Map, map, &path, |_, _| true)
+        .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), data);
+    assert!(matches!(
+        blob.download_update(a.0, Artifact::Map, map, &path, |_, _| true),
+        Err(Error::Status(403))
+    ));
+    let requests = log.join().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.contains("authorization: bearer ticket"))
+    );
+}

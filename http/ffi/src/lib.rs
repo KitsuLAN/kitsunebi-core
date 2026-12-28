@@ -418,6 +418,79 @@ unsafe extern "C" fn kn_download_parallel(
     })
 }
 
+#[repr(C)]
+struct UpdateCatalog {
+    knm1: Blob,
+    knd1: Blob,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_updates(
+    client: Option<&Client>,
+    previous: Option<&Blob>,
+    target: Option<&Blob>,
+    credentials: Option<&Credentials>,
+    out: Out<'_, UpdateCatalog>,
+) -> Status {
+    output(out, || {
+        let a = previous.ok_or(Error::Invalid)?;
+        let b = target.ok_or(Error::Invalid)?;
+        let catalog = client
+            .ok_or(Error::Invalid)?
+            .blob(b.root.bytes, b.size, unsafe { access(credentials)? })?
+            .updates((a.root.bytes, a.size))?;
+        let descriptor = |entry: Option<([u8; 32], u64)>| {
+            let (bytes, size) = entry.unwrap_or_default();
+            Blob {
+                root: Hash { bytes },
+                size,
+            }
+        };
+        Ok(UpdateCatalog {
+            knm1: descriptor(catalog.knm1),
+            knd1: descriptor(catalog.knd1),
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_download_update(
+    client: Option<&Client>,
+    previous: Option<&Blob>,
+    target: Option<&Blob>,
+    credentials: Option<&Credentials>,
+    kind: u32,
+    artifact: Option<&Blob>,
+    destination: *const c_char,
+    cb: Option<Progress>,
+    context: *mut c_void,
+) -> Status {
+    run(|| {
+        let a = previous.ok_or(Error::Invalid)?;
+        let b = target.ok_or(Error::Invalid)?;
+        let p = artifact.ok_or(Error::Invalid)?;
+        let which = match kind {
+            1 => kitsunebi_http::Artifact::Map,
+            2 => kitsunebi_http::Artifact::Delta,
+            _ => return Err(Error::Invalid),
+        };
+        let dest = unsafe { string(destination)? };
+        if dest.is_empty() {
+            return Err(Error::Invalid);
+        }
+        client
+            .ok_or(Error::Invalid)?
+            .blob(b.root.bytes, b.size, unsafe { access(credentials)? })?
+            .download_update(
+                a.root.bytes,
+                which,
+                (p.root.bytes, p.size),
+                Path::new(dest),
+                |a, b| cb.is_none_or(|f| f(context, a, b) != 0),
+            )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

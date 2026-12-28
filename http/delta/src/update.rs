@@ -32,10 +32,38 @@ pub struct Update {
     runs: Vec<Run>,
 }
 
-fn chunks(
-    input: impl Read,
-    mut visit: impl FnMut(blake3::Hash, u64, u64) -> Result<()>,
-) -> Result<Object> {
+type Visitor<'a> = dyn FnMut(blake3::Hash, u64, u64) -> Result<()> + 'a;
+
+// Index records are BLAKE3 + length (u64 LE), ordered and checked for
+// continuity by the node. Bound the total independently of hash repetition.
+fn indexed(mut input: impl Read, id: Object, visit: &mut Visitor<'_>) -> Result<Object> {
+    let mut at = 0;
+    let mut row = [0; 40];
+    let mut count = 0;
+    while at < id.1 {
+        count += 1;
+        if count > MAX_CHUNKS {
+            return Err(Error::Limit);
+        }
+        input.read_exact(&mut row)?;
+        let n = u64::from_le_bytes(row[32..].try_into().unwrap());
+        if n == 0 || n > 262144 || n > id.1 - at {
+            return Err(Error::Invalid);
+        }
+        visit(
+            blake3::Hash::from_bytes(row[..32].try_into().unwrap()),
+            at,
+            n,
+        )?;
+        at += n;
+    }
+    if input.read(&mut [0])? != 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(id)
+}
+
+fn chunks(input: impl Read, visit: &mut Visitor<'_>) -> Result<Object> {
     let mut hash = blake3::Hasher::new();
     let mut size = 0;
     for chunk in StreamCDC::new(input, 16384, 65536, 262144) {
@@ -51,8 +79,24 @@ fn chunks(
 impl Update {
     /// Publisher side. Read each input once, indexing at most 2^20 distinct chunks.
     pub fn build(old: impl Read, new: impl Read) -> Result<Self> {
+        Self::match_chunks(|v| chunks(old, v), |v| chunks(new, v))
+    }
+
+    pub fn from_indexes(
+        previous: Object,
+        target: Object,
+        old: impl Read,
+        new: impl Read,
+    ) -> Result<Self> {
+        Self::match_chunks(|v| indexed(old, previous, v), |v| indexed(new, target, v))
+    }
+
+    fn match_chunks(
+        old: impl FnOnce(&mut Visitor<'_>) -> Result<Object>,
+        new: impl FnOnce(&mut Visitor<'_>) -> Result<Object>,
+    ) -> Result<Self> {
         let mut index = HashMap::new();
-        let previous = chunks(old, |key, at, _| {
+        let previous = old(&mut |key, at, _| {
             if index.len() >= MAX_CHUNKS && !index.contains_key(&key) {
                 return Err(Error::Limit);
             }
@@ -77,7 +121,7 @@ impl Update {
                 });
             }
         };
-        let target = chunks(new, |key, at, len| {
+        let target = new(&mut |key, at, len| {
             let pos = index.get(&key).copied();
             if let Some(r) = pending.as_mut() {
                 if pos == Some(r.old + r.len) {
@@ -228,7 +272,7 @@ impl Update {
             _ => at,
         }
     }
-    pub(crate) fn reader<'a, R: ScanReader>(&'a self, reader: &'a mut R) -> impl ScanReader + 'a {
+    pub fn reader<'a, R: ScanReader>(&'a self, reader: &'a mut R) -> impl ScanReader + 'a {
         Mapped(self, reader)
     }
 }
@@ -402,5 +446,47 @@ impl Update {
             aligned,
             mapped,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn index(data: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![];
+        chunks(data, &mut |hash, _, len| {
+            bytes.extend(hash.as_bytes());
+            bytes.extend(len.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        bytes
+    }
+    #[test]
+    fn indexed_and_streamed_maps_match() {
+        let mut a = vec![0; 2 * 1024 * 1024 + 731];
+        blake3::Hasher::new()
+            .update(b"indexed")
+            .finalize_xof()
+            .fill(&mut a);
+        let mut b = a.clone();
+        b.rotate_right(3);
+        let ordinary = Update::build(&a[..], &b[..]).unwrap();
+        let parse = |left: &[u8], right: &[u8]| {
+            Update::from_indexes(ordinary.previous(), ordinary.target(), left, right)
+        };
+        let (x, y) = (index(&a), index(&b));
+        let map = parse(&x, &y).unwrap();
+        assert_ne!(map.run_count(), 0);
+        assert_eq!(map.encode(), ordinary.encode());
+        assert!(parse(&x[..x.len() - 1], &y).is_err());
+        let mut extra = y.clone();
+        extra.push(0);
+        assert!(parse(&x, &extra).is_err());
+        let mut bad = x.clone();
+        bad[32..40].fill(0);
+        assert!(parse(&bad, &y).is_err());
+        bad[32..40].fill(255);
+        assert!(parse(&bad, &y).is_err());
     }
 }

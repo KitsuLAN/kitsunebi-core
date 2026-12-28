@@ -335,3 +335,6 @@ impl Blob<'_> {
 mod session;
 pub use session::scan;
 pub use session::{ImportReport, LocalSource, ReuseReport, Session, SessionStats};
+
+mod catalog;
+pub use catalog::{Artifact, Catalog};

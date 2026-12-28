@@ -18,37 +18,8 @@ pub use download::{
 };
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("invalid endpoint, access scope or range")]
-    Invalid,
-    #[error("transport failed")]
-    Transport,
-    #[error("HTTP {0}")]
-    Status(u16),
-    #[error("revision conflict, current revision {0}")]
-    Conflict(u64),
-    #[error("operation key already used")]
-    OperationReused,
-    #[error("namespace is public")]
-    PublicNamespace,
-    #[error("response exceeds limit")]
-    Limit,
-    #[error("verification failed")]
-    Integrity,
-    #[error("no matching signed release")]
-    NoRelease,
-    #[error("release withdrawn at sequence {0}")]
-    Withdrawn(u64),
-    #[error("release older than requested sequence")]
-    Stale,
-    #[error("cancelled")]
-    Cancelled,
-    #[error("local I/O: {0}")]
-    Io(#[from] std::io::Error),
-}
-
-type Result<T> = std::result::Result<T, Error>;
+use kitsunebi_delta::Result;
+pub use kitsunebi_delta::{Error, delta, update};
 
 #[derive(Clone)]
 pub struct Client {
@@ -230,7 +201,7 @@ fn bearer(token: &str) -> Result<ureq::http::HeaderValue> {
     Ok(auth)
 }
 pub use download::scan;
-pub mod delta;
+
 pub mod queue;
 pub mod selection;
-pub mod update;
+pub use download::{Artifact, Catalog};

@@ -164,6 +164,15 @@ kn_result kn_session_prepare_import(const kn_session *, const char *passport,
 kn_result kn_session_import_range(const kn_session *, const char *passport, uint64_t offset,
                                   const uint8_t *data, size_t len, uint64_t budget,
                                   kn_import_report *out);
+/* KNU1. A zero size denotes an absent variant, including old nodes. */
+typedef struct { kn_blob knm1, knd1; } kn_update_catalog;
+enum { KN_UPDATE_MAP = 1, KN_UPDATE_DELTA = 2 };
+kn_result kn_updates(const kn_client *, const kn_blob *previous, const kn_blob *target,
+                     const kn_access *, kn_update_catalog *out);
+kn_result kn_download_update(const kn_client *, const kn_blob *previous, const kn_blob *target,
+                             const kn_access *, uint32_t kind, const kn_blob *artifact,
+                             const char *destination, kn_progress, void *);
+
 /* KND1. Both files are local. Progress counts patch + source + target.
    The target session checks access before opening either input. */
 kn_result kn_session_apply_delta(const kn_session *, const char *passport,
