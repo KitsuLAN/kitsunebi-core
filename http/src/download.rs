@@ -336,7 +336,8 @@ mod session;
 pub use session::scan;
 pub use session::{
     BootstrapReport, ImportReport, InstallEstimate, InstallOptions, InstallPlan, LocalSource,
-    ReuseReport, Seed, Session, SessionStats, StartupProfile, StartupRange,
+    ReuseReport, Seed, Session, SessionStats, ShiftOptions, ShiftReport, StartupProfile,
+    StartupRange,
 };
 
 mod catalog;

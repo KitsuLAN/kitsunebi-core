@@ -271,3 +271,31 @@ unsafe extern "C" fn kn_install_plan_free(p: *mut InstallPlan) {
         drop(unsafe { Box::from_raw(p) })
     }
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_session_from_shifted(
+    client: Option<&Client>,
+    blob: Option<&Blob>,
+    credentials: Option<&Credentials>,
+    path: *const c_char,
+    opts: Option<&kitsunebi_http::ShiftOptions>,
+    cb: Option<Progress>,
+    context: *mut c_void,
+    report: Out<'_, kitsunebi_http::ShiftReport>,
+    out: Out<'_, *mut Session>,
+) -> Status {
+    handle(out, || {
+        let slot = report.ok_or(Error::Invalid)?;
+        let b = blob.ok_or(Error::Invalid)?;
+        let (s, r) = client
+            .ok_or(Error::Invalid)?
+            .blob(b.root.bytes, b.size, unsafe { access(credentials)? })?
+            .session_from_shifted(
+                Path::new(unsafe { string(path)? }),
+                *opts.ok_or(Error::Invalid)?,
+                |d, t| cb.is_none_or(|f| f(context, d, t) != 0),
+            )?;
+        slot.write(r);
+        Ok(s)
+    })
+}

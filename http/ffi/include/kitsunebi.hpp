@@ -485,6 +485,19 @@ public:
         return Session(raw);
     }
 
+    Session session_from_shifted(const kn_blob& blob, const std::string& path,
+            const kn_shift_options& options, kn_shift_report& report,
+            const Progress& progress = {}, const Access* access = nullptr) const {
+        auto auth = credentials(access);
+        kn_session* raw = nullptr;
+        Callback cb{progress, {}};
+        auto status = kn_session_from_shifted(client_.get(), &blob, access ? &auth : nullptr,
+            detail::text(path), &options, progress?Callback::invoke:nullptr, &cb, &report, &raw);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(status);
+        return Session(raw);
+    }
+
     Session session_from_directory(const kn_blob& blob, uint64_t disk_bytes, uint64_t tree_bytes,
             const std::string& path, size_t max_files, uint64_t read_bytes, const Access* access = nullptr) const {
         auto auth = credentials(access);

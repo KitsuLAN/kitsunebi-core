@@ -145,6 +145,15 @@ kn_result kn_session_from_directory(const kn_client *, const kn_blob *, const kn
     uint64_t disk_bytes, uint64_t tree_bytes, const char *path, size_t max_files,
     uint64_t read_bytes, kn_session **out);
 
+/* KRS1. scan_bytes limits the initial local prefix. Subsequent reads verify
+   candidates against the pinned target and are separate from that scan. */
+typedef struct { uint64_t disk_bytes, tree_bytes, scan_bytes, index_bytes; } kn_shift_options;
+typedef struct {
+    uint64_t scanned_bytes, candidate_bytes, shifted_bytes, metadata_bytes, requests, index_bytes;
+} kn_shift_report;
+kn_result kn_session_from_shifted(const kn_client *, const kn_blob *, const kn_access *,
+    const char *path, const kn_shift_options *, kn_progress, void *, kn_shift_report *, kn_session **);
+
 typedef struct kn_profile kn_profile;
 typedef struct {
     kn_hash root;

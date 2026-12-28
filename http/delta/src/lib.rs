@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Offline update formats, shared by the SDK and the node worker.
 pub mod delta;
+pub mod rolling;
 pub mod scan;
 pub mod update;
 #[derive(Debug, thiserror::Error)]

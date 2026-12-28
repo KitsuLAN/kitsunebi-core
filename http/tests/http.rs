@@ -2406,3 +2406,102 @@ mod startup {
         assert_eq!(log.join().unwrap().len(), 7);
     }
 }
+
+mod shifted {
+    use super::*;
+    use kitsunebi_http::ShiftOptions;
+    fn options() -> ShiftOptions {
+        ShiftOptions {
+            disk_bytes: 0,
+            tree_bytes: 4096,
+            scan_bytes: 2 * G as u64,
+            index_bytes: 1024,
+        }
+    }
+    #[test]
+    fn old_node_uses_aligned_data_but_never_downgrades_denial() {
+        let data = &sample_bytes()[..2 * G];
+        let (base, log) = server(vec![(403, vec![]), (404, vec![]), (200, outboard(data))]);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("source");
+        fs::write(&path, data).unwrap();
+        let client = Client::new(&base).unwrap();
+        let b = client
+            .blob(
+                *blake3::hash(data).as_bytes(),
+                data.len() as u64,
+                Access::Public,
+            )
+            .unwrap();
+        let mut opts = options();
+        opts.index_bytes = 75;
+        assert!(matches!(
+            b.session_from_shifted(&path, opts, |_, _| true),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            b.session_from_shifted(&path, options(), |_, _| false),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            b.session_from_shifted(&path, options(), |_, _| true),
+            Err(Error::Status(403))
+        ));
+        let (s, r) = b
+            .session_from_shifted(&path, options(), |_, _| true)
+            .unwrap();
+        assert_eq!((r.requests, r.scanned_bytes, r.index_bytes), (1, 0, 0));
+        assert_eq!(s.read(0..3, None).unwrap(), data[..3]);
+        assert_eq!(s.stats().data_bytes, 0);
+        let req = log.join().unwrap();
+        assert!(req[0].contains("/rolling"));
+        assert!(req[2].contains("/outboard"));
+    }
+    #[test]
+    fn valid_index_proof_does_not_authorize_wrong_target_bytes() {
+        let data = &sample_bytes()[..2 * G];
+        let wrong = vec![7u8; 2 * G];
+        let mut index = Vec::new();
+        kitsunebi_delta::rolling::build(
+            (*blake3::hash(&wrong).as_bytes(), wrong.len() as u64),
+            &wrong[..],
+            &mut index,
+        )
+        .unwrap();
+        let root = blake3::hash(data);
+        index[4..36].copy_from_slice(root.as_bytes());
+        let target = serde_json::json!({"blake3":root.to_hex().to_string(),"size":data.len()});
+        let catalog=serde_json::json!({"format":"kitsunebi-update/1","from":target,"to":target,
+            "artifacts":{"rolling":{"blake3":blake3::hash(&index).to_hex().to_string(),"size":index.len()}}}).to_string().into_bytes();
+        let valid = answer(&index, 0, index.len());
+        let mut bad = valid.clone();
+        bad[9] ^= 1;
+        let (base, log) = server(vec![
+            (200, catalog.clone()),
+            (200, bad),
+            (200, catalog),
+            (200, valid),
+            (200, outboard(data)),
+            (200, answer(data, 0, G)),
+        ]);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wrong");
+        fs::write(&path, &wrong).unwrap();
+        let client = Client::new(&base).unwrap();
+        let b = client
+            .blob(*root.as_bytes(), data.len() as u64, Access::Public)
+            .unwrap();
+        assert!(matches!(
+            b.session_from_shifted(&path, options(), |_, _| true),
+            Err(Error::Integrity)
+        ));
+        let (s, r) = b
+            .session_from_shifted(&path, options(), |_, _| true)
+            .unwrap();
+        assert_eq!(r.candidate_bytes, data.len() as u64);
+        assert_eq!(s.read(0..3, None).unwrap(), data[..3]);
+        assert_eq!(s.reuse_stats().accepted_bytes, 0);
+        assert_eq!(s.reuse_stats().rejected_bytes, G as u64);
+        assert_eq!(log.join().unwrap().len(), 6);
+    }
+}

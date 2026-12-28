@@ -38,6 +38,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("expected mode and two object identities".into());
     }
     let (a, b) = (id(2)?, id(4)?);
+    if args[1] == "rolling" {
+        kitsunebi_delta::rolling::build(
+            b,
+            BufReader::new(File::open("b")?),
+            io::BufWriter::new(File::create_new("krs1")?),
+        )?;
+        return Ok(());
+    }
     if args[1] == "bootstrap" || args[1] == "range" {
         let old = || File::open("a");
         let new = || File::open("b");

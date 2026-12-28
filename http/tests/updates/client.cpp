@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "kitsunebi.hpp"
 #include <cassert>
+#include <chrono>
 #include <fstream>
 #include <filesystem>
 #include <iostream>
@@ -172,11 +173,49 @@ static void adaptive(const char *url, const kn_blob& object, const kn_blob& a,
              <<" delta "<<update.estimate().transfer_bytes<<"\n";
 }
 
+static void shifted(const char* url,const kn_blob& b,const std::string& dir){
+    constexpr uint64_t mib=1<<20;
+    kitsunebi::Client client(url,dir+"/shift-cache");
+    kn_shift_options opts{4*mib,mib,4*mib,mib};
+    kn_shift_report r{};
+    auto path=dir+"/source";
+    auto begin=std::chrono::steady_clock::now();
+    auto session=client.session_from_shifted(b,path,opts,r);
+    auto us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+    assert(r.candidate_bytes==b.size && r.shifted_bytes==b.size);
+    assert(r.index_bytes==2108 && r.scanned_bytes==b.size+160 && r.requests==2);
+    kn_install_options policy{4*mib,4*mib,64*mib,mib,10*mib,0,500*mib};
+    kitsunebi::Client clean_client(url,dir+"/clean-cache");
+    kn_shift_report clean_report{};
+    auto clean=clean_client.session_from_shifted(b,path,opts,clean_report);
+    auto clean_plan=clean.plan_install(policy);
+    assert(clean_plan.estimate().local_bytes==b.size && !clean_plan.estimate().transfer_bytes);
+    clean_plan.execute(clean,dir+"/clean");
+    assert(!clean.stats().data_bytes && clean.reuse_stats().moved_bytes==b.size);
+    std::cout<<"KRS1 clean metadata "<<clean_report.metadata_bytes+clean_plan.estimate().metadata_bytes<<"\n";
+    // The local file can change after discovery. Only the damaged group must come from B.
+    {
+        std::fstream f(path,std::ios::in|std::ios::out|std::ios::binary);
+        f.seekg(mib+160);
+        char c=0;
+        f.get(c); f.seekp(mib+160); f.put(c^1);
+        assert(f);
+    }
+    auto plan=session.plan_install(policy);
+    auto e=plan.estimate();
+    assert(e.local_bytes==b.size-16384 && session.stats().data_bytes==0);
+    plan.execute(session,dir+"/shifted");
+    assert(session.stats().data_bytes==16384 && session.reuse_stats().moved_bytes==b.size-16384);
+    std::cout<<"KRS1 scan_us "<<us<<" read "<<r.scanned_bytes<<" discovery "<<r.metadata_bytes
+             <<" proof "<<e.metadata_bytes<<" local "<<e.local_bytes<<" transfer "<<e.transfer_bytes<<"\n";
+}
+
 int main(int argc, char** argv) {
-    assert(argc==9);
+    assert(argc==9 || argc==10);
     kitsunebi::Client client(argv[1]);
     const auto a=blob(argv[2],argv[4]), b=blob(argv[3],argv[4]);
     const std::string dir=argv[5];
+    if(argc==10) shifted(argv[1],blob(argv[9],"2097883"),dir);
     selective(argv[1],blob(argv[7],argv[8]),dir);
     adaptive(argv[1],blob(argv[7],argv[8]),a,b,dir);
     auto cat=client.updates(a,b);

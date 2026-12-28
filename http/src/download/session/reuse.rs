@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
+mod shift;
 use kitsunebi_core::size;
+pub use shift::{ShiftOptions, ShiftReport};
 
 /// Source and destination always share the client's cache and access context.
 #[derive(Clone, Copy)]
@@ -46,6 +48,7 @@ pub enum Seed<'a> {
 }
 
 enum Origin {
+    Shifted(Vec<u64>),
     Cache {
         spec: LocalSource,
         path: String,
@@ -252,13 +255,21 @@ impl Source {
             Origin::Cache { path, spec, .. } => {
                 session.check_proof(path, spec.root, spec.size, token)
             }
-            Origin::File { .. } => Ok(()),
+            Origin::File { .. } | Origin::Shifted(_) => Ok(()),
         }
     }
 
     // At most 1 + 2 * radius probes. Wrap only the full groups, never the tail.
     fn offsets(&self, at: u64, n: u64) -> impl Iterator<Item = u64> {
         let (size, radius, first) = match &self.origin {
+            Origin::Shifted(offsets) => (
+                0,
+                0,
+                offsets
+                    .get((at / G) as usize)
+                    .copied()
+                    .filter(|&p| p != kitsunebi_delta::rolling::NONE),
+            ),
             Origin::Cache { spec, .. } => (spec.size, spec.radius, Some(at)),
             Origin::File {
                 source,
