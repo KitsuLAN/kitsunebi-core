@@ -66,6 +66,23 @@ typedef struct {
 } kn_session_report;
 kn_result kn_session_new(const kn_client *, const kn_blob *, const kn_access *,
                          uint64_t disk_bytes, kn_session **out);
+/* Public, offline. Root and size must be pinned independently. Raw outboard
+   contains post-order pairs only. NULL outboard path allowed for <=16 KiB.
+   For both constructors use NULL,0 to disable the local verified cache. */
+enum { KN_SOURCE_DATA=0, KN_SOURCE_OUTBOARD=1 };
+/* ctx and read remain borrowed until kn_session_free. Must be thread-safe.
+   Write up to capacity bytes, return count (short reads allowed), 0 EOF,
+   -1 I/O, -2 cancel. Do not retain dst, reenter the session, throw or longjmp. */
+typedef int64_t (*kn_source_read)(void *ctx, uint32_t part, uint64_t offset,
+                                  uint8_t *dst, size_t capacity);
+kn_result kn_session_from_files(const kn_blob *, const char *data, const char *outboard,
+                                const char *cache, uint64_t disk_bytes, kn_session **out);
+kn_result kn_session_from_reader(const kn_blob *, kn_source_read read, void *ctx,
+                                 const char *cache, uint64_t disk_bytes, kn_session **out);
+
+/* Cooperative, external sessions only. Zero timeout disables the per-range deadline. */
+kn_result kn_session_cancel_source(const kn_session *);
+kn_result kn_session_set_source_timeout(const kn_session *, uint32_t ms);
 enum { KN_VERIFIED=0, KN_MISMATCH=1, KN_MISSING=2, KN_UNREADABLE=3, KN_UNCHECKED=4 };
 typedef struct { uint64_t offset, len; uint32_t status; } kn_extent;
 typedef struct { kn_hash snapshot; uint64_t tree_bytes, read_bytes, buffer_bytes; } kn_scan_options;
@@ -125,6 +142,11 @@ typedef struct {
 } kn_queue_balance_report;
 kn_result kn_queue_set_balance(const kn_queue *, uint64_t interactive_rate, uint32_t hold_ms, uint32_t ramp_ms);
 kn_result kn_queue_balance_stats(const kn_queue *, kn_queue_balance_report *);
+/* Optional public performance hints. Restore before use. Zero mask means cold start. */
+enum { KN_TUNING_SOURCES=1, KN_TUNING_RANGE=2, KN_TUNING_QUEUE=4 };
+kn_result kn_queue_save_tuning(const kn_queue *, const kn_session *, const char *directory, uint32_t *mask);
+kn_result kn_queue_restore_tuning(const kn_queue *, const kn_session *, const char *directory,
+                                  uint32_t ttl_seconds, uint32_t *mask);
 void kn_queue_free(kn_queue *);
 /* 0 unpause, 1 pause, 2 freeze writes and drain, 3 resume new generation, 4 cancel */
 kn_result kn_queue_control(const kn_queue *, uint32_t op, uint64_t generation);
@@ -223,6 +245,13 @@ kn_result kn_session_read(const kn_session *, const char *passport, uint64_t off
                           uint8_t *dst, size_t len);
 kn_result kn_session_download(const kn_session *, const char *passport, const char *destination,
                               kn_progress progress, void *context);
+/* Session verified GET sizing. Whole 16 KiB groups up to 1 MiB, (0,0) disables. */
+typedef struct {
+    uint64_t limit_bytes, ahead_limit_bytes, latency_us, bytes_per_second;
+    uint64_t samples, increases, decreases, waste_cuts;
+} kn_range_report;
+kn_result kn_session_set_adaptive_ranges(const kn_session *, uint64_t maximum, uint32_t target_ms);
+kn_result kn_session_range_stats(const kn_session *, kn_range_report *);
 /* Optional sequential read-ahead. Use (0,0) to disable. The budget counts
    speculative payload requested, including failed requests. Run one step
    on an application worker. A zero result means no work was performed. */

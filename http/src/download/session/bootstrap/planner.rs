@@ -193,6 +193,7 @@ impl Session {
         // Re-check private access at execution even for hits.
         let auth = after.2 - before.2;
         let mut stream = transfer(options.tree_bytes);
+        stream.unavailable = matches!(self.backend, Backend::External(_));
         let mut batch_support = None;
         let mut direct = (0, 0);
         let mut mixed = (0, 0);
@@ -207,12 +208,16 @@ impl Session {
             if step.runs.is_empty() {
                 continue;
             }
-            if step.runs.len() > 1 && options.latency_us > 0 && !prefer_bytes {
-                let mut supported = self.client.ranges_supported.lock().unwrap();
+            if matches!(self.backend, Backend::Http(_))
+                && step.runs.len() > 1
+                && options.latency_us > 0
+                && !prefer_bytes
+            {
+                let mut supported = self.http()?.ranges_supported.lock().unwrap();
                 if !*supported && batch_support.is_none() {
                     e.planning_requests += 1;
                     range_requests += 1;
-                    *supported = match self.client.get("features/ranges", None, None, 32) {
+                    *supported = match self.http()?.get("features/ranges", None, None, 32) {
                         Ok(data) => {
                             e.metadata_bytes += data.len() as u64;
                             data == b"KNR1"
@@ -465,7 +470,7 @@ impl Session {
             blake3::Hash::from(old.0)
         );
         e.planning_requests += 1;
-        let raw = match self.client.get(&base, token, None, 4096) {
+        let raw = match self.http()?.get(&base, token, None, 4096) {
             Err(Error::Status(404 | 405 | 501)) => return Ok(None),
             r => r?,
         };
@@ -507,7 +512,7 @@ impl Session {
                 && price < o.time(e.transfer_bytes, e.transfer_requests, *decoded)
             {
                 let route = format!("{base}/knm1/{}/verified", blake3::Hash::from(map.0));
-                let raw = self.client.get(&route, token, None, wire)?;
+                let raw = self.http()?.get(&route, token, None, wire)?;
                 let data =
                     tree::decode(map.0, map.1, 0, map.1, &raw).map_err(|_| Error::Integrity)?;
                 let update = self.decode_update(&data, old)?;
@@ -593,7 +598,7 @@ impl InstallPlan {
                             return Err(Error::Cancelled);
                         }
                         let end = (at + BLOCK).min(patch.1);
-                        let raw = s.client.get(
+                        let raw = s.http()?.get(
                             route,
                             token,
                             Some(&format!("bytes={at}-{}", end - 1)),

@@ -29,7 +29,7 @@ unsafe extern "C" fn kn_session_free(p: *mut Session) {
     }
 }
 
-unsafe fn token<'a>(p: *const c_char) -> Result<Option<&'a str>, Error> {
+pub(super) unsafe fn token<'a>(p: *const c_char) -> Result<Option<&'a str>, Error> {
     if p.is_null() {
         Ok(None)
     } else {
@@ -331,6 +331,24 @@ unsafe extern "C" fn kn_stage_variant(
     })
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn kn_session_set_adaptive_ranges(
+    s: Option<&Session>,
+    maximum: u64,
+    target_ms: u32,
+) -> Status {
+    run(|| {
+        s.ok_or(Error::Invalid)?
+            .set_adaptive_ranges(maximum, target_ms)
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_session_range_stats(
+    s: Option<&Session>,
+    out: Out<'_, kitsunebi_http::RangeStats>,
+) -> Status {
+    output(out, || Ok(s.ok_or(Error::Invalid)?.range_stats()))
+}
 #[unsafe(no_mangle)]
 extern "C" fn kn_session_set_readahead(s: Option<&Session>, window: u64, budget: u64) -> Status {
     run(|| s.ok_or(Error::Invalid)?.set_readahead(window, budget))

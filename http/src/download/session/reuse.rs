@@ -394,7 +394,7 @@ impl Session {
         token: Option<&str>,
     ) -> Result<()> {
         let base = path.strip_suffix("/verified").ok_or(Error::Invalid)?;
-        let proof = self.client.get(
+        let proof = self.http()?.get(
             &format!("{base}/size-proof"),
             token,
             None,

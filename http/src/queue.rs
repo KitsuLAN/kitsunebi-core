@@ -152,6 +152,21 @@ impl InstallQueue {
         let s = self.state.lock().unwrap();
         s.pacer.stats(self.rate, s.urgent, Instant::now())
     }
+    pub(crate) fn seed_limit(&self, limit: u64) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let minimum = s.window.stats.minimum;
+        if minimum == 0
+            || limit == 0
+            || s.next != 0
+            || s.active != 0
+            || s.stats.calls[2] != 0
+            || s.cancelled
+        {
+            return false;
+        }
+        s.window.stats.limit = limit.clamp(minimum, self.parallel);
+        true
+    }
     pub fn adaptive_stats(&self) -> AdaptiveStats {
         self.state.lock().unwrap().window.stats
     }

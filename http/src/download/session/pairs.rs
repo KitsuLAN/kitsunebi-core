@@ -52,6 +52,9 @@ impl Session {
         token: Option<&str>,
         cost: &mut MetadataCost,
     ) -> Result<Option<Arc<Pairs>>> {
+        if matches!(self.backend, Backend::External(_)) {
+            return Ok(None);
+        }
         let mut cache = self.pairs.lock().unwrap();
         let limit = (opts.tree_bytes / 64).min(MAX_PAIRS as u64) as usize;
         let mut wanted = BTreeSet::new();
@@ -112,10 +115,10 @@ impl Session {
         }
         cost.method = 2;
         {
-            let mut supported = self.client.pairs_supported.lock().unwrap();
+            let mut supported = self.http()?.pairs_supported.lock().unwrap();
             if !*supported {
                 cost.requests += 1;
-                match self.client.get("features/pairs", None, None, 32) {
+                match self.http()?.get("features/pairs", None, None, 32) {
                     Ok(bytes) => {
                         cost.response_bytes += bytes.len() as u64;
                         if bytes != b"KNP1" {
@@ -135,9 +138,9 @@ impl Session {
         let mut fresh = Pairs::new();
         for batch in missing.chunks(BATCH) {
             let mut req = self
-                .client
+                .http()?
                 .agent
-                .post(format!("{}/v1/{base}/pairs", self.client.base))
+                .post(format!("{}/v1/{base}/pairs", self.http()?.base))
                 .header("Content-Type", "application/octet-stream");
             if let Some(t) = token {
                 req = req.header("Authorization", crate::bearer(t)?);
@@ -154,7 +157,7 @@ impl Session {
             let status = res.status().as_u16();
             if status != 200 {
                 if matches!(status, 404 | 405 | 501) {
-                    *self.client.pairs_supported.lock().unwrap() = false;
+                    *self.http()?.pairs_supported.lock().unwrap() = false;
                 }
                 return Err(Error::Status(status));
             }

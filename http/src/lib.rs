@@ -8,6 +8,7 @@ use ureq::{Agent, http::Uri};
 mod batch;
 mod download;
 mod parallel;
+pub mod source;
 mod sources;
 pub use parallel::{ParallelReport, SourceReport};
 pub use sources::MirrorStats;
@@ -17,9 +18,9 @@ mod snapshots;
 pub use batch::{BatchError, BatchItem, BatchResult};
 pub use download::{
     Access, Blob, BootstrapReport, DownloadBlock, ImportReport, IndexOptions, IndexReport,
-    InstallEstimate, InstallOptions, InstallPlan, LocalIndex, LocalSource, ReadaheadStats,
-    ReuseReport, Seed, Session, SessionStats, ShiftOptions, ShiftReport, StartupProfile,
-    StartupRange,
+    InstallEstimate, InstallOptions, InstallPlan, LocalIndex, LocalSource, RangeStats,
+    ReadaheadStats, ReuseReport, Seed, Session, SessionStats, ShiftOptions, ShiftReport,
+    StartupProfile, StartupRange,
 };
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 

@@ -132,12 +132,14 @@ impl Session {
             }
             transfer.report.fallback_bytes += total;
         }
-        let mut supported = if let Some(supported) = planned {
+        let mut supported = if matches!(self.backend, Backend::External(_)) {
+            false
+        } else if let Some(supported) = planned {
             supported
         } else {
-            let mut cached = self.client.ranges_supported.lock().unwrap();
+            let mut cached = self.http()?.ranges_supported.lock().unwrap();
             if !*cached {
-                *cached = match self.client.get("features/ranges", None, None, 32) {
+                *cached = match self.http()?.get("features/ranges", None, None, 32) {
                     Ok(bytes) => bytes == b"KNR1",
                     Err(Error::Status(404 | 405 | 501)) => false,
                     Err(e) => return Err(e),
@@ -150,9 +152,9 @@ impl Session {
             if supported {
                 let base = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
                 let mut req = self
-                    .client
+                    .http()?
                     .agent
-                    .post(format!("{}/v1/{base}/ranges", self.client.base))
+                    .post(format!("{}/v1/{base}/ranges", self.http()?.base))
                     .header("Content-Type", "application/octet-stream");
                 if let Some(t) = token {
                     req = req.header("Authorization", crate::bearer(t)?);
@@ -165,7 +167,7 @@ impl Session {
                 }
                 let mut response = req.send(body.as_slice()).map_err(|_| Error::Transport)?;
                 if matches!(response.status().as_u16(), 404 | 405 | 501) {
-                    *self.client.ranges_supported.lock().unwrap() = false;
+                    *self.http()?.ranges_supported.lock().unwrap() = false;
                     if planned.is_some() {
                         return Err(Error::Stale);
                     }
@@ -194,7 +196,7 @@ impl Session {
                             return Err(Error::Integrity);
                         }
                         let mut cursor = a;
-                        self.receive(reader.by_ref().take(len), &mut cursor, b, &mut file)?;
+                        self.receive(reader.by_ref().take(len), &mut cursor, b, &mut file, None)?;
                         done += b - a;
                         if !progress(done, total) {
                             return Err(Error::Cancelled);
@@ -207,7 +209,20 @@ impl Session {
             }
             if !supported {
                 for &(a, b) in batch {
-                    self.fetch_range(a..b, token, false, false, &mut file)?;
+                    // A pinned plan already accounts for the proof cost of each run.
+                    let mut at = a;
+                    while at < b {
+                        let end = {
+                            let s = self.state.lock().unwrap();
+                            if planned.is_some() || !s.sizing.enabled() {
+                                b
+                            } else {
+                                b.min(at + s.sizing.limit())
+                            }
+                        };
+                        self.fetch_range(at..end, token, false, false, &mut file)?;
+                        at = end;
+                    }
                     done += b - a;
                     if !progress(done, total) {
                         return Err(Error::Cancelled);

@@ -52,6 +52,30 @@ impl Session {
         if len > budget || len > isize::MAX as u64 {
             return Err(Error::Limit);
         }
+        if let Backend::External(source) = &self.backend {
+            if let Some(tree) = self.outboard.lock().unwrap().clone() {
+                return Ok(tree);
+            }
+            let mut pairs = Vec::new();
+            pairs
+                .try_reserve_exact(len as usize)
+                .map_err(|_| Error::Limit)?;
+            pairs.resize(len as usize, 0);
+            let start = Instant::now();
+            if len > 0 {
+                let control = self.control();
+                source.outboard(&mut pairs, &control)?;
+                control.check()?;
+            }
+            report.fetch_ns = start.elapsed().as_nanos() as u64;
+            report.outboard_bytes = len;
+            let start = Instant::now();
+            let tree =
+                Arc::new(tree::Outboard::new(self.root, self.size, pairs).ok_or(Error::Integrity)?);
+            report.verify_ns = start.elapsed().as_nanos() as u64;
+            *self.outboard.lock().unwrap() = Some(tree.clone());
+            return Ok(tree);
+        }
         let base = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
         let mut slot = self.outboard.lock().unwrap();
         if let Some(tree) = slot.as_ref() {
@@ -68,9 +92,9 @@ impl Session {
                 c.requests += 1;
             }
             let start = Instant::now();
-            let mut response = self
-                .client
-                .open_get(&format!("{base}/outboard"), passport, None)?;
+            let mut response =
+                self.http()?
+                    .open_get(&format!("{base}/outboard"), passport, None)?;
             pairs
                 .try_reserve_exact(len as usize)
                 .map_err(|_| Error::Limit)?;

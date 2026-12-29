@@ -237,9 +237,42 @@ public:
     class Session {
         friend class InstallQueue;
         friend class Client;
+    public:
+        using SourceReader = std::function<int64_t(uint32_t,uint64_t,uint8_t*,size_t)>;
+    private:
+        std::unique_ptr<SourceReader> reader_;
+        static int64_t invoke_source(void* ctx,uint32_t part,uint64_t offset,
+                                     uint8_t* dst,size_t capacity) noexcept {
+            try { return (*static_cast<SourceReader*>(ctx))(part,offset,dst,capacity); }
+            catch (...) { return -1; }
+        }
         std::unique_ptr<kn_session, decltype(&kn_session_free)> handle_;
         explicit Session(kn_session* raw) : handle_(raw, kn_session_free) {}
     public:
+        void cancel_source() const { detail::check(kn_session_cancel_source(handle_.get())); }
+        void set_source_timeout(uint32_t ms) const {
+            detail::check(kn_session_set_source_timeout(handle_.get(),ms));
+        }
+        static Session from_files(const kn_blob& blob,const std::string& data,
+                                  const std::string& outboard={},const std::string& cache={},
+                                  uint64_t disk_bytes=0) {
+            kn_session* raw=nullptr;
+            detail::check(kn_session_from_files(&blob,detail::text(data),
+                outboard.empty()?nullptr:detail::text(outboard),
+                cache.empty()?nullptr:detail::text(cache),disk_bytes,&raw));
+            return Session(raw);
+        }
+        static Session from_reader(const kn_blob& blob,SourceReader read,
+                                   const std::string& cache={},uint64_t disk_bytes=0) {
+            if (!read) throw Error({KN_INVALID,0,0});
+            auto reader=std::make_unique<SourceReader>(std::move(read));
+            kn_session* raw=nullptr;
+            detail::check(kn_session_from_reader(&blob,invoke_source,reader.get(),
+                cache.empty()?nullptr:detail::text(cache),disk_bytes,&raw));
+            Session result(raw);
+            result.reader_=std::move(reader);
+            return result;
+        }
         std::vector<uint8_t> read(uint64_t offset, size_t length,
                                   const std::string& passport = {}) const {
             if (length > KN_MAX_READ) throw Error({KN_INVALID, 0, 0});
@@ -368,6 +401,14 @@ public:
             return report;
         }
 
+        void set_adaptive_ranges(uint64_t maximum, uint32_t target_ms) const {
+            detail::check(kn_session_set_adaptive_ranges(handle_.get(),maximum,target_ms));
+        }
+        kn_range_report range_stats() const {
+            kn_range_report report{};
+            detail::check(kn_session_range_stats(handle_.get(),&report));
+            return report;
+        }
         void set_readahead(uint64_t max_window, uint64_t budget) const {
             detail::check(kn_session_set_readahead(handle_.get(),max_window,budget));
         }
@@ -795,6 +836,16 @@ public:
         kn_queue* raw=nullptr;
         detail::check(kn_queue_new_adaptive(parallel,bytes,rate,minimum,&raw));
         q_.reset(raw);
+    }
+    uint32_t save_tuning(const Client::Session& s, const std::string& directory) const {
+        uint32_t mask=0;
+        detail::check(kn_queue_save_tuning(q_.get(),s.handle_.get(),detail::text(directory),&mask));
+        return mask;
+    }
+    uint32_t restore_tuning(const Client::Session& s, const std::string& directory, uint32_t ttl_seconds) const {
+        uint32_t mask=0;
+        detail::check(kn_queue_restore_tuning(q_.get(),s.handle_.get(),detail::text(directory),ttl_seconds,&mask));
+        return mask;
     }
     void set_balance(uint64_t interactive_rate,uint32_t hold_ms,uint32_t ramp_ms) const {
         detail::check(kn_queue_set_balance(q_.get(),interactive_rate,hold_ms,ramp_ms));

@@ -128,9 +128,9 @@ impl Session {
     pub(super) fn check_download_access(&self, passport: Option<&str>) -> Result<()> {
         let path = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
         let response = self
-            .client
+            .http()?
             .agent
-            .head(format!("{}/v1/{path}", self.client.base))
+            .head(format!("{}/v1/{path}", self.http()?.base))
             .header(
                 "Authorization",
                 crate::bearer(passport.ok_or(Error::Invalid)?)?,

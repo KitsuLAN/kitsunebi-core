@@ -97,7 +97,7 @@ impl Part {
         if !missing.is_empty() {
             let header = format!("bytes={}-{}", missing.start, missing.end - 1);
             let len = record_len(self.size, missing.start, missing.end) as u64;
-            let body = s.client.get(&self.path, token, Some(&header), len)?;
+            let body = s.http()?.get(&self.path, token, Some(&header), len)?;
             *wire += body.len() as u64;
             s.state.lock().unwrap().stats.response_bytes += body.len() as u64;
             bytes.extend(
@@ -133,7 +133,7 @@ impl Transfer {
         let prefix = s.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
         let base = format!("{prefix}/updates/{}", blake3::Hash::from(s.root));
         let raw = s
-            .client
+            .http()?
             .get(&format!("{base}/bootstrap-index"), token, None, 4096)?;
         self.report.catalog_bytes += raw.len() as u64;
         s.state.lock().unwrap().stats.response_bytes += raw.len() as u64;
@@ -170,7 +170,7 @@ impl Transfer {
         offset: u64,
         token: Option<&str>,
     ) -> Result<Option<Range<u64>>> {
-        if self.unavailable {
+        if self.unavailable || matches!(s.backend, Backend::External(_)) {
             return Ok(None);
         }
         if self.parts.is_none() {

@@ -49,9 +49,9 @@ impl Ahead {
     pub(super) fn needs_proof(&self, at: u64) -> bool {
         self.fetching || self.pending.contains_key(&at)
     }
-    pub(super) fn observe(&mut self, r: &Range<u64>, paused: bool) {
+    pub(super) fn observe(&mut self, r: &Range<u64>, paused: bool) -> u64 {
         if !self.enabled() {
-            return;
+            return 0;
         }
         let mut used = 0;
         for at in (r.start / G * G..r.end).step_by(G as usize) {
@@ -61,7 +61,7 @@ impl Ahead {
         }
         self.stats.used_bytes += used;
         if paused {
-            return;
+            return used;
         }
         let contiguous = self.streak > 0 && self.last == r.start;
         if !contiguous {
@@ -83,6 +83,7 @@ impl Ahead {
                 *w = (*w * 2).min(self.cap);
             }
         }
+        used
     }
     pub(super) fn verified(&mut self, at: u64, n: u64) {
         if self.fetching {
@@ -90,13 +91,15 @@ impl Ahead {
             self.pending.insert(at, n);
         }
     }
-    pub(super) fn evicted(&mut self, at: u64) {
+    pub(super) fn evicted(&mut self, at: u64) -> u64 {
         if let Some(n) = self.pending.remove(&at) {
             self.stats.evicted_bytes += n;
+            return n;
         }
+        0
     }
-    fn next(&self, size: u64, cap: u64) -> Option<Range<u64>> {
-        let window = self.stats.window_bytes;
+    fn next(&self, size: u64, cap: u64, ceiling: u64) -> Option<Range<u64>> {
+        let window = self.stats.window_bytes.min(ceiling);
         if window == 0 {
             return None;
         }
@@ -145,7 +148,9 @@ impl Session {
         if s.busy || s.paused || s.stats.active_reads != 0 {
             return 0;
         }
-        s.ahead.next(self.size, cap).map_or(0, |r| r.end - r.start)
+        s.ahead
+            .next(self.size, cap, s.sizing.ahead_limit())
+            .map_or(0, |r| r.end - r.start)
     }
     pub(crate) fn drive_ahead(
         &self,
@@ -165,7 +170,7 @@ impl Session {
                 return Ok(0);
             }
             if !s.busy && !s.paused && s.stats.active_reads == 0 {
-                if let Some(r) = s.ahead.next(self.size, cap) {
+                if let Some(r) = s.ahead.next(self.size, cap, s.sizing.ahead_limit()) {
                     break r;
                 }
             }

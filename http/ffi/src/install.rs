@@ -101,6 +101,34 @@ unsafe extern "C" fn kn_prefetch_ranges(
 }
 use kitsunebi_http::queue::{AdaptiveStats, BalanceStats, InstallQueue, Job, QueueStats};
 #[unsafe(no_mangle)]
+unsafe extern "C" fn kn_queue_save_tuning(
+    q: Option<&InstallQueue>,
+    s: Option<&Session>,
+    dir: *const c_char,
+    out: Out<'_, u32>,
+) -> Status {
+    output(out, || {
+        s.ok_or(Error::Invalid)?
+            .save_tuning(q.ok_or(Error::Invalid)?, Path::new(unsafe { string(dir)? }))
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_queue_restore_tuning(
+    q: Option<&InstallQueue>,
+    s: Option<&Session>,
+    dir: *const c_char,
+    ttl: u32,
+    out: Out<'_, u32>,
+) -> Status {
+    output(out, || {
+        s.ok_or(Error::Invalid)?.restore_tuning(
+            q.ok_or(Error::Invalid)?,
+            Path::new(unsafe { string(dir)? }),
+            ttl,
+        )
+    })
+}
+#[unsafe(no_mangle)]
 extern "C" fn kn_queue_set_balance(
     q: Option<&InstallQueue>,
     rate: u64,

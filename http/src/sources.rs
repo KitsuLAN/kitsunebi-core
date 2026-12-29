@@ -38,7 +38,7 @@ impl Node {
     fn cost(&self, bytes: u64, now: Instant) -> u64 {
         let s = self.stats;
         if s.active == 0
-            && (s.successes == 0
+            && (s.bytes_per_second == 0
                 || self
                     .last
                     .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(30)))
@@ -172,13 +172,33 @@ impl<R: Read> Read for TrackedBody<R> {
 }
 
 impl Pool {
+    pub(crate) fn endpoints(&self) -> impl Iterator<Item = &str> {
+        self.clients.iter().map(|c| c.base.as_str())
+    }
+    pub(crate) fn seed_sources(&self, hints: &[(u64, u64)]) -> bool {
+        let mut nodes = self.nodes.lock().unwrap();
+        if nodes.len() != hints.len() || nodes.iter().any(|n| n.stats.requests != 0) {
+            return false;
+        }
+        let mut applied = false;
+        for (node, &(latency, rate)) in nodes.iter_mut().zip(hints) {
+            if rate != 0 {
+                node.stats.header_us = latency;
+                node.stats.bytes_per_second = rate;
+                node.last = Some(Instant::now());
+                applied = true;
+            }
+        }
+        applied
+    }
+
     pub(crate) fn fetch(
         &self,
         path: &str,
         range: Range<u64>,
         once: bool,
         recovery: Option<Recovery>,
-        mut receive: impl FnMut(&mut dyn Read, &mut u64) -> Result<()>,
+        mut receive: impl FnMut(&mut dyn Read, &mut u64, Instant) -> Result<()>,
     ) -> Result<()> {
         let mut cursor = range.start;
         let mut excluded = 0u8;
@@ -251,7 +271,7 @@ impl Pool {
                     inner: r.body_mut().as_reader(),
                     eof: false,
                 };
-                match receive(&mut body, &mut cursor) {
+                match receive(&mut body, &mut cursor, start) {
                     // A clean but premature EOF is distinct from a failed Bao proof.
                     Err(Error::Integrity) if recovery.is_some() && body.eof => {
                         Err(Error::Transport)

@@ -43,6 +43,16 @@ pub struct Blob<'a> {
     cache_key: blake3::Hasher,
 }
 
+// Preserve the original HTTP disk identity for all pinned public sources.
+// Private access appends its own origin and authorization scope below.
+fn public_cache_key(root: [u8; 32], size: u64) -> blake3::Hasher {
+    let mut key = blake3::Hasher::new();
+    key.update(b"kitsunebi-http/1")
+        .update(&root)
+        .update(&size.to_le_bytes());
+    key
+}
+
 impl Client {
     pub fn file(&self, file: &File) -> Result<Blob<'_>> {
         self.blob(file.blake3, file.size, Access::Public)
@@ -54,10 +64,7 @@ impl Client {
             return Err(Error::Invalid);
         }
         let hex = blake3::Hash::from(root);
-        let mut key = blake3::Hasher::new();
-        key.update(b"kitsunebi-http/1")
-            .update(&root)
-            .update(&size.to_le_bytes());
+        let mut key = public_cache_key(root, size);
         let (path, token) = match access {
             Access::Public => (format!("public/{hex}/verified"), None),
             Access::Private {
@@ -336,8 +343,8 @@ mod session;
 pub use session::scan;
 pub use session::{
     BootstrapReport, ImportReport, IndexOptions, IndexReport, InstallEstimate, InstallOptions,
-    InstallPlan, LocalIndex, LocalSource, ReadaheadStats, ReuseReport, Seed, Session, SessionStats,
-    ShiftOptions, ShiftReport, StartupProfile, StartupRange,
+    InstallPlan, LocalIndex, LocalSource, RangeStats, ReadaheadStats, ReuseReport, Seed, Session,
+    SessionStats, ShiftOptions, ShiftReport, StartupProfile, StartupRange,
 };
 
 mod catalog;

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::queue::Sample;
+use crate::source::{Checked, Control, FileSource, HttpSource, RangeRequest, RangeSource};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 mod ahead;
+mod sizing;
+mod tuning;
 pub use ahead::ReadaheadStats;
+pub use sizing::RangeStats;
 mod bootstrap;
 pub use bootstrap::{
     BootstrapReport,
@@ -48,9 +53,15 @@ pub struct SessionStats {
     pub active_reads: u64,
 }
 
+enum Backend {
+    Http(Client),
+    External(Arc<dyn RangeSource>),
+}
 pub struct Session {
     identity: Arc<()>,
-    client: Client,
+    backend: Backend,
+    epoch: Arc<AtomicU64>,
+    timeout_ms: AtomicU32,
     root: [u8; 32],
     size: u64,
     path: String,
@@ -69,6 +80,7 @@ pub struct Session {
 #[derive(Default)]
 struct State {
     ahead: ahead::Ahead,
+    sizing: sizing::Sizing,
     meta_requests: u64,
     meta_sent: u64,
     busy: bool,
@@ -100,19 +112,110 @@ impl Blob<'_> {
 
     /// One shared handle per object and access context. No retained passport.
     pub fn session(&self, disk_bytes: u64) -> Result<Session> {
-        let groups = self.size.div_ceil(G);
+        Session::build(
+            self.root,
+            self.size,
+            Backend::Http(self.client.clone()),
+            self.path.clone(),
+            self.token.is_some(),
+            self.disk(disk_bytes),
+        )
+    }
+}
+impl Session {
+    /// Cancel active external reads. The next request starts a fresh generation.
+    pub fn cancel_source(&self) -> Result<()> {
+        if !matches!(self.backend, Backend::External(_)) {
+            return Err(Error::Invalid);
+        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+    pub fn set_source_timeout(&self, ms: u32) -> Result<()> {
+        if !matches!(self.backend, Backend::External(_)) {
+            return Err(Error::Invalid);
+        }
+        self.timeout_ms.store(ms, Ordering::Release);
+        Ok(())
+    }
+    fn control(&self) -> Control {
+        let ms = self.timeout_ms.load(Ordering::Acquire);
+        Control {
+            deadline: (ms != 0)
+                .then(|| Instant::now() + std::time::Duration::from_millis(ms as u64)),
+            epoch: self.epoch.clone(),
+            start: self.epoch.load(Ordering::Acquire),
+        }
+    }
+    fn http(&self) -> Result<&Client> {
+        match &self.backend {
+            Backend::Http(c) => Ok(c),
+            Backend::External(_) => Err(Error::Invalid),
+        }
+    }
+    /// Public, offline session. The caller supplies the pinned identity independently.
+    pub fn from_source(
+        root: [u8; 32],
+        size: u64,
+        source: Arc<dyn RangeSource>,
+        cache: Option<(&Path, u64)>,
+    ) -> Result<Self> {
+        if cache.is_some_and(|(path, _)| path.as_os_str().is_empty()) {
+            return Err(Error::Invalid);
+        }
+        let slots = cache.map_or(0, |(_, n)| n / SLOT).min(size.div_ceil(G));
+        let disk = cache.filter(|_| slots > 0).map(|(dir, _)| Disk {
+            path: dir.join(format!(
+                "{}.groups-v1",
+                super::public_cache_key(root, size).finalize()
+            )),
+            slots,
+        });
+        Self::build(
+            root,
+            size,
+            Backend::External(source),
+            String::new(),
+            false,
+            disk,
+        )
+    }
+    pub fn from_files(
+        root: [u8; 32],
+        size: u64,
+        data: &Path,
+        outboard: Option<&Path>,
+        cache: Option<(&Path, u64)>,
+    ) -> Result<Self> {
+        Self::from_source(
+            root,
+            size,
+            Arc::new(FileSource::new(data, outboard, size)?),
+            cache,
+        )
+    }
+    fn build(
+        root: [u8; 32],
+        size: u64,
+        backend: Backend,
+        path: String,
+        private: bool,
+        disk: Option<Disk>,
+    ) -> Result<Self> {
+        let groups = size.div_ceil(G);
         // Keep the retransmission bitmap bounded to 16 MiB (2 TiB object).
         if groups > 1 << 27 {
             return Err(Error::Limit);
         }
-        let disk = self.disk(disk_bytes);
-        Ok(Session {
+        Ok(Self {
             identity: Arc::new(()),
-            client: self.client.clone(),
-            root: self.root,
-            size: self.size,
-            path: self.path.clone(),
-            private: self.token.is_some(),
+            backend,
+            epoch: Arc::default(),
+            timeout_ms: AtomicU32::new(0),
+            root,
+            size,
+            path,
+            private,
             sources: Vec::new(),
             seed_budget: None,
             seed_bytes: None,
@@ -241,7 +344,8 @@ impl Session {
         if track && state.ahead.enabled() && !range.is_empty() {
             if result.is_ok() && !mismatch {
                 let paused = state.paused;
-                state.ahead.observe(&range, paused);
+                let used = state.ahead.observe(&range, paused);
+                state.sizing.feedback(used, 0);
             } else {
                 state.ahead.reset();
             }
@@ -351,8 +455,9 @@ impl Session {
                 }
                 if allowed && !s.busy {
                     s.busy = true;
+                    let limit = r.end.min(at + s.sizing.limit());
                     drop(s);
-                    let result = self.fill(at, r.end, token, force, &mut file, sample);
+                    let result = self.fill(at, limit, token, force, &mut file, sample);
                     s = self.state.lock().unwrap();
                     s.busy = false;
                     self.changed.notify_all();
@@ -464,7 +569,30 @@ impl Session {
     ) -> Result<()> {
         let mut at = range.start;
         let end = range.end;
-        if let Some(pool) = self.client.pool.as_ref().filter(|_| {
+        let timing = {
+            let s = self.state.lock().unwrap();
+            s.sizing
+                .enabled()
+                .then(|| (s.sizing.serial, Instant::now()))
+        };
+        let request = RangeRequest {
+            root: self.root,
+            size: self.size,
+            range: range.clone(),
+            control: self.control(),
+        };
+        let client = match &self.backend {
+            Backend::External(source) => {
+                if force {
+                    *file = self.disk.as_ref().map(Disk::open).transpose()?;
+                }
+                let control = request.control.clone();
+                let reader = Checked(source.open(request)?, control);
+                return self.receive(reader, &mut at, end, file, timing);
+            }
+            Backend::Http(c) => c,
+        };
+        if let Some(pool) = client.pool.as_ref().filter(|_| {
             !self.private
                 && !force
                 && token.is_none()
@@ -474,16 +602,38 @@ impl Session {
                 &self.path,
                 range,
                 once,
-                self.client.recovery,
-                |reader, cursor| self.receive(reader, cursor, end, file),
+                client.recovery,
+                |reader, cursor, sent| {
+                    self.receive(
+                        reader,
+                        cursor,
+                        end,
+                        file,
+                        timing.map(|(serial, _)| (serial, sent)),
+                    )
+                },
             );
         }
-        let header = (end > 0).then(|| format!("bytes={at}-{}", end - 1));
-        let mut response = self.client.open_get(&self.path, token, header.as_deref())?;
+        let source = HttpSource {
+            client,
+            path: &self.path,
+            token,
+        };
+        let reader = source.open(request)?;
         if force {
             *file = self.disk.as_ref().map(Disk::open).transpose()?;
         }
-        self.receive(response.body_mut().as_reader(), &mut at, end, file)
+        self.receive(reader, &mut at, end, file, timing)
+    }
+
+    fn read_error(&self, e: std::io::Error) -> Error {
+        if matches!(self.backend, Backend::External(_)) {
+            return match e.downcast::<Error>() {
+                Ok(error) => error,
+                Err(e) => Error::Io(e),
+            };
+        }
+        Error::Transport
     }
 
     fn receive(
@@ -492,12 +642,14 @@ impl Session {
         cursor: &mut u64,
         end: u64,
         file: &mut Option<fs::File>,
+        timing: Option<(u64, Instant)>,
     ) -> Result<()> {
         let start = *cursor;
         let mut decoder = tree::Decoder::new(self.root, self.size, start, end);
         let mut parents = HashMap::new();
         let mut size = [0; 8];
         self.receive_exact(&mut reader, &mut size)?;
+        let first = timing.map(|_| Instant::now());
         if self.size == 0 {
             if size != [0; 8] || blake3::hash(&[]).as_bytes() != &self.root {
                 return Err(Error::Integrity);
@@ -562,16 +714,27 @@ impl Session {
                 return Err(Error::Integrity);
             }
         }
-        if reader.read(&mut [0]).map_err(|_| Error::Transport)? != 0 {
+        if reader.read(&mut [0]).map_err(|e| self.read_error(e))? != 0 {
             self.state.lock().unwrap().stats.response_bytes += 1;
             return Err(Error::Integrity);
+        }
+        if let (Some((serial, sent)), Some(first)) = (timing, first) {
+            let elapsed = first.elapsed();
+            let mut s = self.state.lock().unwrap();
+            if s.sizing.serial == serial {
+                s.sizing.observe(
+                    end - start,
+                    first.duration_since(sent).as_micros() as u64,
+                    elapsed.as_micros() as u64,
+                );
+            }
         }
         Ok(())
     }
 
     fn receive_exact(&self, reader: &mut impl Read, mut buf: &mut [u8]) -> Result<()> {
         while !buf.is_empty() {
-            let n = reader.read(buf).map_err(|_| Error::Transport)?;
+            let n = reader.read(buf).map_err(|e| self.read_error(e))?;
             if n == 0 {
                 return Err(Error::Integrity);
             }
@@ -598,7 +761,8 @@ impl State {
         self.hot.retain(|(pos, _)| *pos != at);
         if self.hot.len() == HOT {
             if let Some((old, _)) = self.hot.pop_front() {
-                self.ahead.evicted(old);
+                let wasted = self.ahead.evicted(old);
+                self.sizing.feedback(0, wasted);
             }
         }
         self.hot.push_back((at, bytes));

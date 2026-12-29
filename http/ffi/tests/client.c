@@ -3,6 +3,13 @@
 #include <assert.h>
 #include <string.h>
 
+static int64_t source_read(void *ctx,uint32_t part,uint64_t offset,uint8_t *dst,size_t cap) {
+    assert(part==KN_SOURCE_DATA && cap && offset<13);
+    if(!ctx) return -2;
+    dst[0]=((const uint8_t *)ctx)[offset];
+    return 1;
+}
+
 static int32_t progress(void *context, uint64_t done, uint64_t total) {
     assert(total == 13 && done <= total);
     *(uint64_t *)context = done;
@@ -44,6 +51,15 @@ int main(int argc, char **argv) {
     assert(kn_read(c, &f.blob, NULL, 0, NULL, 0).code == KN_OK);
     assert(kn_read(c, &f.blob, NULL, 1, bytes, 4).code == KN_OK);
     assert(!memcmp(bytes, "itsu", 4));
+    kn_session *offline=NULL;
+    char fixture[]="Kitsunebi v1\n";
+    assert(kn_session_from_reader(&f.blob,NULL,NULL,NULL,0,&offline).code==KN_INVALID);
+    assert(kn_session_from_reader(&f.blob,source_read,NULL,NULL,0,&offline).code==KN_OK);
+    assert(kn_session_read(offline,NULL,1,bytes,4).code==KN_CANCELLED);
+    kn_session_free(offline);
+    assert(kn_session_from_reader(&f.blob,source_read,fixture,NULL,0,&offline).code==KN_OK);
+    assert(kn_session_read(offline,NULL,1,bytes,4).code==KN_OK && !memcmp(bytes,"itsu",4));
+    kn_session_free(offline);
     uint64_t done = 0;
     assert(kn_download(c, &f.blob, NULL, argv[4], progress, &done).code == KN_OK);
     assert(done == 13);

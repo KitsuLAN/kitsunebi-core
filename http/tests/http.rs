@@ -69,6 +69,9 @@ fn answer(data: &[u8], start: usize, end: usize) -> Vec<u8> {
     let mut builder = TreeBuilder::new();
     let mut out = builder.update(data);
     out.extend(builder.finish().1);
+    answer_from_tree(data, start, end, &out)
+}
+fn answer_from_tree(data: &[u8], start: usize, end: usize, out: &[u8]) -> Vec<u8> {
     let size = data.len() as u64;
     let mut body = size.to_le_bytes().to_vec();
     for step in tree::plan(size, start as u64, end as u64).2 {
@@ -3409,4 +3412,387 @@ fn balance_interactive_and_background() {
         "balance idle {idle:?} active {active:?} urgent p50 {:?} p95 {:?}",
         times[751], times[1426]
     );
+}
+
+#[test]
+fn sizing_integrity_budget_and_sparse_access() {
+    let data = sample_bytes();
+    let mut broken = answer(&data, 6 * G, 7 * G);
+    *broken.last_mut().unwrap() ^= 1;
+    let (url, log) = server(vec![
+        (200, answer(&data, 0, G)),
+        (200, answer(&data, G, 2 * G)),
+        (200, answer(&data, 2 * G, 3 * G)),
+        (200, answer(&data, 3 * G, 4 * G)),
+        (200, broken),
+        (200, answer(&data, SIZE - 731, SIZE)),
+    ]);
+    let s = recovery_session(&Client::new(&url).unwrap(), &data);
+    for (max, ms) in [(0, 1), (1, 1), (G, 0), (2 * M, 1)] {
+        assert!(matches!(
+            s.set_adaptive_ranges(max as u64, ms),
+            Err(Error::Invalid)
+        ));
+    }
+    s.set_adaptive_ranges(G as u64, 50).unwrap();
+    s.set_readahead(8 * G as u64, G as u64).unwrap();
+    for i in 0..3 {
+        assert_eq!(
+            s.read((i * G) as u64..((i + 1) * G) as u64, None).unwrap(),
+            data[i * G..(i + 1) * G]
+        );
+    }
+    assert_eq!(s.readahead(0, None).unwrap(), G as u64);
+    assert_eq!(s.readahead(0, None).unwrap(), 0);
+    assert_eq!(
+        s.read((3 * G) as u64..(3 * G + 1) as u64, None).unwrap(),
+        data[3 * G..3 * G + 1]
+    );
+    assert!(matches!(
+        s.read((6 * G) as u64..(6 * G + 1) as u64, None),
+        Err(Error::Integrity)
+    ));
+    assert_eq!(
+        s.read((SIZE - 1) as u64..SIZE as u64, None).unwrap(),
+        data[SIZE - 1..]
+    );
+    assert_eq!(s.range_stats().samples, 4);
+    assert_eq!(s.readahead_stats().remaining_bytes, 0);
+    assert_eq!(
+        requested(log.join().unwrap()),
+        [
+            (0, G),
+            (G, 2 * G),
+            (2 * G, 3 * G),
+            (3 * G, 4 * G),
+            (6 * G, 7 * G),
+            (SIZE - 731, SIZE)
+        ]
+    );
+}
+
+#[test]
+fn sizing_dense_loopback() {
+    use std::time::{Duration, Instant};
+    let data = sample_bytes();
+    let mut builder = TreeBuilder::new();
+    let mut out = builder.update(&data);
+    out.extend(builder.finish().1);
+    for maximum in [0, 4 * G, 32 * G] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = Client::new(&base).unwrap();
+        let s = recovery_session(&client, &data);
+        if maximum > 0 {
+            s.set_adaptive_ranges(maximum as u64, 80).unwrap();
+        }
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("out");
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut at = 0;
+                let mut sizes = Vec::new();
+                while at < SIZE {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&socket);
+                    let mut headers = String::new();
+                    while !headers.ends_with("\r\n\r\n") {
+                        assert!(reader.read_line(&mut headers).unwrap() > 0);
+                    }
+                    let (a, b) = requested(vec![headers.to_ascii_lowercase()])[0];
+                    assert_eq!(a, at);
+                    assert!(b > a && b <= SIZE && (b == SIZE || b % G == 0));
+                    assert!(maximum == 0 || b - a <= maximum);
+                    let body = answer_from_tree(&data, a, b, &out);
+                    thread::sleep(Duration::from_millis(10));
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    socket.write_all(&body[..8]).unwrap();
+                    thread::sleep(Duration::from_secs_f64((b - a) as f64 / (8 * M) as f64));
+                    socket.write_all(&body[8..]).unwrap();
+                    sizes.push(b - a);
+                    at = b;
+                }
+                sizes
+            });
+            let start = Instant::now();
+            s.download(&path, None, |_, _| true).unwrap();
+            let elapsed = start.elapsed();
+            let sizes = worker.join().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), data);
+            assert_eq!(s.stats().repeated_bytes, 0);
+            eprintln!(
+                "sizing max {maximum} elapsed {elapsed:?} requests {} body {} sizes {sizes:?} {:?}",
+                sizes.len(),
+                s.stats().response_bytes,
+                s.range_stats()
+            );
+            if maximum > 0 {
+                assert_eq!(sizes[0], 4 * G);
+            }
+        });
+    }
+}
+
+#[test]
+fn sizing_old_node_and_pinned_cache() {
+    use kitsunebi_http::scan::Extent;
+    let data = sample_bytes();
+    for enabled in [false, true] {
+        let spans = if enabled {
+            vec![(0, G), (G, 2 * G), (2 * G, 3 * G)]
+        } else {
+            vec![(0, M + G)]
+        };
+        let mut replies = vec![(404, vec![])];
+        for &(a, b) in &spans {
+            replies.push((200, answer(&data, a, b)));
+        }
+        let (url, log) = server(replies);
+        let s = recovery_session(&Client::new(&url).unwrap(), &data);
+        if enabled {
+            s.set_adaptive_ranges(G as u64, 50).unwrap();
+        }
+        let len = spans.last().unwrap().1 as u64;
+        s.prefetch_ranges(
+            &[Extent {
+                offset: 0,
+                len,
+                status: 0,
+            }],
+            None,
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(
+            s.read(13..(2 * G + 75) as u64, None).unwrap(),
+            data[13..2 * G + 75]
+        );
+        let mut requests = log.join().unwrap();
+        requests.remove(0);
+        assert_eq!(requested(requests), spans);
+        assert_eq!(s.stats().repeated_bytes, 0);
+    }
+}
+
+#[test]
+fn sizing_urgent_during_download() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let data = &sample_bytes()[..M + 731];
+    for adaptive in [false, true] {
+        let first = if adaptive { 4 * G } else { M };
+        let mut spans = vec![(0, first), (M, M + 731)];
+        spans.extend((first..M).step_by(first).map(|a| (a, a + first)));
+        let replies = spans
+            .iter()
+            .map(|&(a, b)| (200, answer(data, a, b)))
+            .collect();
+        let (ready, rx) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let (url, log) = server_with_hook(replies, move |i| {
+            if i == 1 {
+                ready.send(()).unwrap();
+                gate.recv_timeout(timeout).unwrap();
+                thread::sleep(Duration::from_secs_f64(first as f64 / (8 * M) as f64));
+            }
+        });
+        let s = recovery_session(&Client::new(&url).unwrap(), data);
+        if adaptive {
+            s.set_adaptive_ranges(first as u64, 80).unwrap();
+        }
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("complete");
+        thread::scope(|scope| {
+            let bg = scope.spawn(|| s.download(&dest, None, |_, _| true));
+            rx.recv_timeout(timeout).unwrap();
+            let urgent = scope.spawn(|| s.read(M as u64..data.len() as u64, None));
+            let start = Instant::now();
+            while s.stats().active_reads != 1 {
+                assert!(start.elapsed() < timeout);
+                thread::yield_now();
+            }
+            let start = Instant::now();
+            release.send(()).unwrap();
+            assert_eq!(urgent.join().unwrap().unwrap(), data[M..]);
+            eprintln!("sizing first {first} urgent tail {:?}", start.elapsed());
+            bg.join().unwrap().unwrap();
+        });
+        assert_eq!(fs::read(dest).unwrap(), data);
+        assert_eq!(requested(log.join().unwrap()), spans);
+        assert_eq!(s.stats().repeated_bytes, 0);
+    }
+}
+
+#[test]
+fn tuning_restart_and_isolation() {
+    use kitsunebi_http::queue::{InstallQueue, Job};
+    use std::time::Duration;
+    let data = sample_bytes();
+    let (a, slow) = server_with_hook(vec![(200, answer(&data, 0, G))], |_| {
+        thread::sleep(Duration::from_millis(60))
+    });
+    let (b, fast) = server(vec![
+        (200, answer(&data, G, 2 * G)),
+        (200, answer(&data, 2 * G, 3 * G)),
+    ]);
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let base = format!("{a}/synthetic-marker");
+    let new_client = || Client::new(&base).unwrap().with_mirrors(&[&b]).unwrap();
+    {
+        let c = new_client();
+        let s = recovery_session(&c, &data);
+        let q = InstallQueue::new_adaptive(3, 3 * G as u64, 0, 3).unwrap();
+        s.set_adaptive_ranges(G as u64, 80).unwrap();
+        assert_eq!(s.restore_tuning(&q, path, 600).unwrap(), 0);
+        for at in [0, G] {
+            let j = Job {
+                class: 2,
+                offset: at as u64,
+                len: G as u64,
+                generation: 0,
+                rank: 0,
+            };
+            assert_eq!(q.read(&s, j, None).unwrap(), data[at..at + G]);
+        }
+        assert_eq!(s.save_tuning(&q, path).unwrap(), 7);
+    }
+    assert_eq!(slow.join().unwrap().len(), 1);
+    let file = fs::read_dir(path).unwrap().next().unwrap().unwrap().path();
+    let raw = fs::read(&file).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    for marker in ["synthetic-marker", "127.0.0.1", "passport", "http://"] {
+        assert!(!text.contains(marker));
+    }
+    let q = InstallQueue::new_adaptive(2, 2 * G as u64, 0, 1).unwrap();
+    let c = new_client();
+    let s = recovery_session(&c, &data);
+    s.set_adaptive_ranges(8 * G as u64, 80).unwrap();
+    let other = Client::new(&b).unwrap().with_mirrors(&[&base]).unwrap();
+    assert_eq!(
+        recovery_session(&other, &data)
+            .restore_tuning(&q, path, 600)
+            .unwrap(),
+        0
+    );
+    assert!(matches!(
+        s.restore_tuning(&q, path, 86401),
+        Err(Error::Invalid)
+    ));
+    let start = std::time::Instant::now();
+    assert_eq!(s.restore_tuning(&q, path, 600).unwrap(), 7);
+    eprintln!(
+        "tuning {} bytes restored in {:?}",
+        raw.len(),
+        start.elapsed()
+    );
+    assert_eq!(s.range_stats().limit_bytes, G as u64);
+    assert_eq!(s.range_stats().samples, 0);
+    assert_eq!(q.adaptive_stats().limit, 2);
+    assert_eq!(s.save_tuning(&q, path).unwrap(), 0);
+    assert_eq!(fs::read(&file).unwrap(), raw);
+    assert_eq!(
+        s.read(2 * G as u64..3 * G as u64, None).unwrap(),
+        data[2 * G..3 * G]
+    );
+    assert_eq!(c.source_stats()[0].requests, 0);
+    assert_eq!(c.source_stats()[1].successes, 1);
+    assert_eq!(fast.join().unwrap().len(), 2);
+    let private = c
+        .blob(
+            *blake3::hash(&data).as_bytes(),
+            SIZE as u64,
+            Access::Private {
+                issuer: "issuer",
+                owner: "alice",
+                namespace: "test",
+                scope: "basic",
+                passport: "ticket",
+            },
+        )
+        .unwrap()
+        .session(0)
+        .unwrap();
+    assert!(matches!(private.save_tuning(&q, path), Err(Error::Invalid)));
+    assert!(matches!(
+        private.restore_tuning(&q, path, 600),
+        Err(Error::Invalid)
+    ));
+    let mut broken = raw;
+    broken[0] ^= 1;
+    for bytes in [broken, vec![0; 4097], vec![0; 3]] {
+        fs::write(&file, bytes).unwrap();
+        let fresh = recovery_session(&new_client(), &data);
+        fresh.set_adaptive_ranges(8 * G as u64, 80).unwrap();
+        assert_eq!(fresh.restore_tuning(&q, path, 600).unwrap(), 0);
+        assert_eq!(fresh.range_stats().limit_bytes, 4 * G as u64);
+    }
+}
+
+#[test]
+fn offline_prefix_then_http_resume_and_private_denial() {
+    use kitsunebi_http::Session;
+    let data = sample_bytes();
+    let mut builder = TreeBuilder::new();
+    let mut tree = builder.update(&data);
+    tree.extend(builder.finish().1);
+    let root = *blake3::hash(&data).as_bytes();
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let file = dir.path().join("data");
+    let proof = dir.path().join("tree");
+    let mut bad = data.clone();
+    bad[G] ^= 1;
+    fs::write(&file, bad).unwrap();
+    fs::write(&proof, tree).unwrap();
+    let s = Session::from_files(
+        root,
+        SIZE as u64,
+        &file,
+        Some(&proof),
+        Some((&cache, 3 * M as u64)),
+    )
+    .unwrap();
+    assert!(matches!(
+        s.read(0..(2 * G) as u64, None),
+        Err(Error::Integrity)
+    ));
+    drop(s);
+    let (url, log) = server(vec![(200, answer(&data, G, 2 * G)), (403, vec![])]);
+    let c = Client::new(&url).unwrap().with_cache(&cache);
+    let s = c
+        .blob(root, SIZE as u64, Access::Public)
+        .unwrap()
+        .session(3 * M as u64)
+        .unwrap();
+    assert_eq!(s.read(0..(2 * G) as u64, None).unwrap(), data[..2 * G]);
+    assert_eq!(s.stats().data_bytes, G as u64);
+    let private = c
+        .blob(
+            root,
+            SIZE as u64,
+            Access::Private {
+                issuer: "issuer",
+                owner: "alice",
+                namespace: "test",
+                scope: "basic",
+                passport: "initial",
+            },
+        )
+        .unwrap()
+        .session(3 * M as u64)
+        .unwrap();
+    assert!(matches!(
+        private.read(0..1, Some("expired")),
+        Err(Error::Status(403))
+    ));
+    assert_eq!(requested(log.join().unwrap()), [(G, 2 * G), (0, G)]);
 }

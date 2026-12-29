@@ -92,6 +92,19 @@ int main(int argc, char **argv) {
         assert(session.read(1, 4) == bytes);
         session.pause(false);
         session.download(argv[4]);
+        auto file=Client::Session::from_files(blob,argv[4]);
+        assert(file.read(1,4)==bytes);
+        auto reader=Client::Session::from_reader(blob,
+            [data=std::string("Kitsunebi v1\n")](uint32_t part,uint64_t at,uint8_t* dst,size_t n)->int64_t{
+                assert(part==KN_SOURCE_DATA);
+                return data.copy(reinterpret_cast<char*>(dst),n,at);
+            });
+        auto moved=std::move(reader);
+        assert(moved.read(1,4)==bytes);
+        auto failure=Client::Session::from_reader(blob,
+            [](uint32_t,uint64_t,uint8_t*,size_t)->int64_t{throw std::runtime_error("read");});
+        try { failure.read(0,1); assert(false); }
+        catch(const Error& e){assert(e.result.code==KN_IO);}
         assert(session.stats().hit_groups == 1 && session.stats().published_bytes == 13);
         auto next = client.session(blob, 0);
         assert(next.outboard_len() == 0 && next.prepare_import(0).outboard_bytes == 0);
