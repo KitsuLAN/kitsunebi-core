@@ -339,3 +339,52 @@ unsafe extern "C" fn kn_choose_delivery(
         )
     })
 }
+
+#[cfg(feature = "bittorrent")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_prefetch_peers(
+    session: Option<&Session>,
+    options: Option<&kitsunebi_http::PeerOptions>,
+    ranges: *const Extent,
+    count: usize,
+    addresses: *const *const c_char,
+    n: usize,
+    ns: *const c_char,
+    grant: *const c_char,
+    cb: Option<Progress>,
+    ctx: *mut c_void,
+    out: Out<'_, kitsunebi_http::PeerReport>,
+) -> Status {
+    use kitsunebi_http::{PeerReport, Peers};
+    run(|| {
+        let report = out.ok_or(Error::Invalid)?.write(PeerReport::default());
+        if !(1..=64).contains(&count) || !(1..=8).contains(&n) {
+            return Err(Error::Invalid);
+        }
+        let list = unsafe { array(addresses, n)? }
+            .iter()
+            .map(|&p| {
+                unsafe { string(p)? }
+                    .parse::<std::net::SocketAddr>()
+                    .map_err(|_| Error::Invalid)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut approve = |addr| list.contains(&addr);
+        let peers = match (ns.is_null(), grant.is_null()) {
+            (true, true) => Peers::Known(&list),
+            (false, false) => Peers::Tracker {
+                namespace: unsafe { string(ns)? },
+                pass: unsafe { string(grant)? },
+                approve: &mut approve,
+            },
+            _ => return Err(Error::Invalid),
+        };
+        session.ok_or(Error::Invalid)?.prefetch_peers(
+            *options.ok_or(Error::Invalid)?,
+            peers,
+            unsafe { array(ranges, count)? },
+            report,
+            |a, b| cb.is_none_or(|f| f(ctx, a, b) != 0),
+        )
+    })
+}

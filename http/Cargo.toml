@@ -30,3 +30,4 @@ resolver = "3"
 [features]
 http2 = ["dep:reqwest"]
 wss = ["dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
+bittorrent = []

@@ -141,6 +141,25 @@ kn_result kn_verify_local(const kn_session *, const char *, const kn_extent *, s
 kn_result kn_prefetch_ranges(const kn_session *, const char *, const kn_extent *, size_t,
                              kn_progress, void *);
 
+#ifdef KN_BITTORRENT
+typedef struct {
+    uint8_t info_hash[20], peer_id[20];
+    uint32_t piece_length, timeout_ms;
+    uint64_t tree_bytes, payload_budget;
+} kn_peer_options;
+typedef struct {
+    uint64_t selected_bytes, cached_bytes, accepted_bytes, rejected_bytes,
+             payload_bytes, received_bytes, sent_bytes, metadata_bytes,
+             metadata_requests, connections, requests, failures,
+             handshake_us, first_verified_us;
+} kn_peer_report;
+/* Public only. Numeric IP:port allowlist (1..8). Supply both namespace
+   and grant for tracker filtering, both NULL for independent public peers.
+   Report includes partial transfers even on error. */
+kn_result kn_prefetch_peers(const kn_session *, const kn_peer_options *, const kn_extent *, size_t,
+    const char *const *, size_t, const char *, const char *, kn_progress, void *, kn_peer_report *);
+#endif
+
 typedef struct kn_queue kn_queue;
 typedef struct { uint64_t offset, len, generation; uint32_t priority_class, rank; } kn_job;
 typedef struct { uint64_t calls[3], bytes[3], peak_bytes, peak_jobs; } kn_queue_report;

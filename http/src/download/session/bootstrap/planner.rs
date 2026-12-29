@@ -450,7 +450,7 @@ impl Session {
             alternative,
         })
     }
-    fn install_proof(
+    pub(in crate::download::session) fn install_proof(
         &self,
         ranges: &[Extent],
         budget: u64,

@@ -27,6 +27,8 @@ pub use download::{
     RangeStats, ReadaheadStats, ReuseReport, Seed, Session, SessionStats, ShiftOptions,
     ShiftReport, StartupProfile, StartupRange,
 };
+#[cfg(feature = "bittorrent")]
+pub use download::{PeerOptions, PeerReport, Peers};
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 
 use kitsunebi_delta::Result;

@@ -17,3 +17,4 @@ kitsunebi-core = { path = "../.." }
 [features]
 http2 = ["kitsunebi-http/http2"]
 wss = ["kitsunebi-http/wss"]
+bittorrent = ["kitsunebi-http/bittorrent"]

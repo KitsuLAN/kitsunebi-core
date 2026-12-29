@@ -8,10 +8,14 @@ mod tuning;
 pub use ahead::ReadaheadStats;
 pub use sizing::RangeStats;
 mod bootstrap;
+#[cfg(feature = "bittorrent")]
+mod torrent;
 pub use bootstrap::{
     BootstrapReport,
     planner::{InstallCoverage, InstallEstimate, InstallOptions, InstallPlan},
 };
+#[cfg(feature = "bittorrent")]
+pub use torrent::{PeerOptions, PeerReport, Peers};
 mod pairs;
 mod sparse;
 use super::{

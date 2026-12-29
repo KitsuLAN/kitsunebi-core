@@ -1529,7 +1529,7 @@ mod install {
         }
     }
 
-    fn indices(start: usize, end: usize) -> std::collections::BTreeSet<u64> {
+    pub(super) fn indices(start: usize, end: usize) -> std::collections::BTreeSet<u64> {
         tree::plan(SIZE as u64, start as u64, end as u64)
             .2
             .into_iter()
@@ -1539,7 +1539,7 @@ mod install {
             })
             .collect()
     }
-    fn pairs(data: &[u8], ids: &std::collections::BTreeSet<u64>) -> Vec<u8> {
+    pub(super) fn pairs(data: &[u8], ids: &std::collections::BTreeSet<u64>) -> Vec<u8> {
         let mut b = b"KNP1".to_vec();
         b.extend(blake3::hash(data).as_bytes());
         b.extend((ids.len() as u16).to_be_bytes());
@@ -3796,3 +3796,7 @@ fn offline_prefix_then_http_resume_and_private_denial() {
     ));
     assert_eq!(requested(log.join().unwrap()), [(G, 2 * G), (0, G)]);
 }
+
+#[cfg(feature = "bittorrent")]
+#[path = "http/bittorrent.rs"]
+mod bittorrent;

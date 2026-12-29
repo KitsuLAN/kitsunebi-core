@@ -1,5 +1,7 @@
 # kitsunebi-http
 
+[Фоновый импорт из BitTorrent по TCP](BITTORRENT.md).
+
 [Экспериментальный WSS для публичных диапазонов](WSS.md).
 
 [HTTP/2 с возвратом к HTTP/1.1 и замеры](HTTP2.md).

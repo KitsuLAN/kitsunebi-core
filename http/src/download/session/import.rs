@@ -229,13 +229,13 @@ impl Session {
         Ok(Some(record))
     }
 
-    fn import_records(
+    pub(super) fn import_records(
         &self,
         mut at: u64,
         data: &[u8],
         report: &mut ImportReport,
         background: bool,
-        record: impl Fn(u64, &[u8]) -> Option<Vec<u8>>,
+        mut record: impl FnMut(u64, &[u8]) -> Option<Vec<u8>>,
     ) -> Result<()> {
         let mut file = None;
         for bytes in data.chunks(tree::GROUP) {

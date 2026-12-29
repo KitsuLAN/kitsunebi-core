@@ -514,6 +514,22 @@ public:
             return selected;
         }
 
+#ifdef KN_BITTORRENT
+        void prefetch_peers(const kn_peer_options& opts, const std::vector<kn_extent>& ranges,
+                            const std::vector<std::string>& allowed, kn_peer_report& report,
+                            const Progress& progress = {}, const std::string& ns = {},
+                            const std::string& grant = {}) const {
+            Callback cb{progress, {}};
+            std::vector<const char*> peers;
+            for (const auto& address : allowed) peers.push_back(detail::text(address));
+            auto status = kn_prefetch_peers(handle_.get(), &opts, ranges.data(), ranges.size(),
+                peers.data(), peers.size(), ns.empty()?nullptr:detail::text(ns),
+                grant.empty()?nullptr:detail::text(grant), progress?Callback::invoke:nullptr, &cb, &report);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(status);
+        }
+#endif
+
         void prefetch_ranges(const std::vector<kn_extent>& ranges, const Progress& progress = {},
                              const std::string& passport = {}) const {
             Callback cb{progress, {}};

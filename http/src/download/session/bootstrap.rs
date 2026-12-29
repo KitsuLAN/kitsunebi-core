@@ -2,7 +2,7 @@
 use super::*;
 pub(crate) mod planner;
 #[derive(Clone)]
-enum Proof {
+pub(super) enum Proof {
     Full(Arc<tree::Outboard>),
     Pairs(Arc<pairs::Pairs>),
 }

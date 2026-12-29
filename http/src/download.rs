@@ -346,6 +346,8 @@ pub use session::{
     InstallOptions, InstallPlan, LocalIndex, LocalSource, RangeStats, ReadaheadStats, ReuseReport,
     Seed, Session, SessionStats, ShiftOptions, ShiftReport, StartupProfile, StartupRange,
 };
+#[cfg(feature = "bittorrent")]
+pub use session::{PeerOptions, PeerReport, Peers};
 
 mod catalog;
 pub use catalog::{Artifact, Catalog};
