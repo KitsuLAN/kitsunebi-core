@@ -556,6 +556,20 @@ typedef struct {
     const char *scratch;
     uint64_t disk_read, seeks;
 } kn_delivery_input;
+#ifdef KN_BITTORRENT
+#define KN_HAS_DELIVERY_PEER 1
+typedef struct kn_delivery_peer kn_delivery_peer;
+/* One numeric, explicitly approved public peer. May fetch proof metadata.
+   Include cost.request_bytes + cost.response_bytes in paid_metadata. */
+kn_result kn_delivery_peer_prepare(const kn_session *, kn_delivery_target,
+    const kn_peer_options *, const char *address, const kn_extent *, size_t,
+    uint64_t bytes_per_second, uint64_t latency_us, kn_metadata_cost *, kn_delivery_peer **);
+/* The tagged input borrows the peer handle. Do not construct it manually or
+   interpret its opaque data field as text. Retain the handle until return. */
+kn_result kn_delivery_peer_input(const kn_delivery_peer *, kn_delivery_input *);
+kn_result kn_delivery_peer_report(const kn_delivery_peer *, kn_peer_report *);
+void kn_delivery_peer_free(kn_delivery_peer *);
+#endif
 /* Rates in bytes/s, delays in microseconds, budgets in bytes per target.
    Zero budget forbids spending. Enable knr1 only on a supporting node. */
 typedef struct {
@@ -578,7 +592,7 @@ typedef struct {
     size_t selected, quotes, consumers, completed;
 } kn_delivery_summary;
 enum { KN_ORIGIN_NONE=0, KN_ORIGIN_CACHE=1, KN_ORIGIN_LOCAL=2, KN_ORIGIN_KBI1=3,
-       KN_ORIGIN_KND1=4, KN_ORIGIN_KNM1=5, KN_ORIGIN_BOOTSTRAP=6 };
+       KN_ORIGIN_KND1=4, KN_ORIGIN_KNM1=5, KN_ORIGIN_BOOTSTRAP=6, KN_ORIGIN_PEER=7 };
 enum { KN_WIRE_NONE=0, KN_WIRE_VERIFIED=1, KN_WIRE_KNR1=2, KN_WIRE_BRIDGE=3 };
 enum { KN_REJECT_NONE=0, KN_REJECT_NETWORK=1, KN_REJECT_BUFFER=2,
        KN_REJECT_TEMPORARY=3, KN_REJECT_WHOLE_FILE=4 };
@@ -691,6 +705,14 @@ kn_result kn_delivery_set_execute_with_history(const kn_delivery_history *,
 typedef struct kn_delivery_journal kn_delivery_journal;
 kn_result kn_delivery_journal_open(const char *directory, uint64_t installation,
                                    const kn_hash *secret, kn_delivery_journal **);
+/* Compact publication consumes staging by rename on the same filesystem.
+   Migrate v1 before resume. Retry migration after interruption. */
+#define KN_HAS_COMPACT_JOURNAL 1
+kn_result kn_delivery_journal_open_compact(const char *directory, uint64_t installation,
+                                           const kn_hash *secret, kn_delivery_journal **);
+kn_result kn_delivery_journal_migrate(const kn_delivery_journal *, const kn_queue *,
+                                      kn_delivery_revision, kn_delivery_target,
+                                      const kn_delivery_cancel *);
 void kn_delivery_journal_free(kn_delivery_journal *);
 kn_result kn_delivery_journal_resume(const kn_delivery_journal *, const kn_delivery_plan *,
                                      const kn_delivery_cancel *, kn_delivery_plan **);

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn options() -> PeerOptions {
+pub(super) fn options() -> PeerOptions {
     PeerOptions {
         info_hash: [3; 20],
         peer_id: [4; 20],
@@ -17,7 +17,7 @@ fn options() -> PeerOptions {
         payload_budget: 4 << 20,
     }
 }
-fn range(offset: usize, len: usize) -> Extent {
+pub(super) fn range(offset: usize, len: usize) -> Extent {
     Extent {
         offset: offset as u64,
         len: len as u64,
@@ -34,17 +34,17 @@ fn sparse() -> [Extent; 4] {
 }
 
 #[derive(Clone, Copy)]
-enum Mode {
+pub(super) enum Mode {
     Good,
     Corrupt,
     WrongHash,
     WrongOffset,
     Truncated,
 }
-fn seed(mode: Mode, count: usize) -> (SocketAddr, thread::JoinHandle<Vec<usize>>) {
+pub(super) fn seed(mode: Mode, count: usize) -> (SocketAddr, thread::JoinHandle<Vec<usize>>) {
     seed_with_hook(mode, count, || {})
 }
-fn seed_with_hook(
+pub(super) fn seed_with_hook(
     mode: Mode,
     count: usize,
     mut hook: impl FnMut() + Send + 'static,
@@ -283,6 +283,24 @@ fn policy_limits_and_pause_before_connect() {
             },
         ),
     ] {
+        let t = kitsunebi_http::selection::delivery::Target {
+            root: [7; 32],
+            size: SIZE as u64,
+            scope: [0; 32],
+            representation: 0,
+        };
+        assert!(matches!(
+            s.prepare_peer_route(
+                t,
+                options(),
+                endpoints[0],
+                &sparse(),
+                1,
+                1,
+                &mut Default::default()
+            ),
+            Err(Error::Invalid)
+        ));
         let announce = kitsunebi_http::UdpAnnounce {
             downloaded: 0,
             left: SIZE as u64,

@@ -304,6 +304,8 @@ release!(kn_delivery_plan_free, Plan);
 release!(kn_delivery_cancel_free, Cancellation);
 release!(kn_delivery_report_free, Receipt);
 
+#[cfg(feature = "bittorrent")]
+mod peer;
 mod set;
 impl Config {
     // All pointer fields are borrowed only during this synchronous call.
@@ -334,6 +336,12 @@ impl Config {
         let mut inputs = Vec::new();
         for (v, ranges) in raw.iter().zip(spans) {
             inputs.push(match v.kind {
+                #[cfg(feature = "bittorrent")]
+                4 if ranges.is_empty() => RouteInput::Peer(
+                    // Only kn_delivery_peer_input constructs this tagged opaque borrow.
+                    unsafe { v.data.cast::<kitsunebi_http::PeerRoute>().as_ref() }
+                        .ok_or(Error::Invalid)?,
+                ),
                 1 => RouteInput::Cache(ranges),
                 2 => RouteInput::LocalPath(
                     Path::new(unsafe { string(v.data)? }),
@@ -524,6 +532,8 @@ fn price(q: &Quote) -> Price {
             Some(Source::Knd1) => 4,
             Some(Source::Knm1) => 5,
             Some(Source::Bootstrap) => 6,
+            #[cfg(feature = "bittorrent")]
+            Some(Source::Peer { .. }) => 7,
         },
         transport: match q.transport {
             Transport::None => 0,

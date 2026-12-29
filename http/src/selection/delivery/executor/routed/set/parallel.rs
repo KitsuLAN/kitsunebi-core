@@ -6,6 +6,8 @@ use adaptive::Feedback;
 use std::{collections::VecDeque, thread};
 
 struct State<'a> {
+    #[cfg(feature = "bittorrent")]
+    spare: usize,
     routes: BTreeMap<Target, Routing<'a>>,
     quotes: BTreeMap<Target, Quote>,
     feedback: Option<Feedback>,
@@ -175,6 +177,8 @@ impl Executor<'_> {
             .min(routes.len())
             .min(self.queue.route_parallel());
         let state = Mutex::new(State {
+            #[cfg(feature = "bittorrent")]
+            spare: options.workers.min(self.queue.route_parallel()) - workers,
             routes,
             quotes: selected.routes.clone(),
             feedback: adaptive.as_ref().map(|(opts, _, _)| Feedback::new(*opts)),
@@ -204,12 +208,30 @@ impl Executor<'_> {
                 let mut route = s.routes[&target];
                 let failures = s.failed.remove(&target);
                 let quote = s.quotes[&target].clone();
+                // Borrow an otherwise unused worker and one group of buffer.
+                // A tight limit always falls back to the serial route.
+                #[cfg(feature = "bittorrent")]
+                let extra = if s.spare > 0
+                    && matches!(quote.source, Some(Source::Peer { .. }))
+                    && quote.transport == Transport::Verified
+                    && G <= limits.buffer - s.buffer
+                    && G <= route.policy.buffer_budget.saturating_sub(quote.work.buffer)
+                {
+                    s.spare -= 1;
+                    s.buffer += G;
+                    s.report.peak_buffer = s.report.peak_buffer.max(s.buffer);
+                    G
+                } else {
+                    0
+                };
                 let sample = s.feedback.as_mut().map(|f| f.begin(target));
                 drop(s);
                 let q = &quote;
                 configure(&mut route, q, phase, reserved)?;
                 let paid = route.policy.paid_metadata;
                 let mut credit = Credit {
+                    #[cfg(feature = "bittorrent")]
+                    overlap: extra != 0,
                     sample,
                     pool: &pool,
                     held: paid.checked_add(reserved).ok_or(Error::Limit)?,
@@ -233,6 +255,11 @@ impl Executor<'_> {
                 let mut s = state.lock().unwrap();
                 s.active -= 1;
                 s.launch_active -= usize::from(!optional);
+                #[cfg(feature = "bittorrent")]
+                if extra != 0 {
+                    s.spare += 1;
+                    s.buffer -= extra;
+                }
                 s.buffer -= q.work.buffer;
                 s.temporary -= q.work.temporary;
                 let cfg = s.routes.get_mut(&target).unwrap();

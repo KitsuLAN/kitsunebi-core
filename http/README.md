@@ -6,7 +6,7 @@
 
 [Адаптивный выбор между локальным файлом, TCP и HTTP](ADAPTIVE_SOURCES.md).
 
-[Фоновый импорт из BitTorrent по TCP](BITTORRENT.md).
+[Фоновый импорт из BitTorrent по TCP](BITTORRENT.md) · [Пиры в глобальном плане](GLOBAL.md#этап-49-bittorrent-в-глобальном-плане).
 
 [Экспериментальный WSS для публичных диапазонов](WSS.md).
 

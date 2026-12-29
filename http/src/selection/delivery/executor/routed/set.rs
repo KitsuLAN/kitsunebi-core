@@ -64,6 +64,8 @@ fn configure(route: &mut Routing<'_>, q: &Quote, phase: Option<bool>, reserved: 
 }
 
 pub(super) struct Credit<'a> {
+    #[cfg(feature = "bittorrent")]
+    pub(super) overlap: bool,
     pub(super) sample: Option<super::Trace>,
     pub(super) pool: &'a Mutex<u64>,
     pub(super) held: u64, // includes this target's paid metadata

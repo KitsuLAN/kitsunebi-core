@@ -3,6 +3,7 @@
 #include "kitsunebi.hpp"
 #include <cassert>
 #include <random>
+#include <cstdlib>
 
 // Synthetic single-file fixture "abc". No outboard or HTTP server needed.
 int main(int argc, char** argv) {
@@ -39,7 +40,39 @@ int main(int argc, char** argv) {
         assert(reply.count == 1 && reply.interval == 120 && reply.seeders == 1);
         // Only use the loopback address explicitly approved by the fixture.
         if (std::string(reply.peers[0]) != argv[1]) return 4;
-        session.prefetch_peers_parallel(opts, ranges, {reply.peers[0]}, 2, report);
+        if (std::getenv("KN_TEST_ROUTED")) {
+            kn_delivery_config c{};
+            c.target.root = blob.root;
+            c.target.size = blob.size;
+            c.network_bps = c.disk_bps = c.verify_bps = c.decode_bps = 1000000;
+            c.network_budget = 3;
+            c.buffer_budget = 16384;
+            kn_metadata_cost cost{};
+            kitsunebi::DeliveryPeer peer(session, c.target, opts, reply.peers[0], ranges,
+                                         10000000, 50, cost);
+            auto input = peer.input();
+            c.inputs = &input;
+            c.input_count = 1;
+            c.paid_metadata = cost.request_bytes + cost.response_bytes;
+            kitsunebi::InstallQueue queue(2, 32768);
+            kitsunebi::DeliveryPlan plan(c.revision, {{c.target, 0, 3, 1, 1, 0}});
+            std::vector<kn_delivery_binding> bindings{kitsunebi::DeliveryPlan::bind(session,c)};
+            kn_delivery_set_options limits{3, 32768, 0, 100, 2, 1, 1, KN_GOAL_COMPLETE, KN_SET_ADAPTIVE};
+            auto preview = plan.preview_set(queue, bindings, limits);
+            assert(preview.summary().network == 3 && preview.route(0).quote.source == KN_ORIGIN_PEER);
+            assert(peer.report().connections == 0);
+            kitsunebi::DeliverySetReport result;
+            std::string text;
+            plan.execute_set(queue, bindings, limits, result,
+                [&](auto, auto, const uint8_t* bytes, size_t n) {
+                    text.append(reinterpret_cast<const char*>(bytes), n);
+                    return KN_OK;
+                });
+            assert(text == "abc" && result.summary().charged == 3);
+            report = peer.report();
+        } else {
+            session.prefetch_peers_parallel(opts, ranges, {reply.peers[0]}, 2, report);
+        }
     } else if (argc == 3) {
         kn_adaptive_report adaptive{};
         session.prefetch_adaptive_parallel(opts, ranges, "", {argv[1]}, 3, 2, adaptive);

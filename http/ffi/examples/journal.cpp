@@ -19,7 +19,7 @@ static kn_delivery_config config(const std::string& digest, uint64_t size) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 6) return 2;
+    if (argc != 6 && argc != 7) return 2;
     Client client(argv[1]);
     auto a = config(argv[2], 13);
     auto b = config(argv[3], 3);
@@ -32,7 +32,13 @@ int main(int argc, char** argv) {
     // Test key only. Applications load a persistent random secret from secure storage.
     kn_hash secret{};
     secret.bytes[0] = 42;
-    DeliveryJournal journal(argv[4], a.revision.installation, secret);
+    auto journal = argc == 7
+        ? DeliveryJournal(DeliveryJournal::Compact{}, argv[4], a.revision.installation, secret)
+        : DeliveryJournal(argv[4], a.revision.installation, secret);
+    if (argc == 7) {
+        journal.migrate(queue, a.revision, a.target);
+        journal.migrate(queue, b.revision, b.target);
+    }
     auto work = journal.resume(desired);
     auto disk = DeliveryJournal::bytes(work);
     kn_delivery_set_options opts{32, 16384, 0, 100, 1, 1, 1, KN_GOAL_COMPLETE, KN_SET_ADAPTIVE};

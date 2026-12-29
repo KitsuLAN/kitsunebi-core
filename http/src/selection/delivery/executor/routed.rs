@@ -17,6 +17,8 @@ use std::{
 };
 
 pub enum RouteInput<'a> {
+    #[cfg(feature = "bittorrent")]
+    Peer(&'a crate::PeerRoute),
     Cache(&'a [Range<u64>]),
     Local(&'a FileSource, &'a [Range<u64>]),
     /// Open only if this candidate wins. No file descriptors retained by a preview.
@@ -126,6 +128,48 @@ impl<'a, F: FnMut(Target, Slice, &[u8]) -> Result<()>> Sink<'a, F> {
             &|_| self.stopped(),
         )
     }
+    // The outer result propagates HTTP, queue and accounting failures.
+    // Only the inner peer result may trigger an alternate-source retry.
+    #[cfg(feature = "bittorrent")]
+    #[allow(clippy::too_many_arguments)]
+    fn peer_attempt(
+        &mut self,
+        s: &Session,
+        at: u64,
+        permit: Permit<'_>,
+        read: &mut (impl FnMut(&Session, u64) -> Result<Arc<[u8]>> + Send),
+        parallel: Option<&mut Run>,
+        policy: Policy,
+        trace: Option<&mut Trace>,
+    ) -> Result<Result<Arc<[u8]>>> {
+        // Charge an attempted group in full, even on a truncated response.
+        self.charge(G.min(self.target.size - at), policy.network_budget)?;
+        self.report.delivery.reads += 1;
+        let Some(other) = parallel else {
+            return Ok(read(s, at));
+        };
+        let packet = Run {
+            len: other.len.min(window(policy)),
+            ..*other
+        };
+        other.offset += packet.len;
+        other.len -= packet.len;
+        std::thread::scope(|scope| {
+            // Drop this permit in the worker, even if the HTTP leg is waiting
+            // for queue admission. No callback is invoked on the peer thread.
+            let task = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = permit;
+                read(s, at)
+            })?;
+            let http = self.packet(s, &[packet], policy, &[], &mut 0, trace);
+            let peer = task
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            http?;
+            Ok(peer)
+        })
+    }
+
     fn packet(
         &mut self,
         s: &Session,
@@ -305,6 +349,12 @@ impl<'a> Executor<'a> {
         let mut metadata = 0;
         for input in route.inputs {
             offers.push(match input {
+                #[cfg(feature = "bittorrent")]
+                RouteInput::Peer(peer) => {
+                    let (offer, paid) = peer.offer(s, t, self.revision)?;
+                    super::super::add(&mut metadata, paid)?;
+                    offer
+                }
                 RouteInput::Cache(r) => Offer::local(self.revision, t, Source::Cache, r.to_vec())?,
                 RouteInput::Local(_, r) | RouteInput::LocalPath(_, _, r) => {
                     Offer::local(self.revision, t, Source::Local, r.to_vec())?
@@ -550,6 +600,11 @@ impl<'a> Executor<'a> {
                     break;
                 }
             }
+            #[cfg(feature = "bittorrent")]
+            let mut peer_reader = index.and_then(|i| match &route.inputs[bindings[i]] {
+                RouteInput::Peer(p) => Some(p.reader()),
+                _ => None,
+            });
             let mut local_file = None;
             let mut gap_left = policy.bridge_budget;
             for required in [true, false] {
@@ -566,6 +621,45 @@ impl<'a> Executor<'a> {
                                 .step_by(G as usize)
                             {
                                 let _permit = sink.permit(r, G.min(t.size - at))?;
+                                #[cfg(feature = "bittorrent")]
+                                if let Some(read) = &mut peer_reader {
+                                    let overlap = fixed
+                                        .as_ref()
+                                        .and_then(|f| f.credit.as_ref())
+                                        .is_some_and(|c| c.overlap)
+                                        && choice.transport == Transport::Verified;
+                                    let parallel = if overlap {
+                                        left.iter_mut()
+                                            .find(|r| r.required == required && r.len != 0)
+                                    } else {
+                                        None
+                                    };
+                                    let result = sink.peer_attempt(
+                                        s,
+                                        at,
+                                        _permit,
+                                        read,
+                                        parallel,
+                                        policy,
+                                        fixed
+                                            .as_mut()
+                                            .and_then(|f| f.credit.as_mut()?.sample.as_mut()),
+                                    )?;
+                                    match result {
+                                        Ok(bytes) => sink.send(at, &bytes)?,
+                                        Err(Error::Transport | Error::Integrity)
+                                            if sink.report.replans < route.max_replans =>
+                                        {
+                                            policy.bridge_budget = gap_left;
+                                            sink.report.replans += 1;
+                                            offers.remove(i);
+                                            bindings.remove(i);
+                                            continue 'retry;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                    continue;
+                                }
                                 let start = measurement(&mut fixed).map(|_| Instant::now());
                                 let bytes: Result<Arc<[u8]>> = match input {
                                     RouteInput::Cache(_) => s.route_cached(at),
@@ -619,6 +713,8 @@ impl<'a> Executor<'a> {
                         }
                     }
                 }
+                #[cfg(feature = "bittorrent")]
+                left.retain(|r| r.len != 0);
                 let split = left.partition_point(|r| r.required);
                 let part = if required {
                     &left[..split]

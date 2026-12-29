@@ -1672,3 +1672,261 @@ mod journal {
         assert_eq!(j.resume(&full, None).unwrap().estimate().pending, 731);
     }
 }
+
+#[cfg(feature = "bittorrent")]
+mod peers {
+    use super::super::bittorrent::{Mode, options, range, seed, seed_with_hook};
+    use super::*;
+    use kitsunebi_http::scan::MetadataCost;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn concurrent_peer_http_and_local_under_one_budget() {
+        let a = sample_bytes();
+        let b = vec![92; G];
+        let (t, u) = (target(&a), target(&b));
+        let (http_tx, http_rx) = mpsc::channel();
+        let (peer_tx, peer_rx) = mpsc::channel();
+        let (addr, seeder) = seed_with_hook(Mode::Good, 1, move || {
+            peer_tx.send(()).unwrap();
+            http_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        let tree = outboard(&a);
+        let wire = answer(&a, 2 * M, SIZE);
+        let budget = tree.len() as u64 + wire.len() as u64 + G as u64;
+        let (base, log) = server_with_hook(vec![(200, tree), (200, wire)], move |n| {
+            if n == 2 {
+                http_tx.send(()).unwrap();
+                peer_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        });
+        let dir = tempdir().unwrap();
+        let sa = public_session(&base, dir.path(), &a);
+        let sb = public_session(&base, dir.path(), &b);
+        let paid = sa.prepare_import(M as u64, None).unwrap().outboard_bytes;
+        let mut cost = MetadataCost::default();
+        let route = sa
+            .prepare_peer_route(
+                t,
+                options(),
+                addr,
+                &[range(G + 5, 1), range(G, G)],
+                1 << 30,
+                1,
+                &mut cost,
+            )
+            .unwrap();
+        assert_eq!(cost.requests, 0);
+        let peer = [RouteInput::Peer(&route)];
+        let file = dir.path().join("candidate");
+        fs::write(&file, &b).unwrap();
+        let spans = std::iter::once(0..u.size).collect::<Vec<_>>();
+        let local = [RouteInput::LocalPath(&file, None, &spans)];
+        let mut routes = [settings(t, &peer), settings(u, &local)];
+        routes[0].policy.paid_metadata = paid;
+        let q = InstallQueue::new(3, 3 * G as u64, 0).unwrap();
+        let ex = Executor::new(&q, REV, [(t, &sa), (u, &sb)]).unwrap();
+        let p = pending(&[
+            req(t, G, G, 1),
+            req(t, G + 5, 1, 2),
+            req(t, 2 * M, 731, 1),
+            req(u, 0, G, 3),
+        ]);
+        let preview = ex
+            .preview_set(&p, &routes, shared(budget))
+            .unwrap()
+            .selected
+            .unwrap();
+        assert_eq!(preview.network, budget);
+        assert!(matches!(
+            preview.routes[&t].source,
+            Some(Source::Peer { .. })
+        ));
+        assert_eq!(preview.routes[&u].source, Some(Source::Local));
+        assert_eq!(route.report().connections, 0);
+        assert!(
+            ex.preview_set(&p, &routes, shared(budget - 1))
+                .unwrap()
+                .selected
+                .is_none()
+        );
+        let mut report = global::ParallelReport::default();
+        let mut n = 0;
+        ex.execute_set_parallel(
+            &p,
+            &routes,
+            global::Parallel {
+                limits: shared(budget),
+                workers: 3,
+            },
+            &Default::default(),
+            &mut report,
+            |v, s, bytes| {
+                let data = if v == t { &a } else { &b };
+                assert_eq!(bytes, &data[s.offset as usize..(s.offset + s.len) as usize]);
+                n += bytes.len();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(n, G * 2 + 732);
+        assert_eq!(report.set.charged, budget);
+        assert!(report.peak_buffer <= 3 * G as u64);
+        assert_eq!(seeder.join().unwrap(), [G]);
+        assert_eq!(
+            requested(log.join().unwrap().into_iter().skip(1).collect()),
+            [(2 * M, SIZE)]
+        );
+        let r = route.report();
+        assert_eq!(
+            (r.requests, r.payload_bytes, r.accepted_bytes),
+            (1, G as u64, G as u64)
+        );
+        eprintln!(
+            "mixed charged={budget} peak={} peer={r:?}",
+            report.peak_buffer
+        );
+    }
+
+    #[test]
+    fn journal_reuses_peer_group_before_http_tail_and_skips_stale_context() {
+        let d = sample_bytes();
+        let t = target(&d);
+        let (addr, seeder) = seed(Mode::Good, 1);
+        let wire = answer(&d, 2 * M, SIZE);
+        let n = wire.len() as u64;
+        let (base, log) = server(vec![(200, outboard(&d)), (200, wire)]);
+        let dir = tempdir().unwrap();
+        let s = public_session(&base, dir.path(), &d);
+        let mut o = options();
+        o.payload_budget = G as u64 - 1;
+        let mut cost = MetadataCost::default();
+        assert!(matches!(
+            s.prepare_peer_route(t, o, addr, &[range(G, 1)], 1, 1, &mut cost),
+            Err(Error::Limit)
+        ));
+        assert_eq!(cost.requests, 0);
+        let paid = s.prepare_import(M as u64, None).unwrap().outboard_bytes;
+        let peer = s
+            .prepare_peer_route(t, options(), addr, &[range(G, 1)], 1 << 30, 1, &mut cost)
+            .unwrap();
+        let input = [RouteInput::Peer(&peer)];
+        let mut r = settings(t, &input);
+        r.policy.paid_metadata = paid;
+        let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+        let other = Target {
+            scope: [5; 32],
+            ..t
+        };
+        let diff = Executor::new(&queue, REV, [(other, &s)]).unwrap();
+        assert!(matches!(
+            diff.preview_routed(&pending(&[req(other, G, G, 1)]), &settings(other, &input)),
+            Err(Error::Stale)
+        ));
+        let ex = Executor::new(&queue, REV, [(t, &s)]).unwrap();
+        let journal = Journal::open(&dir.path().join("stage"), REV.installation, [42; 32]).unwrap();
+        let mut tail = req(t, 2 * M, 731, 2);
+        tail.required = false;
+        let desired = pending(&[tail, req(t, G + 7, 1, 1)]);
+        let p = journal.resume(&desired, None).unwrap();
+        let budget = paid + G as u64 + n;
+        let opts = global::Adaptive {
+            parallel: global::Parallel {
+                limits: shared(budget),
+                workers: 2,
+            },
+            every_steps: 1,
+            max_updates: 2,
+        };
+        let choice = ex
+            .preview_set(&p, &[r], shared(budget))
+            .unwrap()
+            .selected
+            .unwrap();
+        assert_eq!(choice.routes[&t].required_network, G as u64);
+        let mut report = global::AdaptiveReport::default();
+        ex.stage_set(
+            &journal,
+            &p,
+            &[r],
+            opts,
+            p.estimate().staged_disk.unwrap(),
+            &Default::default(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.parallel.set.charged, budget);
+        assert_eq!(report.parallel.set.steps.len(), 2);
+        assert_eq!(report.parallel.set.steps[1].charged, n);
+        assert_eq!(seeder.join().unwrap(), [G]);
+        assert_eq!(log.join().unwrap().len(), 2);
+        assert_eq!(
+            journal.resume(&desired, None).unwrap().estimate().pending,
+            0
+        );
+        assert_eq!(journal.read_group(t, G as u64).unwrap(), d[G..2 * G]);
+        assert_eq!(journal.read_group(t, (2 * M) as u64).unwrap(), d[2 * M..]);
+        assert_eq!(peer.report().requests, 1);
+    }
+
+    #[test]
+    fn corrupt_peer_never_escapes_or_spends_unapproved_credit() {
+        for enough in [false, true] {
+            let d = sample_bytes();
+            let t = target(&d);
+            let (addr, h) = seed(Mode::Corrupt, 1);
+            let ids = install::indices(G, 2 * G);
+            let mut replies = vec![(200, b"KNP1".to_vec()), (200, install::pairs(&d, &ids))];
+            let wire = answer(&d, G, 2 * G);
+            let n = wire.len() as u64;
+            if enough {
+                replies.push((200, wire))
+            }
+            let (base, log) = server(replies);
+            let dir = tempdir().unwrap();
+            let s = public_session(&base, dir.path(), &d);
+            let mut cost = MetadataCost::default();
+            let peer = s
+                .prepare_peer_route(t, options(), addr, &[range(G, G)], 1 << 30, 1, &mut cost)
+                .unwrap();
+            let paid = cost.request_bytes + cost.response_bytes;
+            assert!(paid > 0);
+            let input = [RouteInput::Peer(&peer)];
+            let mut r = settings(t, &input);
+            let q = InstallQueue::new(1, G as u64, 0).unwrap();
+            let ex = Executor::new(&q, REV, [(t, &s)]).unwrap();
+            let p = pending(&[req(t, G, G, 1)]);
+            assert!(matches!(ex.preview_routed(&p, &r), Err(Error::Invalid)));
+            r.policy.paid_metadata = paid;
+            let cap = paid + G as u64 + n - u64::from(!enough);
+            let mut report = global::ParallelReport::default();
+            let mut out = Vec::new();
+            let result = ex.execute_set_parallel(
+                &p,
+                &[r],
+                global::Parallel {
+                    limits: shared(cap),
+                    workers: 1,
+                },
+                &Default::default(),
+                &mut report,
+                |_, _, b| {
+                    out.extend_from_slice(b);
+                    Ok(())
+                },
+            );
+            if enough {
+                result.unwrap();
+                assert_eq!(out, d[G..2 * G]);
+                assert_eq!(report.set.charged, cap)
+            } else {
+                assert!(matches!(result, Err(Error::Limit)));
+                assert!(out.is_empty());
+                assert_eq!(report.set.charged, paid + G as u64)
+            }
+            assert_eq!(peer.report().rejected_bytes, G as u64);
+            assert_eq!(h.join().unwrap(), [G]);
+            assert_eq!(log.join().unwrap().len(), 2 + usize::from(enough));
+        }
+    }
+}

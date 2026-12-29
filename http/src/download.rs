@@ -343,8 +343,8 @@ mod session;
 pub use session::scan;
 #[cfg(feature = "bittorrent")]
 pub use session::{
-    AdaptiveReport, AdaptiveSources, AdaptiveStats, PeerOptions, PeerReport, Peers, RouteStats,
-    UdpAnnounce, UdpReply,
+    AdaptiveReport, AdaptiveSources, AdaptiveStats, PeerOptions, PeerReport, PeerRoute, Peers,
+    RouteStats, UdpAnnounce, UdpReply,
 };
 pub use session::{
     BootstrapReport, ImportReport, IndexOptions, IndexReport, InstallCoverage, InstallEstimate,

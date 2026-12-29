@@ -109,6 +109,24 @@ kn_delivery_journal_publish заменяет один файл после пол
 После завершения вызовов используйте kn_delivery_journal_free.
 [Семантика восстановления и лимиты](../JOURNAL.md).
 
+### Компактный режим
+
+Сборки с `KN_HAS_COMPACT_JOURNAL` предоставляют
+`kn_delivery_journal_open_compact` и `kn_delivery_journal_migrate`.
+В C++17 для одного объекта используйте
+
+```cpp
+DeliveryJournal journal(DeliveryJournal::Compact{}, directory, revision.installation, secret);
+journal.migrate(queue, revision, target); // Повторить после прерывания переноса.
+auto work = journal.resume(desired);
+// Проверить бюджет и выполнить stage как выше.
+journal.publish(queue, revision, target, destination);
+```
+
+Каталог и назначение должны находиться на одном томе. Успешная публикация
+переименовывает промежуточный файл. После этого объект исключают из плана
+журнала. [Подробности переноса](../JOURNAL.md#компактный-журнал-и-освобождение-места).
+
 ## Пример интеграции
 
 [Полный пример C++17](examples/routed.cpp) запускается с изолированным узлом. [Тест на C](tests/delivery.c) показывает владение дескрипторами. [Тест C++17](tests/delivery.cpp) воспроизводит отмену одного назначения и повтор, исчезновение локального файла, ошибку записи и смену поколения.
@@ -192,3 +210,45 @@ python3 tests/routing/summarize.py < /tmp/kn-cpp-routing.log > /tmp/kn-cpp.csv
 | POST вернул 403 | 1 | 33 676 | 0,602 мс | 21,264 мс |
 
 [Отдельная серия](../tests/routing/cpp.csv) приведена в таблице. В [первой серии](../tests/routing/cpp-loaded.csv) одновременно шла сборка SDK, и разброс времени оказался выше. В обеих сериях совпали количество обращений, резервы и объём данных. При 403 содержимое не выдавалось, резерв сохранялся. Значения времени отдельных запусков Rust и C++ не позволяют выделить накладные расходы ABI.
+
+## Пиры в плане доставки
+
+Соберите библиотеку с функцией bittorrent и определите KN_BITTORRENT перед
+подключением заголовка. Макрос KN_HAS_DELIVERY_PEER сообщает о наличии
+объявлений. Требуется новая библиотека с этой функцией. ABI v1, размеры
+прежних структур и прежние вызовы сохранены.
+
+```cpp
+kn_metadata_cost cost{};
+kitsunebi::DeliveryPeer peer(session, cfg.target, opts, approved_address,
+                            ranges, 10000000, 2000, cost);
+auto input = peer.input();
+cfg.inputs = &input;
+cfg.input_count = 1;
+// Для цели без других уже оплаченных метаданных.
+cfg.paid_metadata = cost.request_bytes + cost.response_bytes;
+auto binding = kitsunebi::DeliveryPlan::bind(session, cfg);
+auto preview = plan.preview_set(queue, {binding}, limits);
+if (!preview.summary().feasible) return;
+kitsunebi::DeliverySetReport result;
+plan.execute_set(queue, {binding}, limits, result, writer);
+auto stats = peer.report();
+```
+
+В C11 вызовите kn_delivery_peer_prepare, затем kn_delivery_peer_input.
+Полученная структура заимствует дескриптор. Используйте её без изменений,
+поле data непрозрачно. Сохраняйте дескриптор и массив входов до возврата
+из вызовов. KN_ORIGIN_PEER обозначает источник, а поле transport описывает
+доставку остатка по HTTP. Счётчики доступны через kn_delivery_peer_report.
+Освободите дескриптор вызовом kn_delivery_peer_free.
+
+[Правила бюджета](../GLOBAL.md#этап-49-bittorrent-в-глобальном-плане)
+и [исполняемый пример](tests/peer.cpp) используют публичную раздачу по TCP.
+Для стенда адрес получен у изолированного UDP-трекера и сверяется с ожидаемым.
+
+```sh
+cargo build --locked -p kitsunebi-http-ffi --features bittorrent
+c++ -std=c++17 -Wall -Wextra -Werror -Iffi/include ffi/tests/peer.cpp -Ltarget/debug -Wl,-rpath,"$PWD/target/debug" -lkitsunebi_http_ffi -o target/debug/peer-test
+KN_TEST_ROUTED=1 python3 ffi/tests/peer.py target/debug/peer-test
+python3 ffi/tests/peer.py target/debug/peer-test
+```

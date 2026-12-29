@@ -244,6 +244,9 @@ public:
 #endif
         friend class DeliveryPlan;
         friend class InstallQueue;
+#ifdef KN_BITTORRENT
+        friend class DeliveryPeer;
+#endif
         friend class Client;
     public:
         using SourceReader = std::function<int64_t(uint32_t,uint64_t,uint8_t*,size_t)>;
@@ -1098,6 +1101,34 @@ public:
     }
 };
 
+#ifdef KN_BITTORRENT
+class DeliveryPeer {
+    std::unique_ptr<kn_delivery_peer, decltype(&kn_delivery_peer_free)>
+        peer_{nullptr, kn_delivery_peer_free};
+public:
+    DeliveryPeer(const Client::Session& session, kn_delivery_target target,
+                 const kn_peer_options& opts, const std::string& address,
+                 const std::vector<kn_extent>& ranges, uint64_t bps,
+                 uint64_t latency_us, kn_metadata_cost& cost) {
+        kn_delivery_peer* p = nullptr;
+        detail::check(kn_delivery_peer_prepare(session.handle_.get(), target, &opts,
+            detail::text(address), ranges.data(), ranges.size(), bps, latency_us, &cost, &p));
+        peer_.reset(p);
+    }
+    kn_delivery_input input() const & {
+        kn_delivery_input out{};
+        detail::check(kn_delivery_peer_input(peer_.get(), &out));
+        return out;
+    }
+    kn_delivery_input input() const && = delete;
+    kn_peer_report report() const {
+        kn_peer_report out{};
+        detail::check(kn_delivery_peer_report(peer_.get(), &out));
+        return out;
+    }
+};
+#endif
+
 class DeliveryHistory {
     friend class DeliveryJournal;
     friend class DeliveryPlan;
@@ -1253,6 +1284,17 @@ class DeliveryJournal {
     std::unique_ptr<kn_delivery_journal, decltype(&kn_delivery_journal_free)>
         journal_{nullptr, kn_delivery_journal_free};
 public:
+    struct Compact {};
+    DeliveryJournal(Compact, const std::string& directory, uint64_t installation, const kn_hash& secret) {
+        kn_delivery_journal* p = nullptr;
+        detail::check(kn_delivery_journal_open_compact(detail::text(directory), installation, &secret, &p));
+        journal_.reset(p);
+    }
+    void migrate(const InstallQueue& queue, kn_delivery_revision revision, kn_delivery_target target,
+                 const DeliveryCancel* stop = nullptr) const {
+        detail::check(kn_delivery_journal_migrate(journal_.get(), queue.q_.get(), revision, target,
+            stop ? stop->token_.get() : nullptr));
+    }
     DeliveryJournal(const std::string& directory, uint64_t installation, const kn_hash& secret) {
         kn_delivery_journal* p = nullptr;
         detail::check(kn_delivery_journal_open(detail::text(directory), installation, &secret, &p));

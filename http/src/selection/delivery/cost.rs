@@ -82,8 +82,20 @@ pub enum Source {
     Knd1,
     Knm1,
     Bootstrap,
+    #[cfg(feature = "bittorrent")]
+    Peer {
+        bps: u64,
+        latency_us: u64,
+    },
 }
 impl Source {
+    fn peer_price(self) -> Option<(u64, u64)> {
+        match self {
+            #[cfg(feature = "bittorrent")]
+            Self::Peer { bps, latency_us } => Some((bps, latency_us)),
+            _ => None,
+        }
+    }
     fn full(self) -> bool {
         matches!(self, Self::Knd1 | Self::Knm1 | Self::Bootstrap)
     }
@@ -545,12 +557,28 @@ impl Plan {
                 continue;
             }
             let split = left.partition_point(|r| r.required);
-            let base = offer.map(|o| o.work).unwrap_or_default();
-            let first = if left[..split].iter().map(|r| r.len).sum::<u64>() < required {
-                base
-            } else {
-                Work::default()
+            let source = offer.map(|o| o.source);
+            let peer = source.and_then(Source::peer_price);
+            let launch_bytes = required - left[..split].iter().map(|r| r.len).sum::<u64>();
+            // A peer supplies only pending groups. Split its reservation at
+            // the launch barrier, including a possible short last group.
+            let supplied_work = |n: u64| {
+                if n == 0 {
+                    Work::default()
+                } else if peer.is_some() {
+                    Work {
+                        transfer: n,
+                        requests: n.div_ceil(G),
+                        verify: n,
+                        buffer: n.min(G),
+                        ..Default::default()
+                    }
+                } else {
+                    offer.map(|o| o.work).unwrap_or_default()
+                }
             };
+            let base = supplied_work(supplied);
+            let first = supplied_work(launch_bytes);
             for mode in [Transport::Verified, Transport::Knr1, Transport::Bridge] {
                 let mut work = base;
                 let mut launch = first;
@@ -590,7 +618,6 @@ impl Plan {
                 {
                     continue;
                 }
-                let source = offer.map(|o| o.source);
                 let bytes = work.network()?;
                 let rejected = if source.is_some_and(Source::full) && selected != target.size {
                     Some(Rejection::WholeFileOnly)
@@ -606,8 +633,28 @@ impl Plan {
                     None
                 };
                 let price = hints.price(p, source, mode);
-                let total_us = price.time(work)?;
-                let required_us = price.time(launch)?;
+                let elapsed = |mut w: Work, part: Work| -> Result<u64> {
+                    let Some((bps, latency_us)) = peer else {
+                        return price.time(w);
+                    };
+                    if bps == 0 {
+                        return Err(Error::Invalid);
+                    }
+                    // Keep verification in the common work; price TCP separately.
+                    w.transfer -= part.transfer;
+                    w.requests -= part.requests;
+                    let tcp = Policy {
+                        network_bps: bps,
+                        latency_us,
+                        ..price
+                    };
+                    price
+                        .time(w)?
+                        .checked_add(tcp.time(Work { verify: 0, ..part })?)
+                        .ok_or(Error::Limit)
+                };
+                let total_us = elapsed(work, base)?;
+                let required_us = elapsed(launch, first)?;
                 let score = (
                     total_us,
                     required_us,

@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+mod route;
+pub use route::PeerRoute;
 mod adaptive;
 pub(super) use adaptive::History;
 pub use adaptive::{AdaptiveReport, AdaptiveSources, AdaptiveStats, RouteStats};

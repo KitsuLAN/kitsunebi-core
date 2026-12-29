@@ -18,6 +18,38 @@ unsafe extern "C" fn kn_delivery_journal_open(
     })
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn kn_delivery_journal_open_compact(
+    dir: *const c_char,
+    installation: u64,
+    key: Option<&Hash>,
+    out: Out<'_, *mut Journal>,
+) -> Status {
+    handle(out, || {
+        Journal::open_compact(
+            Path::new(unsafe { string(dir)? }),
+            installation,
+            key.ok_or(Error::Invalid)?.bytes,
+        )
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_delivery_journal_migrate(
+    j: Option<&Journal>,
+    queue: Option<&InstallQueue>,
+    rev: Version,
+    target: Object,
+    stop: Option<&Cancellation>,
+) -> Status {
+    run(|| {
+        j.ok_or(Error::Invalid)?.migrate(
+            queue.ok_or(Error::Invalid)?,
+            rev.into(),
+            target.into(),
+            stop,
+        )
+    })
+}
+#[unsafe(no_mangle)]
 extern "C" fn kn_delivery_journal_resume(
     j: Option<&Journal>,
     p: Option<&Plan>,

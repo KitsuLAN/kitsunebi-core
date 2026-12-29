@@ -16,8 +16,8 @@ pub use bootstrap::{
 };
 #[cfg(feature = "bittorrent")]
 pub use torrent::{
-    AdaptiveReport, AdaptiveSources, AdaptiveStats, PeerOptions, PeerReport, Peers, RouteStats,
-    UdpAnnounce, UdpReply,
+    AdaptiveReport, AdaptiveSources, AdaptiveStats, PeerOptions, PeerReport, PeerRoute, Peers,
+    RouteStats, UdpAnnounce, UdpReply,
 };
 mod pairs;
 mod sparse;

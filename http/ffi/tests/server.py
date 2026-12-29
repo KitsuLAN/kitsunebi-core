@@ -108,9 +108,19 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server, HTTPServer(("127.0.0.1", 0
             assert subprocess.check_output(cmd, timeout=15).strip() == b"pending=3 network=11 journal=35"
             assert dest.read_bytes() == data
             assert subprocess.check_output(cmd, timeout=15).strip() == b"pending=0 network=0 journal=0"
+            assert subprocess.check_output(cmd + ["compact"], timeout=15).strip() == b"pending=0 network=0 journal=0"
+            assert dest.read_bytes() == data
+            stage = work / "journal"
+            assert not list(stage.glob("*.knj1"))
+            assert [p.stat().st_size for p in stage.glob("*.part")] == [3]
+            assert [p.stat().st_size for p in stage.glob("*.knj2")] == [32]
             assert server.received == [digest, abc, abc]
+            # A consumed target is staged anew, the other remains available.
+            assert subprocess.check_output(cmd + ["compact"], timeout=15).strip() == b"pending=13 network=21 journal=45"
+            assert server.received == [digest, abc, abc, digest]
+            assert dest.read_bytes() == data
             server.staging = False
-            print("journal crash + retry + offline replay OK")
+            print("journal crash + retry + offline replay + compact staging OK")
         for phase in ("live", "withdrawn"):
             server.token = "pointer" if phase == "live" else "withdrawal"
             for binary in ("c", "cpp"):

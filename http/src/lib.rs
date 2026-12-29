@@ -29,8 +29,8 @@ pub use download::{
 };
 #[cfg(feature = "bittorrent")]
 pub use download::{
-    AdaptiveReport, AdaptiveSources, AdaptiveStats, PeerOptions, PeerReport, Peers, RouteStats,
-    UdpAnnounce, UdpReply,
+    AdaptiveReport, AdaptiveSources, AdaptiveStats, PeerOptions, PeerReport, PeerRoute, Peers,
+    RouteStats, UdpAnnounce, UdpReply,
 };
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 
