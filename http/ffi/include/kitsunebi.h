@@ -618,6 +618,13 @@ kn_result kn_delivery_completed_get(const kn_delivery_report *, size_t, kn_deliv
 /* Multi-target delivery. All bindings and nested inputs are borrowed through
    the synchronous call. Provide one distinct public HTTP session per target. */
 #define KN_HAS_DELIVERY_SET 1
+#define KN_HAS_DELIVERY_HISTORY 1
+typedef struct kn_delivery_history kn_delivery_history;
+/* Trusted UTF-8 directory, TTL 1..86400 seconds. Shared until all calls return.
+   Explicit atomic save returns the number of unexpired profiles. */
+kn_result kn_delivery_history_open(const char *, uint32_t, kn_delivery_history **);
+kn_result kn_delivery_history_save(const kn_delivery_history *, size_t *);
+void kn_delivery_history_free(kn_delivery_history *);
 typedef struct kn_delivery_set_report kn_delivery_set_report;
 typedef struct { const kn_session *session; kn_delivery_config config; } kn_delivery_binding;
 enum { KN_GOAL_LAUNCH=0, KN_GOAL_COMPLETE=1 };
@@ -662,11 +669,43 @@ typedef uint32_t (*kn_delivery_set_write)(void *, kn_delivery_target, kn_deliver
 kn_result kn_delivery_set_preview(const kn_delivery_plan *, const kn_queue *,
                                   const kn_delivery_binding *, size_t,
                                   const kn_delivery_set_options *, kn_delivery_set_report **);
+kn_result kn_delivery_set_preview_with_history(const kn_delivery_history *,
+                                  const kn_delivery_plan *, const kn_queue *,
+                                  const kn_delivery_binding *, size_t,
+                                  const kn_delivery_set_options *, kn_delivery_set_report **);
 /* Even on error, free any non-null partial report returned in out. */
 kn_result kn_delivery_set_execute(const kn_delivery_plan *, const kn_queue *,
                                   const kn_delivery_binding *, size_t,
                                   const kn_delivery_set_options *, const kn_delivery_token *, size_t,
                                   kn_delivery_set_write, void *, kn_delivery_set_report **out);
+kn_result kn_delivery_set_execute_with_history(const kn_delivery_history *,
+                                  const kn_delivery_plan *, const kn_queue *,
+                                  const kn_delivery_binding *, size_t,
+                                  const kn_delivery_set_options *, const kn_delivery_token *, size_t,
+                                  kn_delivery_set_write, void *, kn_delivery_set_report **out);
+/* Restartable staging of public groups. Private application directory, single
+   writer, persistent random secret held separately. No callbacks or passports.
+   Resume returns a new owned plan. Stage accepts KN_SET_ADAPTIVE only, history
+   and cancellation are optional. Free non-null partial reports on error. */
+#define KN_HAS_DELIVERY_JOURNAL 1
+typedef struct kn_delivery_journal kn_delivery_journal;
+kn_result kn_delivery_journal_open(const char *directory, uint64_t installation,
+                                   const kn_hash *secret, kn_delivery_journal **);
+void kn_delivery_journal_free(kn_delivery_journal *);
+kn_result kn_delivery_journal_resume(const kn_delivery_journal *, const kn_delivery_plan *,
+                                     const kn_delivery_cancel *, kn_delivery_plan **);
+kn_result kn_delivery_journal_bytes(const kn_delivery_plan *resumed, uint64_t *);
+kn_result kn_delivery_journal_stage(const kn_delivery_journal *, uint64_t journal_budget,
+                                    const kn_delivery_history *, const kn_delivery_plan *resumed,
+                                    const kn_queue *, const kn_delivery_binding *, size_t,
+                                    const kn_delivery_set_options *, const kn_delivery_token *, size_t,
+                                    kn_delivery_set_report **);
+/* One whole group. Aligned offset, exact writable length including a short tail. */
+kn_result kn_delivery_journal_read(const kn_delivery_journal *, kn_delivery_target,
+                                   uint64_t offset, uint8_t *, size_t);
+kn_result kn_delivery_journal_publish(const kn_delivery_journal *, const kn_queue *,
+                                      kn_delivery_revision, kn_delivery_target,
+                                      const char *destination, const kn_delivery_cancel *);
 void kn_delivery_set_report_free(kn_delivery_set_report *);
 kn_result kn_delivery_set_summary_get(const kn_delivery_set_report *, kn_delivery_set_summary *);
 kn_result kn_delivery_set_blocked_get(const kn_delivery_set_report *, size_t, kn_delivery_target *);

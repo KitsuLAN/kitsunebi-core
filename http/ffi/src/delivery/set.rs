@@ -169,9 +169,26 @@ impl From<AdaptiveReport> for SetReceipt {
     }
 }
 
+release!(kn_delivery_history_free, History);
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_delivery_history_open(
+    dir: *const c_char,
+    ttl: u32,
+    out: Out<'_, *mut History>,
+) -> Status {
+    handle(out, || {
+        History::open(Path::new(unsafe { string(dir)? }), ttl)
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_delivery_history_save(history: Option<&History>, out: Out<'_, usize>) -> Status {
+    output(out, || history.ok_or(Error::Invalid)?.save())
+}
+
 // Build the borrowed input slices in two passes. No recursion per target and
 // no foreign pointer arrays retained by a report or captured by worker threads.
 unsafe fn with_set<T>(
+    history: Option<&History>,
     plan: Option<&Plan>,
     queue: Option<&InstallQueue>,
     bindings: *const Binding,
@@ -193,6 +210,11 @@ unsafe fn with_set<T>(
         spans.push(unsafe { b.config.spans()? });
     }
     let ex = Executor::new(queue.ok_or(Error::Invalid)?, p.revision(), sessions)?;
+    let ex = if let Some(h) = history {
+        ex.with_history(h)
+    } else {
+        ex
+    };
     let inputs = raw
         .iter()
         .zip(&spans)
@@ -215,11 +237,23 @@ unsafe extern "C" fn kn_delivery_set_preview(
     options: Option<&Options>,
     out: Out<'_, *mut SetReceipt>,
 ) -> Status {
+    unsafe { kn_delivery_set_preview_with_history(None, plan, queue, bindings, n, options, out) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_delivery_set_preview_with_history(
+    history: Option<&History>,
+    plan: Option<&Plan>,
+    queue: Option<&InstallQueue>,
+    bindings: *const Binding,
+    n: usize,
+    options: Option<&Options>,
+    out: Out<'_, *mut SetReceipt>,
+) -> Status {
     handle(out, || {
         let limits = options.ok_or(Error::Invalid)?.limits()?;
         let mut r = AdaptiveReport::default();
         let preview = unsafe {
-            with_set(plan, queue, bindings, n, |ex, p, routes| {
+            with_set(history, plan, queue, bindings, n, |ex, p, routes| {
                 ex.preview_set(p, routes, limits)
             })?
         };
@@ -269,6 +303,26 @@ unsafe extern "C" fn kn_delivery_set_execute(
     ctx: *mut c_void,
     out: Out<'_, *mut SetReceipt>,
 ) -> Status {
+    unsafe {
+        kn_delivery_set_execute_with_history(
+            None, plan, queue, bindings, n, options, tokens, m, writer, ctx, out,
+        )
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_delivery_set_execute_with_history(
+    history: Option<&History>,
+    plan: Option<&Plan>,
+    queue: Option<&InstallQueue>,
+    bindings: *const Binding,
+    n: usize,
+    options: Option<&Options>,
+    tokens: *const Token,
+    m: usize,
+    writer: Option<WriteSet>,
+    ctx: *mut c_void,
+    out: Out<'_, *mut SetReceipt>,
+) -> Status {
     run(|| {
         let slot = out.ok_or(Error::Invalid)?;
         slot.write(ptr::null_mut());
@@ -289,28 +343,32 @@ unsafe extern "C" fn kn_delivery_set_execute(
         let write = move |t, s, b: &[u8]| cb.invoke(t, s, b);
         let mut report = AdaptiveReport::default();
         let result = unsafe {
-            with_set(plan, queue, bindings, n, |ex, p, routes| match o.mode {
-                0 => ex.execute_set(p, routes, limits, &cancel, &mut report.parallel.set, write),
-                1 => ex.execute_set_parallel(
-                    p,
-                    routes,
-                    parallel,
-                    &cancel,
-                    &mut report.parallel,
-                    write,
-                ),
-                _ => ex.execute_set_adaptive(
-                    p,
-                    routes,
-                    Adaptive {
+            with_set(history, plan, queue, bindings, n, |ex, p, routes| {
+                match o.mode {
+                    0 => {
+                        ex.execute_set(p, routes, limits, &cancel, &mut report.parallel.set, write)
+                    }
+                    1 => ex.execute_set_parallel(
+                        p,
+                        routes,
                         parallel,
-                        every_steps: o.every_steps,
-                        max_updates: o.max_updates,
-                    },
-                    &cancel,
-                    &mut report,
-                    write,
-                ),
+                        &cancel,
+                        &mut report.parallel,
+                        write,
+                    ),
+                    _ => ex.execute_set_adaptive(
+                        p,
+                        routes,
+                        Adaptive {
+                            parallel,
+                            every_steps: o.every_steps,
+                            max_updates: o.max_updates,
+                        },
+                        &cancel,
+                        &mut report,
+                        write,
+                    ),
+                }
             })
         };
         if report.parallel.set.preview.is_some() {
@@ -416,3 +474,5 @@ extern "C" fn kn_delivery_set_update_get(
         })
     })
 }
+
+mod journal;

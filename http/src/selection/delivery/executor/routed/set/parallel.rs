@@ -64,6 +64,57 @@ impl Executor<'_> {
         self.parallel_run(plan, routes, options, tokens, report, write, None)
     }
 
+    /// Stage complete verified groups once per target, independent of consumer
+    /// slices. A changed coverage map requires a fresh preview before any I/O
+    /// against the network. The journal budget is separate from route scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_set(
+        &self,
+        journal: &Journal,
+        resumed: &Plan,
+        routes: &[Routing<'_>],
+        options: Adaptive,
+        journal_budget: u64,
+        tokens: &BTreeMap<u64, Cancellation>,
+        report: &mut AdaptiveReport,
+    ) -> Result<()> {
+        *report = AdaptiveReport::default();
+        let _guard = journal.acquire()?;
+        if self.revision != resumed.revision() {
+            return Err(Error::Stale);
+        }
+        drop(self.queue.writer(self.revision.generation)?);
+        if resumed.estimate().staged_disk.ok_or(Error::Stale)? > journal_budget {
+            return Err(Error::Limit);
+        }
+        // Stop a long rescan if all consumers cancel. Check at most one
+        // live token per group; cancellation is monotonic.
+        let mut live = resumed.requests().iter().peekable();
+        let rechecked = journal.scan(resumed, || {
+            while live
+                .peek()
+                .is_some_and(|r| tokens.get(&r.consumer).is_some_and(Cancellation::cancelled))
+            {
+                live.next();
+            }
+            if !resumed.requests().is_empty() && live.peek().is_none() {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        })?;
+        if rechecked != *resumed {
+            return Err(Error::Stale);
+        }
+        let mut staging = Executor::new(
+            self.queue,
+            self.revision,
+            self.sessions.iter().map(|(&t, &s)| (t, s)),
+        )?;
+        staging.history = self.history;
+        staging.journal = Some(journal);
+        staging.execute_set_adaptive(resumed, routes, options, tokens, report, |_, _, _| Ok(()))
+    }
+
     /// Reprice only untouched targets. The original preview remains available.
     pub fn execute_set_adaptive(
         &self,
@@ -245,6 +296,20 @@ impl Executor<'_> {
         });
         let s = state.into_inner().unwrap();
         if let (Some((_, samples, updates)), Some(f)) = (adaptive, s.feedback) {
+            // Learn after workers join. A step never reprices itself, and no
+            // profile lock is held during callbacks or queue admission.
+            if let Some(history) = self.history {
+                for ((step, m), links) in s.report.set.steps.iter().zip(&f.samples).zip(&f.traffic)
+                {
+                    history.record(
+                        self.sessions[&step.target],
+                        step.target,
+                        m,
+                        links,
+                        step.result.choices.last().and_then(|q| q.source),
+                    );
+                }
+            }
             *samples = f.samples;
             *updates = f.updates;
         }

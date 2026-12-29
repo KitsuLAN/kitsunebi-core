@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use super::super::Journal;
+use super::super::history::{Hints, Traffic};
 use super::super::{
     Coverage, Run, Verified,
     cost::{self, Offer, Policy, Quote, Source, Transport},
@@ -48,6 +50,7 @@ pub struct RoutedReport {
 }
 
 struct Sink<'a, F> {
+    journal: Option<&'a Journal>,
     queue: &'a InstallQueue,
     tokens: &'a BTreeMap<u64, Cancellation>,
     write: F,
@@ -77,6 +80,12 @@ impl<'a, F: FnMut(Target, Slice, &[u8]) -> Result<()>> Sink<'a, F> {
             return Err(Error::Integrity);
         }
         let _writer = self.queue.writer(self.original.revision().generation)?;
+        if let Some(journal) = self.journal {
+            if self.stopped() {
+                return Err(Error::Cancelled);
+            }
+            journal.store(self.target, at, data)?;
+        }
         for s in group.slices() {
             let out = self.report.delivery.consumers.get_mut(&s.consumer).unwrap();
             if out.error.is_some()
@@ -124,16 +133,18 @@ impl<'a, F: FnMut(Target, Slice, &[u8]) -> Result<()>> Sink<'a, F> {
         policy: Policy,
         covered: &[Range<u64>],
         gap_left: &mut u64,
-        mut sample: Option<&mut Measurement>,
+        trace: Option<&mut Trace>,
     ) -> Result<()> {
         let cap = window(policy);
         let batch = packet.len() > 1;
+        let mut sample = trace.map(|t| (&mut t.sample, &mut t.links[usize::from(batch)]));
         let wire = if batch {
             cost::batch(packet, cap, |_| {})?.0.transfer
         } else {
             cost::verified(&packet[0], cap)?.transfer
         };
         let mut reader = None;
+        let mut opened = Duration::ZERO;
         for (i, &r) in packet.iter().enumerate() {
             let _permit = self.permit(r, r.len)?;
             if i == 0 {
@@ -143,30 +154,56 @@ impl<'a, F: FnMut(Target, Slice, &[u8]) -> Result<()>> Sink<'a, F> {
                 match s.route_open(packet) {
                     Ok(stream) => reader = Some(stream),
                     Err(e @ Error::Status(404 | 405 | 501)) if batch => {
-                        if let Some(m) = sample.as_deref_mut() {
+                        if let Some((m, l)) = sample.as_mut() {
+                            l.failures += 1;
+                            l.unsupported = true;
                             m.unsupported_batch = true;
                         }
                         // Unsupported endpoint. The POST body has already been sent.
                         self.report.charged -= wire - (6 + 16 * packet.len() as u64);
                         return Err(e);
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if matches!(e, Error::Transport | Error::Status(500..=599)) {
+                            if let Some((_, l)) = sample.as_mut() {
+                                l.failures += 1;
+                            }
+                        }
+                        return Err(e);
+                    }
                 }
-                if let (Some(m), Some(start)) = (sample.as_deref_mut(), start) {
-                    m.open_time += start.elapsed();
+                if let (Some((m, _)), Some(start)) = (sample.as_mut(), start) {
+                    opened = start.elapsed();
+                    m.open_time += opened;
                     m.opens += 1;
                 }
             }
             let start = sample.as_ref().map(|_| Instant::now());
-            let chunks =
-                s.route_part(reader.as_mut().unwrap(), &r, batch, i + 1 == packet.len())?;
-            if let (Some(m), Some(start)) = (sample.as_deref_mut(), start) {
-                m.network_time += start.elapsed();
-                m.network_bytes = m.network_bytes.saturating_add(if batch {
+            let chunks = s
+                .route_part(reader.as_mut().unwrap(), &r, batch, i + 1 == packet.len())
+                .inspect_err(|e| {
+                    if matches!(e, Error::Transport) {
+                        if let Some((_, l)) = sample.as_mut() {
+                            l.failures += 1;
+                        }
+                    }
+                })?;
+            if let (Some((m, l)), Some(start)) = (sample.as_mut(), start) {
+                let elapsed = start.elapsed();
+                // Credit an opening only once the entire response verified.
+                if i + 1 == packet.len() {
+                    l.elapsed += opened;
+                    l.opens += 1;
+                }
+                l.reading += elapsed;
+                m.network_time += elapsed;
+                let bytes = if batch {
                     cost::verified(&r, cap)?.transfer + 24
                 } else {
                     wire
-                });
+                };
+                l.bytes += bytes;
+                m.network_bytes = m.network_bytes.saturating_add(bytes);
             }
             for (n, data) in chunks.iter().enumerate() {
                 let at = r.offset + n as u64 * G;
@@ -220,6 +257,11 @@ fn packets(
 }
 
 mod set;
+#[derive(Default)]
+struct Trace {
+    sample: Measurement,
+    links: [Traffic; 2],
+}
 struct Fixed<'a, 'pool> {
     credit: Option<&'a mut set::Credit<'pool>>,
     quote: Option<&'a Quote>,
@@ -227,13 +269,19 @@ struct Fixed<'a, 'pool> {
     phase: Option<bool>,
 }
 fn measurement<'a>(fixed: &'a mut Option<Fixed<'_, '_>>) -> Option<&'a mut Measurement> {
-    fixed.as_mut()?.credit.as_mut()?.sample.as_mut()
+    Some(&mut fixed.as_mut()?.credit.as_mut()?.sample.as_mut()?.sample)
 }
 impl<'a> Executor<'a> {
     /// Compare the same bindings, generation and queue limits used at execution.
     pub fn preview_routed(&self, original: &Plan, route: &Routing<'_>) -> Result<cost::Comparison> {
-        let (_, policy, offers) = self.prepare(original, route)?;
-        original.compare_routes(route.target, policy, &offers)
+        let (s, policy, offers) = self.prepare(original, route)?;
+        original.compare_with_hints(route.target, policy, &offers, self.hints(s, route.target)?)
+    }
+    fn hints(&self, s: &Session, t: Target) -> Result<Hints> {
+        match self.history {
+            Some(h) => h.hints(s, t),
+            None => Ok(Hints::default()),
+        }
     }
 
     fn prepare(
@@ -343,6 +391,7 @@ impl<'a> Executor<'a> {
             .collect();
         order.sort_unstable();
         let mut sink = Sink {
+            journal: self.journal,
             queue: self.queue,
             tokens,
             write,
@@ -415,7 +464,8 @@ impl<'a> Executor<'a> {
                     policy.buffer_budget = c.buffer;
                     policy.temporary_budget = c.temporary;
                 }
-                let comparison = current.compare_routes(t, policy, &offers)?;
+                let comparison =
+                    current.compare_with_hints(t, policy, &offers, self.hints(s, t)?)?;
                 let Some(choice) = comparison.best().cloned() else {
                     sink.report.needed = comparison
                         .alternatives
@@ -598,7 +648,9 @@ impl<'a> Executor<'a> {
                             policy,
                             &covered,
                             &mut gap_left,
-                            measurement(&mut fixed),
+                            fixed
+                                .as_mut()
+                                .and_then(|f| f.credit.as_mut()?.sample.as_mut()),
                         ) {
                             Err(e @ (Error::Status(404 | 405 | 501) | Error::Transport))
                                 if batch =>

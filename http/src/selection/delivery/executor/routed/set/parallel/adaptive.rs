@@ -2,9 +2,18 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[derive(Default)]
+struct Live {
+    network: [bool; 2],
+    disk: bool,
+    decode: bool,
+}
+
 pub(super) struct Feedback {
+    live: BTreeMap<Target, Live>,
     options: Adaptive,
     started: BTreeSet<Target>,
+    pub(super) traffic: Vec<[Traffic; 2]>,
     pub(super) samples: Vec<Measurement>,
     pub(super) updates: Vec<Reprice>,
 }
@@ -13,14 +22,16 @@ impl Feedback {
     pub(super) fn new(options: Adaptive) -> Self {
         Self {
             options,
+            live: Default::default(),
             started: BTreeSet::new(),
+            traffic: vec![],
             samples: vec![],
             updates: vec![],
         }
     }
-    pub(super) fn begin(&mut self, t: Target) -> Measurement {
+    pub(super) fn begin(&mut self, t: Target) -> Trace {
         self.started.insert(t);
-        Measurement::default()
+        Trace::default()
     }
 }
 
@@ -41,11 +52,15 @@ impl State<'_> {
         ex: &Executor<'_>,
         original: &Plan,
         completed: Target,
-        sample: Measurement,
+        trace: Trace,
         pool: &Mutex<u64>,
         limits: Limits,
     ) -> Result<()> {
         let f = self.feedback.as_mut().unwrap();
+        let sample = trace.sample;
+        if ex.history.is_some() {
+            f.traffic.push(trace.links);
+        }
         f.samples.push(sample);
         if self.error.is_some()
             || f.updates.len() >= f.options.max_updates
@@ -61,10 +76,21 @@ impl State<'_> {
             {
                 continue;
             }
+            let same = ex.sessions[&target].route_endpoint()? == endpoint;
+            if ex.history.is_some() {
+                let live = f.live.entry(target).or_default();
+                live.disk |= sample.local_bytes > 0;
+                live.decode |= sample.decoded_bytes > 0;
+                if same {
+                    for (flag, link) in live.network.iter_mut().zip(f.traffic.last().unwrap()) {
+                        *flag |= link.opens > 0;
+                    }
+                }
+            }
             let p = &mut route.policy;
             p.disk_bps = rate(p.disk_bps, sample.local_bytes, sample.local_time);
             p.decode_bps = rate(p.decode_bps, sample.decoded_bytes, sample.apply_time);
-            if ex.sessions[&target].route_endpoint()? == endpoint {
+            if same {
                 p.network_bps = rate(p.network_bps, sample.network_bytes, sample.network_time);
                 if sample.opens > 0 {
                     let observed = sample.open_time.as_micros() / sample.opens as u128;
@@ -115,7 +141,12 @@ impl State<'_> {
         let mut paid = 0u64;
         for t in &untouched {
             let route = &self.routes[t];
-            let mut c = ex.preview_routed(&remaining, route)?;
+            let (session, policy, offers) = ex.prepare(&remaining, route)?;
+            let mut hints = ex.hints(session, *t)?;
+            if let Some(live) = f.live.get(t) {
+                hints.prefer_live(live.network, live.disk, live.decode);
+            }
+            let mut c = remaining.compare_with_hints(*t, policy, &offers, hints)?;
             // A missing file is a hint only. Successful reads still require verification.
             c.alternatives
                 .retain(|q| match q.offer.map(|i| &route.inputs[i]) {

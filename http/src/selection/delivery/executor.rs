@@ -108,6 +108,8 @@ impl Drop for Leader<'_, '_> {
 /// Concurrent calls may share buffers. Callbacks must not reenter the queue.
 pub struct Executor<'a> {
     queue: &'a InstallQueue,
+    history: Option<&'a super::History>,
+    journal: Option<&'a super::Journal>,
     revision: Revision,
     sessions: BTreeMap<Target, &'a Session>,
     active: Registry<'a>,
@@ -133,9 +135,17 @@ impl<'a> Executor<'a> {
             queue,
             revision,
             sessions,
+            history: None,
+            journal: None,
             active: Default::default(),
             joins: AtomicU64::new(0),
         })
+    }
+
+    /// Use saved estimates for quotes. Only adaptive set execution collects new observations.
+    pub fn with_history(mut self, history: &'a super::History) -> Self {
+        self.history = Some(history);
+        self
     }
 
     /// Includes subscriptions to queued work that subsequently retried admission.

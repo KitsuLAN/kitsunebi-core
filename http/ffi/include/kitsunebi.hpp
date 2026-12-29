@@ -940,6 +940,7 @@ public:
     }
 };
 class InstallQueue {
+    friend class DeliveryJournal;
     friend class DeliveryPlan;
     std::unique_ptr<kn_queue,decltype(&kn_queue_free)> q_{nullptr,kn_queue_free};
     void control(uint32_t op,uint64_t epoch=0) const {
@@ -1007,6 +1008,7 @@ public:
 };
 
 class DeliveryCancel {
+    friend class DeliveryJournal;
     std::unique_ptr<kn_delivery_cancel, decltype(&kn_delivery_cancel_free)>
         token_{nullptr, kn_delivery_cancel_free};
 public:
@@ -1050,6 +1052,7 @@ public:
 };
 
 class DeliverySetReport {
+    friend class DeliveryJournal;
     friend class DeliveryPlan;
     std::unique_ptr<kn_delivery_set_report, decltype(&kn_delivery_set_report_free)>
         report_{nullptr, kn_delivery_set_report_free};
@@ -1095,7 +1098,26 @@ public:
     }
 };
 
+class DeliveryHistory {
+    friend class DeliveryJournal;
+    friend class DeliveryPlan;
+    std::unique_ptr<kn_delivery_history, decltype(&kn_delivery_history_free)>
+        history_{nullptr, kn_delivery_history_free};
+public:
+    DeliveryHistory(const std::string& directory, uint32_t ttl_seconds) {
+        kn_delivery_history* h = nullptr;
+        detail::check(kn_delivery_history_open(detail::text(directory), ttl_seconds, &h));
+        history_.reset(h);
+    }
+    size_t save() const {
+        size_t count = 0;
+        detail::check(kn_delivery_history_save(history_.get(), &count));
+        return count;
+    }
+};
+
 class DeliveryPlan {
+    friend class DeliveryJournal;
 public:
     using SetWriter = std::function<uint32_t(kn_delivery_target, kn_delivery_piece,
                                              const uint8_t*, size_t)>;
@@ -1103,6 +1125,7 @@ public:
 private:
     std::unique_ptr<kn_delivery_plan, decltype(&kn_delivery_plan_free)>
         plan_{nullptr, kn_delivery_plan_free};
+    explicit DeliveryPlan(kn_delivery_plan* p) { plan_.reset(p); }
     struct SetCallback {
         const SetWriter& write;
         std::exception_ptr failure;
@@ -1181,6 +1204,29 @@ public:
         if (cb.failure) std::rethrow_exception(cb.failure);
         detail::check(status);
     }
+    DeliverySetReport preview_set_with_history(const DeliveryHistory& history, const InstallQueue& queue,
+                                  const std::vector<kn_delivery_binding>& bindings,
+                                  const kn_delivery_set_options& options) const {
+        DeliverySetReport result;
+        kn_delivery_set_report* p = nullptr;
+        auto status = kn_delivery_set_preview_with_history(history.history_.get(), plan_.get(), queue.q_.get(), bindings.data(),
+                                              bindings.size(), &options, &p);
+        result.report_.reset(p);
+        detail::check(status);
+        return result;
+    }
+    void execute_set_with_history(const DeliveryHistory& history, const InstallQueue& queue, const std::vector<kn_delivery_binding>& bindings,
+                     const kn_delivery_set_options& options, DeliverySetReport& result,
+                     const SetWriter& writer, const std::vector<kn_delivery_token>& tokens = {}) const {
+        SetCallback cb{writer, {}};
+        kn_delivery_set_report* p = nullptr;
+        auto status = kn_delivery_set_execute_with_history(history.history_.get(), plan_.get(), queue.q_.get(), bindings.data(),
+            bindings.size(), &options, tokens.data(), tokens.size(),
+            writer ? SetCallback::invoke : nullptr, &cb, &p);
+        result.report_.reset(p);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(status);
+    }
     DeliveryReport compare(const InstallQueue& queue, const Client::Session& session,
                            const kn_delivery_config& options) const {
         DeliveryReport result;
@@ -1202,4 +1248,51 @@ public:
         detail::check(status);
     }
 };
+
+class DeliveryJournal {
+    std::unique_ptr<kn_delivery_journal, decltype(&kn_delivery_journal_free)>
+        journal_{nullptr, kn_delivery_journal_free};
+public:
+    DeliveryJournal(const std::string& directory, uint64_t installation, const kn_hash& secret) {
+        kn_delivery_journal* p = nullptr;
+        detail::check(kn_delivery_journal_open(detail::text(directory), installation, &secret, &p));
+        journal_.reset(p);
+    }
+    DeliveryPlan resume(const DeliveryPlan& plan, const DeliveryCancel* stop = nullptr) const {
+        kn_delivery_plan* p = nullptr;
+        detail::check(kn_delivery_journal_resume(journal_.get(), plan.plan_.get(),
+                                                  stop ? stop->token_.get() : nullptr, &p));
+        return DeliveryPlan(p);
+    }
+    static uint64_t bytes(const DeliveryPlan& resumed) {
+        uint64_t n = 0;
+        detail::check(kn_delivery_journal_bytes(resumed.plan_.get(), &n));
+        return n;
+    }
+    void stage(const DeliveryPlan& resumed, const InstallQueue& queue,
+               const std::vector<kn_delivery_binding>& bindings,
+               const kn_delivery_set_options& options, uint64_t journal_budget,
+               DeliverySetReport& report, const std::vector<kn_delivery_token>& tokens = {},
+               const DeliveryHistory* history = nullptr) const {
+        kn_delivery_set_report* p = nullptr;
+        auto status = kn_delivery_journal_stage(journal_.get(), journal_budget,
+            history ? history->history_.get() : nullptr, resumed.plan_.get(), queue.q_.get(),
+            bindings.data(), bindings.size(), &options, tokens.data(), tokens.size(), &p);
+        report.report_.reset(p);
+        detail::check(status);
+    }
+    std::vector<uint8_t> read_group(kn_delivery_target target, uint64_t offset) const {
+        if (offset >= target.size) throw std::invalid_argument("group offset");
+        auto n = target.size - offset;
+        std::vector<uint8_t> data(n < 16384 ? n : 16384);
+        detail::check(kn_delivery_journal_read(journal_.get(), target, offset, data.data(), data.size()));
+        return data;
+    }
+    void publish(const InstallQueue& queue, kn_delivery_revision revision, kn_delivery_target target,
+                 const std::string& destination, const DeliveryCancel* stop = nullptr) const {
+        detail::check(kn_delivery_journal_publish(journal_.get(), queue.q_.get(), revision, target,
+            detail::text(destination), stop ? stop->token_.get() : nullptr));
+    }
+};
+
 } // namespace kitsunebi

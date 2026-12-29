@@ -478,6 +478,15 @@ impl Plan {
         p: Policy,
         offers: &[Offer],
     ) -> Result<Comparison> {
+        self.compare_with_hints(target, p, offers, Default::default())
+    }
+    pub(super) fn compare_with_hints(
+        &self,
+        target: Target,
+        p: Policy,
+        offers: &[Offer],
+        hints: super::history::Hints,
+    ) -> Result<Comparison> {
         if [p.network_bps, p.disk_bps, p.verify_bps, p.decode_bps].contains(&0)
             || !self.requests().iter().any(|q| q.target == target)
         {
@@ -596,8 +605,9 @@ impl Plan {
                 } else {
                     None
                 };
-                let total_us = p.time(work)?;
-                let required_us = p.time(launch)?;
+                let price = hints.price(p, source, mode);
+                let total_us = price.time(work)?;
+                let required_us = price.time(launch)?;
                 let score = (
                     total_us,
                     required_us,

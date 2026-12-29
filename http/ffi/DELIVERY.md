@@ -47,6 +47,68 @@ plan.execute_set(queue, bindings, options, result, write_target, tokens);
 * Для адаптивного режима `sample(i)` соответствует шагу с тем же индексом. Длительности измерений заданы в наносекундах, прогнозы времени — в микросекундах. `update(i)` показывает размер пересчитанной части и изменение сетевого резерва. Итоговый расход уже включает метаданные, повторно складывать вложенные расходы не нужно.
 * Токен действует на номер потребителя во всём наборе. При повторе создайте свежий токен, перепроверьте промежуточные данные и учтите предыдущие расходы. [Тест C++17](tests/delivery.cpp) показывает отмену, повтор и сохранение отчёта при исключении. [Тест C11](tests/delivery.c) проверяет отказ до загрузки и независимое владение отчётами.
 
+## История доставки
+
+С этапа 47 доступен макрос `KN_HAS_DELIVERY_HISTORY`. ABI v1 и прежние
+структуры сохранены. Для новых функций требуется обновлённая библиотека.
+[Полный пример](examples/history.cpp) запускается через `sh ffi/tests/run.sh`.
+
+```cpp
+DeliveryHistory history(profile_directory, 3600);
+auto preview = plan.preview_set_with_history(history, queue, bindings, options);
+if (!preview.summary().feasible) return;
+DeliverySetReport result;
+plan.execute_set_with_history(history, queue, bindings, options, result, write_target, tokens);
+const auto profiles = history.save();
+```
+
+В C11 вызовите `kn_delivery_history_open` с путём UTF-8 и TTL в секундах.
+Передайте полученный указатель первым аргументом
+`kn_delivery_set_preview_with_history` и `kn_delivery_set_execute_with_history`.
+Остальные параметры и владение отчётом совпадают с обычными вызовами.
+В режиме KN_SET_ADAPTIVE исполнитель обновляет оценки в памяти. Сохраните
+их через `kn_delivery_history_save` с выходным указателем на size_t для
+числа контекстов. После завершения всех вызовов освободите профиль через
+`kn_delivery_history_free`. Сохранение явно вызывается приложением, в том
+числе после частичного исполнения. Ошибка сохранения не отменяет доставку.
+[Ограничения, TTL и измерения](../GLOBAL.md#этап-47-история-доставки).
+
+## Журнал установки
+
+Макрос `KN_HAS_DELIVERY_JOURNAL` и новые функции дополняют ABI v1. Для них
+нужна соответствующая сборка библиотеки. [Пример C++17](examples/journal.cpp)
+проходит через реальный останов процесса в `sh ffi/tests/run.sh`.
+
+```cpp
+DeliveryJournal journal(directory, revision.installation, secret);
+auto work = journal.resume(desired);
+auto cost = DeliveryJournal::bytes(work);
+options.mode = KN_SET_ADAPTIVE;
+auto preview = work.preview_set(queue, bindings, options);
+if (!preview.summary().feasible || cost > approved_disk) return;
+options.network = preview.summary().network;
+DeliverySetReport report;
+journal.stage(work, queue, bindings, options, cost, report, tokens);
+if (journal.resume(desired).estimate().pending == 0)
+    journal.publish(queue, revision, target, destination);
+```
+
+Перед расчётом задайте разрешённый сетевой бюджет и положительные workers,
+every_steps и max_updates. Для совместного использования истории вызывайте
+preview_set_with_history и передайте указатель на тот же DeliveryHistory
+последним параметром stage.
+
+Из C11 откройте kn_delivery_journal_open в закрытом каталоге с отдельным
+32-байтовым ключом, сохранённым приложением. kn_delivery_journal_resume
+возвращает новый план. Освободите его через kn_delivery_plan_free.
+kn_delivery_journal_bytes сообщает объём записи. kn_delivery_journal_stage
+принимает только KN_SET_ADAPTIVE. Ненулевой отчёт освобождайте даже при
+ошибке. При KN_STALE пересчитайте план. kn_delivery_journal_read принимает
+выровненное смещение и точную длину группы, включая короткий хвост.
+kn_delivery_journal_publish заменяет один файл после полной проверки.
+После завершения вызовов используйте kn_delivery_journal_free.
+[Семантика восстановления и лимиты](../JOURNAL.md).
+
 ## Пример интеграции
 
 [Полный пример C++17](examples/routed.cpp) запускается с изолированным узлом. [Тест на C](tests/delivery.c) показывает владение дескрипторами. [Тест C++17](tests/delivery.cpp) воспроизводит отмену одного назначения и повтор, исчезновение локального файла, ошибку записи и смену поколения.

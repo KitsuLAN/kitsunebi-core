@@ -894,6 +894,208 @@ mod adaptive {
     }
 
     #[test]
+    fn history_reopens_on_new_object_without_reusing_content_or_permissions() {
+        let dir = tempdir().unwrap();
+        let a = vec![80; G];
+        let b = vec![81; G];
+        let (t, u) = (target(&a), target(&b));
+        let (base, log) = server_with_hook(vec![(200, answer(&a, 0, G))], |_| {
+            thread::sleep(std::time::Duration::from_millis(40))
+        });
+        let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+        let opts = options(M as u64);
+        let mut report = AdaptiveReport::default();
+        {
+            let history = History::open(dir.path(), 600).unwrap();
+            let sa = public_session(&base, dir.path(), &a);
+            let ex = Executor::new(&queue, REV, [(t, &sa)])
+                .unwrap()
+                .with_history(&history);
+            ex.execute_set_adaptive(
+                &pending(&[req(t, 0, G, 1)]),
+                &[settings(t, &[])],
+                opts,
+                &Default::default(),
+                &mut report,
+                |_, _, d| {
+                    assert_eq!(d, a);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(history.save().unwrap(), 1);
+        }
+        assert_eq!(log.join().unwrap().len(), 1);
+        let file = dir.path().join("delivery-history.v1");
+        let mut bytes = fs::read(&file).unwrap();
+        let data = std::str::from_utf8(&bytes[32..]).unwrap();
+        assert!(!data.contains(&base) && !data.contains(&blake3::hash(&a).to_hex().to_string()));
+        let path = dir.path().join("candidate");
+        fs::write(&path, &b).unwrap();
+        let spans = std::iter::once(0..u.size).collect::<Vec<_>>();
+        let inputs = [RouteInput::LocalPath(&path, None, &spans)];
+        let history = History::open(dir.path(), 600).unwrap();
+        let configured = |v| {
+            let mut r = settings(v, &inputs);
+            r.policy.network_bps = 1 << 30;
+            r.policy.latency_us = 0;
+            r.policy.disk_bps = 2 << 20;
+            r
+        };
+        let check = |url: &str, v: Target, h: &History| {
+            let sb = public_session(url, dir.path(), &b);
+            let ex = Executor::new(&queue, REV, [(v, &sb)])
+                .unwrap()
+                .with_history(h);
+            let plan = pending(&[req(v, 0, G, 1)]);
+            let preview = ex
+                .preview_set(&plan, &[configured(v)], opts.parallel.limits)
+                .unwrap();
+            preview.selected.unwrap().routes[&v].source
+        };
+        assert_eq!(check(&base, u, &history), Some(Source::Local));
+        assert_eq!(
+            check(
+                &base,
+                Target {
+                    scope: [2; 32],
+                    ..u
+                },
+                &history
+            ),
+            None
+        );
+        assert_eq!(
+            check(
+                &base,
+                Target {
+                    representation: 2,
+                    ..u
+                },
+                &history
+            ),
+            None
+        );
+        assert_eq!(check("http://127.0.0.1:1", u, &history), None);
+        let sb = public_session(&base, dir.path(), &b);
+        let ex = Executor::new(&queue, REV, [(u, &sb)])
+            .unwrap()
+            .with_history(&history);
+        let plan = pending(&[req(u, 0, G, 1)]);
+        ex.execute_set_adaptive(
+            &plan,
+            &[configured(u)],
+            opts,
+            &Default::default(),
+            &mut report,
+            |_, _, d| {
+                assert_eq!(d, b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(report.parallel.set.charged, 0);
+        assert_eq!(report.samples[0].local_bytes, G as u64);
+        let mut invalid = configured(u);
+        invalid.policy.network_bps = 0;
+        assert!(matches!(
+            ex.preview_set(&plan, &[invalid], opts.parallel.limits),
+            Err(Error::Invalid)
+        ));
+        bytes[0] ^= 1;
+        fs::write(file, bytes).unwrap();
+        assert_eq!(
+            check(&base, u, &History::open(dir.path(), 600).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn history_prices_failed_knr1_without_disabling_routes_or_relaxing_caps() {
+        let data = vec![77; 3 * G];
+        let t = target(&data);
+        let (base, log) = server(vec![
+            (404, vec![]),
+            (200, answer(&data, 0, G)),
+            (200, answer(&data, 2 * G, 3 * G)),
+        ]);
+        let dir = tempdir().unwrap();
+        let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+        let plan = pending(&[req(t, 0, G, 1), req(t, 2 * G, G, 2)]);
+        let route = settings(t, &[]);
+        let opts = options(M as u64);
+        {
+            let history = History::open(dir.path(), 3600).unwrap();
+            let s = public_session(&base, dir.path(), &data);
+            let ex = Executor::new(&queue, REV, [(t, &s)])
+                .unwrap()
+                .with_history(&history);
+            let mut r = AdaptiveReport::default();
+            ex.execute_set_adaptive(
+                &plan,
+                &[route],
+                opts,
+                &Default::default(),
+                &mut r,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+            assert!(r.samples[0].unsupported_batch);
+            assert_eq!(history.save().unwrap(), 1);
+        }
+        assert_eq!(log.join().unwrap().len(), 3);
+        let history = History::open(dir.path(), 3600).unwrap();
+        let s = public_session(&base, dir.path(), &data);
+        let ex = Executor::new(&queue, REV, [(t, &s)])
+            .unwrap()
+            .with_history(&history);
+        let cmp = ex.preview_routed(&plan, &route).unwrap();
+        assert_eq!(cmp.best().unwrap().transport, cost::Transport::Verified);
+        assert!(
+            cmp.alternatives
+                .iter()
+                .any(|q| q.transport == cost::Transport::Knr1)
+        );
+        let mut restricted = route;
+        restricted.policy.knr1 = false;
+        restricted.policy.network_budget = 0;
+        let cmp = ex.preview_routed(&plan, &restricted).unwrap();
+        assert!(cmp.best().is_none());
+        assert!(
+            cmp.alternatives
+                .iter()
+                .all(|q| q.transport != cost::Transport::Knr1)
+        );
+    }
+
+    #[test]
+    fn history_distinguishes_denial_from_service_failure() {
+        for status in [403, 503] {
+            let dir = tempdir().unwrap();
+            let h = History::open(dir.path(), 60).unwrap();
+            let a = vec![12; G];
+            let t = target(&a);
+            let (base, log) = server(vec![(status, vec![])]);
+            let s = public_session(&base, dir.path(), &a);
+            let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+            let ex = Executor::new(&queue, REV, [(t, &s)])
+                .unwrap()
+                .with_history(&h);
+            let result = ex.execute_set_adaptive(
+                &pending(&[req(t, 0, G, 1)]),
+                &[settings(t, &[])],
+                options(M as u64),
+                &Default::default(),
+                &mut AdaptiveReport::default(),
+                |_, _, _| panic!(),
+            );
+            assert!(matches!(result,Err(Error::Status(c)) if c==status));
+            assert_eq!(h.save().unwrap(), usize::from(status == 503));
+            assert_eq!(log.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn slow_verified_read_switches_only_untouched_target_to_local() {
         for adaptive in [false, true] {
             let mut times: Vec<_> = (0..5).map(|_| slow_read(adaptive)).collect();
@@ -1164,5 +1366,309 @@ mod adaptive {
         assert!(!report.updates.is_empty());
         assert_eq!(log.join().unwrap().len(), 2);
         assert_eq!(log2.join().unwrap().len(), 1);
+    }
+}
+
+mod journal {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+    fn options(network: u64) -> global::Adaptive {
+        global::Adaptive {
+            parallel: global::Parallel {
+                limits: shared(network),
+                workers: 2,
+            },
+            every_steps: 1,
+            max_updates: 3,
+        }
+    }
+
+    #[test]
+    fn cancelled_second_phase_leaves_verified_prefix_only() {
+        let d = vec![11; G + 731];
+        let t = target(&d);
+        let mut tail = req(t, G, 731, 1);
+        tail.required = false;
+        let desired = pending(&[req(t, 0, G, 1), tail]);
+        let dir = tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("stage"), REV.installation, [42; 32]).unwrap();
+        let work = journal.resume(&desired, None).unwrap();
+        let stop = Cancellation::default();
+        let tokens = std::collections::BTreeMap::from([(1, stop.clone())]);
+        let (base, log) = server_with_hook(
+            vec![(200, answer(&d, 0, G)), (200, answer(&d, G, d.len()))],
+            move |n| {
+                if n == 2 {
+                    stop.cancel()
+                }
+            },
+        );
+        let s = public_session(&base, dir.path(), &d);
+        let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+        let ex = Executor::new(&queue, REV, [(t, &s)]).unwrap();
+        let mut report = global::AdaptiveReport::default();
+        let mut run = |p: &Plan| {
+            ex.stage_set(
+                &journal,
+                p,
+                &[settings(t, &[])],
+                options(M as u64),
+                M as u64,
+                &tokens,
+                &mut report,
+            )
+        };
+        assert!(matches!(run(&work), Err(Error::Cancelled)));
+        assert_eq!(log.join().unwrap().len(), 2);
+        let after = journal.resume(&desired, None).unwrap();
+        assert_eq!(after.estimate().pending, 731);
+        assert_eq!(after.estimate().required_pending, 0);
+        assert!(matches!(run(&after), Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn empty_publication_checks_root_and_installation() {
+        let dir = tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("stage"), REV.installation, [7; 32]).unwrap();
+        let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+        let t = target(&[]);
+        let dest = dir.path().join("installed");
+        fs::write(&dest, b"old").unwrap();
+        let wrong = Revision {
+            installation: 2,
+            ..REV
+        };
+        assert!(matches!(
+            journal.publish(&queue, wrong, t, &dest, None),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            journal.publish(&queue, REV, Target { root: [0; 32], ..t }, &dest, None),
+            Err(Error::Integrity)
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        journal.publish(&queue, REV, t, &dest, None).unwrap();
+        assert_eq!(fs::metadata(dest).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn restart_rechecks_changed_groups_and_reuses_only_common_components() {
+        let d = vec![42; 2 * G + 731];
+        let t = target(&d);
+        let b = vec![80; G];
+        let u = target(&b);
+        let dir = tempdir().unwrap();
+        let storage = dir.path().join("journal");
+        let open = || Journal::open(&storage, REV.installation, [13; 32]).unwrap();
+        let dest = dir.path().join("installed");
+        fs::write(&dest, b"old").unwrap();
+        let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+        let opts = options(M as u64);
+        let mut report = global::AdaptiveReport::default();
+        {
+            // Diagnostics may claim an object is already installed. No journal record yet.
+            let p = plan(
+                REV,
+                &[req(t, 9, 13, 1), req(t, 1, 7, 2)],
+                Coverage {
+                    revision: REV,
+                    ranges: &[Verified {
+                        target: t,
+                        offset: 0,
+                        len: G as u64,
+                    }],
+                },
+            )
+            .unwrap();
+            let j = open();
+            let work = j.resume(&p, None).unwrap();
+            assert_eq!(work.estimate().pending, G as u64);
+            let budget = work.estimate().staged_disk.unwrap();
+            assert_eq!(budget, G as u64 + 32);
+            let (base, log) = server(vec![(200, answer(&d, 0, G))]);
+            let sa = public_session(&base, dir.path(), &d);
+            let ex = Executor::new(&queue, REV, [(t, &sa)]).unwrap();
+            let routes = [settings(t, &[])];
+            assert!(matches!(
+                ex.stage_set(
+                    &j,
+                    &work,
+                    &routes,
+                    opts,
+                    budget - 1,
+                    &Default::default(),
+                    &mut report
+                ),
+                Err(Error::Limit)
+            ));
+            ex.stage_set(
+                &j,
+                &work,
+                &routes,
+                opts,
+                budget,
+                &Default::default(),
+                &mut report,
+            )
+            .unwrap();
+            assert_eq!(log.join().unwrap().len(), 1);
+            assert_eq!(j.read_group(t, 0).unwrap(), d[..G]);
+            assert!(matches!(
+                j.publish(&queue, REV, t, &dest, None),
+                Err(Error::Integrity)
+            ));
+            assert_eq!(fs::read(&dest).unwrap(), b"old");
+        }
+        let rev = Revision {
+            snapshot: [8; 32],
+            ..REV
+        };
+        let full = plan(
+            rev,
+            &[req(t, 0, d.len(), 3), req(u, 0, G, 4)],
+            Coverage {
+                revision: rev,
+                ranges: &[],
+            },
+        )
+        .unwrap();
+        let j = open();
+        let work = j.resume(&full, None).unwrap();
+        assert_eq!(work.estimate().local_verified, G as u64);
+        assert_eq!(work.estimate().pending, (2 * G + 731) as u64);
+        assert_eq!(
+            work.estimate().staged_disk,
+            Some((2 * G + 731 + 3 * 32) as u64)
+        );
+        let other = Journal::open(&storage, REV.installation, [12; 32]).unwrap();
+        assert_eq!(
+            other.resume(&full, None).unwrap().estimate().local_verified,
+            0
+        );
+        for changed in [
+            Target {
+                scope: [1; 32],
+                ..t
+            },
+            Target {
+                representation: 4,
+                ..t
+            },
+            Target { root: [0; 32], ..t },
+        ] {
+            assert_eq!(
+                j.resume(&pending(&[req(changed, 0, G, 1)]), None)
+                    .unwrap()
+                    .estimate()
+                    .local_verified,
+                0
+            );
+        }
+        let cache = tempdir().unwrap();
+        let (base, log) = server(vec![(200, answer(&d, G, d.len()))]);
+        let (base2, log2) = server(vec![(200, answer(&b, 0, G))]);
+        let sa = public_session(&base, cache.path(), &d);
+        let sb = public_session(&base2, cache.path(), &b);
+        let ex = Executor::new(&queue, rev, [(t, &sa), (u, &sb)]).unwrap();
+        let routes = [settings(t, &[]), settings(u, &[])];
+        // The cap must accommodate both missing groups in a single verified response.
+        let queue2 = InstallQueue::new(2, 4 * G as u64, 0).unwrap();
+        let ex2 = Executor::new(&queue2, rev, [(t, &sa), (u, &sb)]).unwrap();
+        let cap = work.estimate().staged_disk.unwrap();
+        assert!(matches!(
+            ex.stage_set(
+                &j,
+                &work,
+                &routes,
+                options(0),
+                cap,
+                &Default::default(),
+                &mut report
+            ),
+            Err(Error::Limit)
+        ));
+        ex2.stage_set(
+            &j,
+            &work,
+            &routes,
+            opts,
+            cap,
+            &Default::default(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(requested(log.join().unwrap()), [(G, d.len())]);
+        assert_eq!(log2.join().unwrap().len(), 1);
+        let done = j.resume(&full, None).unwrap();
+        assert_eq!(done.estimate().pending, 0);
+        assert_eq!(j.read_group(t, (2 * G) as u64).unwrap(), d[2 * G..]);
+        let stop = Cancellation::default();
+        stop.cancel();
+        assert!(matches!(
+            j.resume(&full, Some(&stop)),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            j.publish(&queue, rev, t, &dest, Some(&stop)),
+            Err(Error::Cancelled)
+        ));
+        queue.freeze();
+        assert!(matches!(
+            j.publish(&queue, rev, t, &dest, None),
+            Err(Error::Stale)
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        let path = fs::read_dir(&storage)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.metadata().unwrap().len() > 2 * G as u64)
+            .unwrap();
+        let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start((G + 32) as u64)).unwrap();
+        f.write_all(b"X").unwrap();
+        drop(f);
+        assert!(matches!(
+            ex2.stage_set(
+                &j,
+                &done,
+                &routes,
+                opts,
+                cap,
+                &Default::default(),
+                &mut report
+            ),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            j.publish(&queue2, rev, t, &dest, None),
+            Err(Error::Integrity)
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        let repair = j.resume(&full, None).unwrap();
+        assert_eq!(repair.estimate().pending, G as u64);
+        let (base, log) = server(vec![(200, answer(&d, G, 2 * G))]);
+        let sa = public_session(&base, cache.path(), &d);
+        let ex = Executor::new(&queue2, rev, [(t, &sa), (u, &sb)]).unwrap();
+        ex.stage_set(
+            &j,
+            &repair,
+            &routes,
+            opts,
+            G as u64 + 32,
+            &Default::default(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(requested(log.join().unwrap()), [(G, 2 * G)]);
+        j.publish(&queue2, rev, t, &dest, None).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), d);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len((2 * (G + 32) + 731 + 5) as u64)
+            .unwrap();
+        assert_eq!(j.resume(&full, None).unwrap().estimate().pending, 731);
     }
 }

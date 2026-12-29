@@ -48,8 +48,8 @@ impl Profile {
 }
 
 impl Session {
-    fn tuning_key(&self, dir: &Path) -> Result<([u8; 32], std::path::PathBuf)> {
-        if self.private || dir.as_os_str().is_empty() {
+    pub(crate) fn tuning_scope(&self) -> Result<[u8; 32]> {
+        if self.private {
             return Err(Error::Invalid);
         }
         let mut hasher = blake3::Hasher::new();
@@ -71,7 +71,13 @@ impl Session {
         } else {
             add(&self.http()?.base);
         }
-        let key = hasher.finalize();
+        Ok(*hasher.finalize().as_bytes())
+    }
+    fn tuning_key(&self, dir: &Path) -> Result<([u8; 32], std::path::PathBuf)> {
+        if dir.as_os_str().is_empty() {
+            return Err(Error::Invalid);
+        }
+        let key = blake3::Hash::from(self.tuning_scope()?);
         Ok((*key.as_bytes(), dir.join(format!("tuning-{key}.v1"))))
     }
 

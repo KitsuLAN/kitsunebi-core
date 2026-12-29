@@ -6,6 +6,8 @@ import struct
 import subprocess
 import sys
 import threading
+import time
+import statistics
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -17,6 +19,15 @@ work = Path(sys.argv[1])
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if getattr(self.server, "staging", False):
+            self.server.received.append(self.path.split("/")[-2])
+            if len(self.server.received) == 2:
+                self.server.blocked.set()
+                self.server.release.wait(15)
+                return
+        if getattr(self.server, "measure", False):
+            self.server.requests += 1
+            time.sleep(0.020)
         status = 200
         if self.path.startswith("/v1/ns/"):
             if self.headers["Authorization"] == "Bearer fixture":
@@ -57,6 +68,49 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server, HTTPServer(("127.0.0.1", 0
             if (work / name).exists():
                 subprocess.run([work / name, f"http://127.0.0.1:{server.server_port}",
                                 digest, *args], check=True, timeout=30)
+        if (work / "history-cpp").exists():
+            server.measure = True
+            server.requests = 0
+            local = work / "history.bin"
+            local.write_bytes(data)
+            times = {21: [], 0: []}
+            for i in range(5):
+                for expected in (21, 0):
+                    before = server.requests
+                    out = subprocess.check_output(
+                        [work / "history-cpp", f"http://127.0.0.1:{server.server_port}",
+                         digest, local, work / f"profile-{i}"], timeout=30)
+                    estimate, charged, us = map(int, out.split())
+                    assert estimate == charged == expected
+                    assert server.requests - before == int(expected > 0)
+                    times[expected].append(us)
+            server.measure = False
+            for n, samples in times.items():
+                print(f"history bytes={n} median_us={statistics.median(samples)} runs={samples}")
+        if (work / "journal-cpp").exists():
+            server.staging = True
+            server.received = []
+            server.blocked = threading.Event()
+            server.release = threading.Event()
+            dest = work / "installed"
+            dest.write_bytes(b"previous")
+            cmd = [work / "journal-cpp", f"http://127.0.0.1:{server.server_port}",
+                   digest, abc, work / "journal", dest]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE) as child:
+                try:
+                    assert server.blocked.wait(10)
+                finally:
+                    child.kill()
+                    child.wait(timeout=5)
+                    server.release.set()
+                assert child.stdout.read().strip() == b"pending=16 network=32 journal=80"
+            assert dest.read_bytes() == b"previous"
+            assert subprocess.check_output(cmd, timeout=15).strip() == b"pending=3 network=11 journal=35"
+            assert dest.read_bytes() == data
+            assert subprocess.check_output(cmd, timeout=15).strip() == b"pending=0 network=0 journal=0"
+            assert server.received == [digest, abc, abc]
+            server.staging = False
+            print("journal crash + retry + offline replay OK")
         for phase in ("live", "withdrawn"):
             server.token = "pointer" if phase == "live" else "withdrawal"
             for binary in ("c", "cpp"):

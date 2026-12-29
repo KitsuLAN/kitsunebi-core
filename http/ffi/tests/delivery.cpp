@@ -121,6 +121,16 @@ int main(int argc, char** argv) {
     retry.execute_set(parallel,{one},opts,group,write_set,{again.bind(2)});
     assert(group.detail(0).consumer(0).delivered == 13);
     assert(stopped.consumer(0).status.code == KN_CANCELLED);
+    static_assert(!std::is_copy_constructible_v<DeliveryHistory>);
+    const auto directory = std::string(argv[3]) + ".history";
+    DeliveryHistory history(directory, 600);
+    opts.mode = KN_SET_ADAPTIVE;
+    opts.every_steps = opts.max_updates = 1;
+    retry.execute_set_with_history(history, parallel, {one}, opts, group, write_set);
+    assert(group.sample(0).local_bytes == 13 && history.save() == 1);
+    DeliveryHistory reopened(directory, 600);
+    auto warm = retry.preview_set_with_history(reopened, parallel, {one}, opts);
+    assert(reopened.save() == 1 && warm.route(0).quote.source == KN_ORIGIN_LOCAL);
     cfg.revision.installation++;
     try { plan.compare(queue,session,cfg); assert(false); }
     catch (const Error& e) { assert(e.result.code == KN_STALE); }
