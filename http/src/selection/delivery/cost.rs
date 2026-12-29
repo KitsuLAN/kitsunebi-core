@@ -272,6 +272,9 @@ pub struct Quote {
     pub work: Work,
     pub total_us: u64,
     pub required_us: u64,
+    /// Subsets of work.network() and extra, reserved for the launch phase.
+    pub required_network: u64,
+    pub required_extra: u64,
     pub rejected: Option<Rejection>,
 }
 #[derive(Debug)]
@@ -544,6 +547,7 @@ impl Plan {
                 let mut launch = first;
                 let mut extra = 0;
                 let mut batches = 0;
+                let mut required_extra = 0;
                 for (mandatory, part) in [(true, &left[..split]), (false, &left[split..])] {
                     let cost = match mode {
                         Transport::Verified => {
@@ -568,6 +572,7 @@ impl Plan {
                     };
                     work.append(cost)?;
                     if mandatory {
+                        required_extra = extra;
                         launch.append(cost)?
                     }
                 }
@@ -624,6 +629,8 @@ impl Plan {
                     work,
                     total_us,
                     required_us,
+                    required_network: launch.network()?,
+                    required_extra,
                     rejected,
                 });
             }

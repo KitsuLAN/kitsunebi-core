@@ -198,22 +198,9 @@ fn damaged_batch_does_not_retry_or_issue_bad_bytes() {
 }
 #[test]
 fn pinned_delta_is_staged_once_and_fanned_out() {
-    let d = vec![11; M];
+    let (d, old, patch, catalog) = patch_fixture();
     let t = target(&d);
-    let old = vec![13; M];
     let id = (*blake3::hash(&old).as_bytes(), M as u64);
-    let mut patch = vec![];
-    delta::build_with_spans(
-        id,
-        (t.root, t.size),
-        [],
-        std::io::Cursor::new(&old),
-        d.as_slice(),
-        &mut patch,
-    )
-    .unwrap();
-    let desc = |b: &[u8]| serde_json::json!({"blake3":blake3::hash(b).to_string(),"size":b.len()});
-    let catalog=serde_json::to_vec(&serde_json::json!({"format":"kitsunebi-update/1","from":desc(&old),"to":desc(&d),"artifacts":{"knd1":desc(&patch)}})).unwrap();
     let (base, log) = server(vec![(200, catalog), (200, answer(&patch, 0, patch.len()))]);
     let dir = tempdir().unwrap();
     let source = dir.path().join("old");
@@ -311,4 +298,546 @@ fn retry_limit_and_cancellation_stop_before_second_request() {
         assert_eq!(report.replans, 0);
         assert_eq!(log.join().unwrap().len(), 1);
     }
+}
+
+fn shared(network: u64) -> global::Limits {
+    global::Limits {
+        network,
+        buffer: 4 << 20,
+        temporary: 4 << 20,
+        goal: global::Goal::Launch,
+        max_states: 100,
+    }
+}
+#[test]
+fn shared_budget_pins_direct_route_and_orders_launch_before_tail() {
+    let a = vec![42; 3 * G + 731];
+    let b = vec![33; G];
+    let (t, u) = (target(&a), target(&b));
+    let mut tail = req(t, 3 * G, 731, 1);
+    tail.required = false;
+    let mut other = req(u, 0, G, 2);
+    other.rank = 1;
+    let p = pending(&[tail, other, req(t, 0, G, 1), req(t, 2 * G, G, 1)]);
+    let responses = vec![
+        (200, answer(&a, 0, G)),
+        (200, answer(&a, 2 * G, 3 * G)),
+        (200, answer(&b, 0, G)),
+        (200, answer(&a, 3 * G, a.len())),
+    ];
+    let budget = responses.iter().map(|(_, b)| b.len() as u64).sum::<u64>() + 7;
+    let (base, log) = server(responses);
+    let dir = tempdir().unwrap();
+    let sa = public_session(&base, dir.path(), &a);
+    let sb = public_session(&base, dir.path(), &b);
+    let queue = InstallQueue::new(1, 4 * M as u64, 0).unwrap();
+    let ex = Executor::new(&queue, REV, [(t, &sa), (u, &sb)]).unwrap();
+    let mut opts = settings(t, &[]);
+    opts.policy.paid_metadata = 7;
+    assert_eq!(
+        ex.preview_routed(&p, &opts)
+            .unwrap()
+            .best()
+            .unwrap()
+            .transport,
+        cost::Transport::Knr1
+    );
+    let routes = [settings(u, &[]), opts];
+    let mut report = global::SetReport::default();
+    let tokens = Default::default();
+    assert!(matches!(
+        ex.execute_set(
+            &p,
+            &routes,
+            shared(budget - 1),
+            &tokens,
+            &mut report,
+            |_, _, _| panic!()
+        ),
+        Err(Error::Limit)
+    ));
+    assert!(report.steps.is_empty());
+    assert_eq!(
+        report.preview.as_ref().unwrap().minimum_network,
+        Some(budget)
+    );
+    let mut sent = vec![];
+    ex.execute_set(
+        &p,
+        &routes,
+        shared(budget),
+        &tokens,
+        &mut report,
+        |obj, s, data| {
+            let source = if obj == t { &a } else { &b };
+            assert_eq!(data, &source[s.offset as usize..][..data.len()]);
+            sent.push((obj, s.offset));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(sent, [(t, 0), (t, 2 * G as u64), (u, 0), (t, 3 * G as u64)]);
+    assert_eq!(report.charged, budget);
+    assert_eq!(report.steps.len(), 3);
+    assert!(report.steps.iter().all(|s| s.reserved == s.charged));
+    assert_eq!(log.join().unwrap().len(), 4);
+}
+
+#[test]
+fn failed_cache_cannot_consume_next_targets_credit() {
+    let a = vec![23; G];
+    let b = vec![24; G];
+    let (t, u) = (target(&a), target(&b));
+    let mut other = req(u, 0, G, 2);
+    other.rank = 1;
+    let p = pending(&[req(t, 0, G, 1), other]);
+    let dir = tempdir().unwrap();
+    let sa = public_session("http://127.0.0.1:1", dir.path(), &a);
+    let sb = public_session("http://127.0.0.1:1", dir.path(), &b);
+    let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+    let ex = Executor::new(&queue, REV, [(t, &sa), (u, &sb)]).unwrap();
+    let spans = std::iter::once(0..t.size).collect::<Vec<_>>();
+    let inputs = [RouteInput::Cache(&spans)];
+    let routes = [settings(t, &inputs), settings(u, &[])];
+    let mut report = global::SetReport::default();
+    let n = answer(&b, 0, G).len() as u64;
+    assert!(matches!(
+        ex.execute_set(
+            &p,
+            &routes,
+            shared(n),
+            &Default::default(),
+            &mut report,
+            |_, _, _| panic!()
+        ),
+        Err(Error::Limit)
+    ));
+    assert_eq!(report.charged, 0);
+    assert_eq!(report.steps.len(), 1);
+    assert_eq!(report.steps[0].result.needed, Some(n));
+}
+
+#[test]
+fn batch_fallback_survives_phase_boundary() {
+    let d = vec![46; 7 * G];
+    let t = target(&d);
+    let mut replies = vec![(404, vec![])];
+    let mut requests = vec![];
+    for i in [0, 2, 4, 6] {
+        let mut r = req(t, i * G, G, 1);
+        r.required = i < 4;
+        requests.push(r);
+        replies.push((200, answer(&d, i * G, (i + 1) * G)));
+    }
+    let expected = 38 + replies.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
+    let (base, log) = server(replies);
+    let dir = tempdir().unwrap();
+    let s = public_session(&base, dir.path(), &d);
+    let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+    let ex = Executor::new(&queue, REV, [(t, &s)]).unwrap();
+    let mut report = global::SetReport::default();
+    let mut count = 0;
+    ex.execute_set(
+        &pending(&requests),
+        &[settings(t, &[])],
+        shared(M as u64),
+        &Default::default(),
+        &mut report,
+        |_, _, _| {
+            count += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(report.steps[0].result.replans, 1);
+    assert_eq!(report.steps[1].result.replans, 0);
+    assert_eq!(count, 4);
+    assert_eq!(report.charged, expected);
+    assert_eq!(log.join().unwrap().len(), 5);
+}
+
+#[test]
+fn shared_slack_cannot_borrow_the_same_objects_tail_credit() {
+    let d = vec![22; 2 * G];
+    let t = target(&d);
+    let mut tail = req(t, G, G, 2);
+    tail.required = false;
+    let p = pending(&[req(t, 0, G, 1), tail]);
+    let dir = tempdir().unwrap();
+    let s = public_session("http://127.0.0.1:1", dir.path(), &d);
+    let queue = InstallQueue::new(1, G as u64, 0).unwrap();
+    let ex = Executor::new(&queue, REV, [(t, &s)]).unwrap();
+    let spans = std::iter::once(0..G as u64).collect::<Vec<_>>();
+    let inputs = [RouteInput::Cache(&spans)];
+    let mut route = settings(t, &inputs);
+    route.policy.network_budget = answer(&d, G, 2 * G).len() as u64;
+    let mut report = global::SetReport::default();
+    let status = ex.execute_set(
+        &p,
+        &[route],
+        shared(M as u64),
+        &Default::default(),
+        &mut report,
+        |_, _, _| panic!(),
+    );
+    assert!(matches!(status, Err(Error::Limit)));
+    assert_eq!(report.charged, 0);
+    assert_eq!(report.steps.len(), 1);
+    assert_eq!(report.steps[0].result.replans, 1);
+}
+
+mod parallel_set {
+    use super::*;
+    use global::{Parallel, ParallelReport};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    fn run_delayed(workers: usize, groups: usize, delay: u64) -> Duration {
+        let data: Vec<_> = (1..=4).map(|i| vec![i; G]).collect();
+        let dir = tempdir().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let mut logs = vec![];
+        let mut bytes = 0;
+        let sessions: Vec<_> = data
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let (active, peak, ready) = (active.clone(), peak.clone(), ready.clone());
+                let body = answer(d, 0, G);
+                bytes += body.len() as u64;
+                let (base, log) = server_with_hook(vec![(200, body)], move |_| {
+                    if i >= 2 {
+                        assert_eq!(ready.load(Ordering::SeqCst), 2);
+                    }
+                    let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    // Synchronize the first two requests without an unbounded barrier.
+                    if delay == 0 && i < 2 && workers.min(groups) > 1 {
+                        let start = Instant::now();
+                        while peak.load(Ordering::SeqCst) < 2
+                            && start.elapsed() < Duration::from_secs(3)
+                        {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(delay));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+                logs.push(log);
+                public_session(&base, dir.path(), d)
+            })
+            .collect();
+        let targets: Vec<_> = data.iter().map(|d| target(d)).collect();
+        let routes: Vec<_> = targets.iter().map(|&t| settings(t, &[])).collect();
+        let requests: Vec<_> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut r = req(t, 0, G, i as u64);
+                r.required = i < 2;
+                r
+            })
+            .collect();
+        let plan = pending(&requests);
+        let queue = InstallQueue::new(2, 4 * G as u64, 0).unwrap();
+        let ex = Executor::new(&queue, REV, targets.into_iter().zip(&sessions)).unwrap();
+        let mut limits = shared(bytes);
+        limits.buffer = (groups * G) as u64;
+        let mut report = ParallelReport::default();
+        let mut count = 0;
+        let start = Instant::now();
+        ex.execute_set_parallel(
+            &plan,
+            &routes,
+            Parallel { limits, workers },
+            &Default::default(),
+            &mut report,
+            |_, s, b| {
+                assert_eq!(b, data[s.consumer as usize]);
+                if s.required {
+                    ready.fetch_add(1, Ordering::SeqCst);
+                }
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        for log in logs {
+            assert_eq!(log.join().unwrap().len(), 1)
+        }
+        assert_eq!(count, 4);
+        assert_eq!(report.set.charged, bytes);
+        let expected = workers.min(groups).min(2);
+        assert!(report.peak_active <= expected);
+        assert_eq!(report.peak_buffer, (report.peak_active * G) as u64);
+        if delay == 0 {
+            assert_eq!(peak.load(Ordering::SeqCst), expected);
+            assert_eq!(report.peak_active, expected);
+        }
+        assert_eq!(report.peak_temporary, 0);
+        elapsed
+    }
+
+    #[test]
+    fn parallel_admission_and_launch_barrier() {
+        run_delayed(4, 4, 0);
+        run_delayed(2, 1, 0);
+        run_delayed(1, 2, 0);
+    }
+
+    #[test]
+    fn delayed_loopback() {
+        for workers in [1, 2] {
+            let mut times: Vec<_> = (0..5).map(|_| run_delayed(workers, 2, 20)).collect();
+            times.sort();
+            eprintln!("workers={workers} elapsed={times:?}");
+        }
+    }
+
+    #[test]
+    fn smaller_retry_releases_credit_for_a_different_target() {
+        let d = vec![15; 3 * G];
+        let b = [72; 78];
+        let (t, u) = (target(&d), target(&b));
+        let mut tail = req(u, 0, b.len(), 2);
+        tail.required = false;
+        let p = pending(&[req(t, 0, G, 1), req(t, 2 * G, G, 1), tail]);
+        let replies = vec![
+            (404, vec![]),
+            (200, answer(&d, 0, G)),
+            (200, answer(&d, 2 * G, 3 * G)),
+            (200, answer(&b, 0, b.len())),
+        ];
+        let bytes = 38 + replies.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
+        let (base, log) = server(replies);
+        let dir = tempdir().unwrap();
+        let sa = public_session(&base, dir.path(), &d);
+        let sb = public_session(&base, dir.path(), &b);
+        let queue = InstallQueue::new(2, 2 * G as u64, 0).unwrap();
+        let ex = Executor::new(&queue, REV, [(t, &sa), (u, &sb)]).unwrap();
+        let ranges = std::iter::once(0..u.size).collect::<Vec<_>>();
+        let inputs = [RouteInput::Cache(&ranges)];
+        let mut a = settings(t, &[]);
+        a.policy.paid_metadata = 17;
+        let mut report = ParallelReport::default();
+        let opts = Parallel {
+            workers: 2,
+            limits: shared(bytes + 17),
+        };
+        ex.execute_set_parallel(
+            &p,
+            &[a, settings(u, &inputs)],
+            opts,
+            &Default::default(),
+            &mut report,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.set.charged, bytes + 17);
+        let steps = &report.set.steps;
+        assert_eq!(steps[0].reserved - steps[0].charged, 86);
+        assert_eq!((steps[1].reserved, steps[1].charged), (0, 86));
+        assert_eq!(log.join().unwrap().len(), 4);
+    }
+    #[test]
+    fn concurrent_misses_cannot_double_spend() {
+        let d = vec![82; G];
+        let t = target(&d);
+        let u = Target {
+            scope: [2; 32],
+            ..t
+        };
+        let body = answer(&d, 0, G);
+        let budget = body.len() as u64;
+        let (base, log) = server_with_hook(vec![(200, body)], |_| {
+            thread::sleep(Duration::from_millis(20))
+        });
+        let a = tempdir().unwrap();
+        let b = tempdir().unwrap();
+        let sa = public_session(&base, a.path(), &d);
+        let sb = public_session(&base, b.path(), &d);
+        let queue = InstallQueue::new(2, 2 * G as u64, 0).unwrap();
+        let ex = Executor::new(&queue, REV, [(t, &sa), (u, &sb)]).unwrap();
+        let ranges = std::iter::once(0..t.size).collect::<Vec<_>>();
+        let inputs = [RouteInput::Cache(&ranges)];
+        let routes = [settings(t, &inputs), settings(u, &inputs)];
+        let plan = pending(&[req(t, 0, G, 1), req(u, 0, G, 2)]);
+        let mut report = ParallelReport::default();
+        let mut count = 0;
+        let status = ex.execute_set_parallel(
+            &plan,
+            &routes,
+            Parallel {
+                workers: 2,
+                limits: shared(budget),
+            },
+            &Default::default(),
+            &mut report,
+            |_, _, b| {
+                assert_eq!(b, d);
+                count += 1;
+                Ok(())
+            },
+        );
+        assert!(matches!(status, Err(Error::Limit)));
+        assert_eq!(count, 1);
+        assert_eq!(report.set.steps.len(), 2);
+        assert_eq!(report.set.charged, budget);
+        assert_eq!(
+            report
+                .set
+                .steps
+                .iter()
+                .filter(|s| s.result.needed == Some(budget))
+                .count(),
+            1
+        );
+        assert_eq!(log.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parallel_preflight_and_cancellation() {
+        let d = vec![85; G];
+        let t = target(&d);
+        let dir = tempdir().unwrap();
+        let s = public_session("http://127.0.0.1:1", dir.path(), &d);
+        let queue = InstallQueue::new(2, G as u64, 0).unwrap();
+        let ex = Executor::new(&queue, REV, [(t, &s)]).unwrap();
+        let p = pending(&[req(t, 0, G, 7)]);
+        let token = Cancellation::default();
+        token.cancel();
+        let tokens = std::collections::BTreeMap::from([(7, token)]);
+        let mut report = ParallelReport::default();
+        let mut run = |workers, network| {
+            ex.execute_set_parallel(
+                &p,
+                &[settings(t, &[])],
+                Parallel {
+                    workers,
+                    limits: shared(network),
+                },
+                &tokens,
+                &mut report,
+                |_, _, _| panic!(),
+            )
+        };
+        assert!(matches!(run(0, M as u64), Err(Error::Invalid)));
+        assert!(matches!(run(2, 0), Err(Error::Limit)));
+        assert!(matches!(run(2, M as u64), Err(Error::Cancelled)));
+        queue.freeze();
+        assert!(matches!(run(2, M as u64), Err(Error::Stale)));
+        assert_eq!(report.set.charged, 0);
+    }
+}
+
+fn patch_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let d = vec![11; M];
+    let t = target(&d);
+    let old = vec![13; M];
+    let id = (*blake3::hash(&old).as_bytes(), M as u64);
+    let mut patch = vec![];
+    delta::build_with_spans(
+        id,
+        (t.root, t.size),
+        [],
+        std::io::Cursor::new(&old),
+        d.as_slice(),
+        &mut patch,
+    )
+    .unwrap();
+    let desc = |b: &[u8]| serde_json::json!({"blake3":blake3::hash(b).to_string(),"size":b.len()});
+    let catalog=serde_json::to_vec(&serde_json::json!({"format":"kitsunebi-update/1","from":desc(&old),"to":desc(&d),"artifacts":{"knd1":desc(&patch)}})).unwrap();
+
+    (d, old, patch, catalog)
+}
+
+#[test]
+fn parallel_patches_share_one_scratch_reservation() {
+    let (d, old, patch, catalog) = patch_fixture();
+    let t = target(&d);
+    let u = Target {
+        representation: 1,
+        ..t
+    };
+    let id = (*blake3::hash(&old).as_bytes(), M as u64);
+    let patch_body = answer(&patch, 0, patch.len());
+    let (base, log) = server(vec![
+        (200, catalog.clone()),
+        (200, catalog),
+        (200, patch_body.clone()),
+        (200, patch_body),
+    ]);
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("old");
+    fs::write(&source, &old).unwrap();
+    let a = public_session(&base, &dir.path().join("a"), &d);
+    let b = public_session(&base, &dir.path().join("b"), &d);
+    let install = |session: &kitsunebi_http::Session| {
+        session
+            .plan_install(
+                InstallOptions {
+                    network_budget: 4 << 20,
+                    disk_budget: 4 << 20,
+                    memory_budget: 32 << 20,
+                    tree_bytes: 0,
+                    bytes_per_second: M as u64,
+                    latency_us: 20000,
+                    decode_bytes_per_second: 0,
+                },
+                None,
+                Some((id, &source)),
+                None,
+                |_, _| true,
+            )
+            .unwrap()
+    };
+    let pa = install(&a);
+    let pb = install(&b);
+    let e = pa.estimate();
+    assert_eq!(e.strategy, 2);
+    assert!(e.temp_bytes > 0);
+    let inputs = [&pa, &pb].map(|plan| {
+        [RouteInput::Install {
+            plan,
+            scratch: dir.path(),
+            disk_read: t.size,
+            seeks: 1,
+        }]
+    });
+    let mut routes = [settings(t, &inputs[0]), settings(u, &inputs[1])];
+    for r in &mut routes {
+        r.policy.paid_metadata = e.metadata_bytes;
+    }
+    let queue = InstallQueue::new(2, 64 << 20, 0).unwrap();
+    let ex = Executor::new(&queue, REV, [(t, &a), (u, &b)]).unwrap();
+    let mut limits = shared(2 * (e.metadata_bytes + e.transfer_bytes));
+    limits.buffer = 64 << 20;
+    limits.temporary = e.temp_bytes;
+    let mut report = global::ParallelReport::default();
+    let mut received = 0;
+    ex.execute_set_parallel(
+        &pending(&[req(t, 0, M, 1), req(u, 0, M, 2)]),
+        &routes,
+        global::Parallel { limits, workers: 2 },
+        &Default::default(),
+        &mut report,
+        |_, _, data| {
+            received += data.len();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(received, 2 * M);
+    assert_eq!(report.peak_active, 1);
+    assert_eq!(report.peak_temporary, e.temp_bytes);
+    assert_eq!(report.set.charged, limits.network);
+    assert_eq!(log.join().unwrap().len(), 4);
 }

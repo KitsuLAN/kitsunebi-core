@@ -522,3 +522,142 @@ fn required_only_price_and_no_priority_coalescing() {
             .all(|q| q.required_us == launch && q.total_us > launch)
     );
 }
+
+mod global_set {
+    use super::*;
+    use global::{Goal, Limits};
+    fn limits(network: u64, goal: Goal) -> Limits {
+        Limits {
+            network,
+            goal,
+            temporary: M,
+            buffer: M,
+            max_states: 10000,
+        }
+    }
+    fn fixture() -> (Plan, Vec<Comparison>) {
+        let mut reqs = vec![];
+        let mut targets = vec![];
+        for i in 0..4 {
+            let mut t = target(M);
+            t.scope[0] = i;
+            targets.push(t);
+            for offset in [0, 2 * G] {
+                reqs.push(Request {
+                    target: t,
+                    offset,
+                    len: G,
+                    rank: 0,
+                    consumer: 0,
+                    required: i % 2 == 0,
+                });
+            }
+        }
+        let p = plan(
+            REV,
+            &reqs,
+            Coverage {
+                revision: REV,
+                ranges: &[],
+            },
+        )
+        .unwrap();
+        let quotes = targets
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut pol = policy();
+                pol.paid_metadata = 7;
+                pol.latency_us = 1000 * (i as u64 + 1);
+                p.compare_routes(t, pol, &[]).unwrap()
+            })
+            .collect();
+        (p, quotes)
+    }
+    #[test]
+    fn matches_exhaustive_search_under_both_objectives() {
+        let (p, mut cs) = fixture();
+        let low = p
+            .optimize_set(&cs, limits(0, Goal::Launch))
+            .unwrap()
+            .minimum_network
+            .unwrap();
+        let delta = cs[0].best().unwrap().work.network().unwrap()
+            - cs[0].alternatives[0].work.network().unwrap();
+        assert!(delta > 0);
+        for goal in [Goal::Launch, Goal::Complete] {
+            for budget in [
+                low - 1,
+                low,
+                low + delta,
+                low + 2 * delta,
+                low + 3 * delta,
+                u64::MAX,
+            ] {
+                let mut oracle = None;
+                for mask in 0..16 {
+                    let (mut bytes, mut launch, mut total, mut calls) = (0, 0, 0, 0);
+                    for (i, c) in cs.iter().enumerate() {
+                        assert_eq!(c.alternatives.len(), 2);
+                        let q = &c.alternatives[(mask >> i) & 1usize];
+                        bytes += q.work.network().unwrap() + c.paid_metadata;
+                        launch += q.required_us;
+                        total += q.total_us;
+                        calls += q.work.requests;
+                    }
+                    if bytes <= budget {
+                        let score = if goal == Goal::Launch {
+                            (launch, total, calls, bytes)
+                        } else {
+                            (total, launch, calls, bytes)
+                        };
+                        oracle = Some(score.min(oracle.unwrap_or(score)));
+                    }
+                }
+                let preview = p.optimize_set(&cs, limits(budget, goal)).unwrap();
+                assert_eq!(preview.paid_metadata, 28);
+                let got = preview.selected.map(|s| {
+                    if budget == low + delta {
+                        let owner = s
+                            .routes
+                            .iter()
+                            .find(|(_, q)| q.transport == Transport::Knr1)
+                            .unwrap()
+                            .0;
+                        assert_eq!(owner.scope[0], if goal == Goal::Launch { 2 } else { 3 });
+                    }
+                    if goal == Goal::Launch {
+                        (s.required_us, s.total_us, s.requests, s.network)
+                    } else {
+                        (s.total_us, s.required_us, s.requests, s.network)
+                    }
+                });
+                assert_eq!(got, oracle);
+                cs.reverse();
+            }
+        }
+    }
+    #[test]
+    fn validates_inputs_and_bounds() {
+        let (p, mut cs) = fixture();
+        let l = limits(u64::MAX, Goal::Complete);
+        assert_eq!(p.optimize_set(&cs, l).unwrap().states, 4);
+        assert!(matches!(
+            p.optimize_set(&cs, Limits { max_states: 3, ..l }),
+            Err(Error::Limit)
+        ));
+        assert_eq!(
+            p.optimize_set(&cs, Limits { buffer: 0, ..l })
+                .unwrap()
+                .blocked
+                .len(),
+            4
+        );
+        assert!(matches!(p.optimize_set(&cs[..3], l), Err(Error::Invalid)));
+        cs[0].revision.generation += 1;
+        assert!(matches!(p.optimize_set(&cs, l), Err(Error::Stale)));
+        cs[0].revision = REV;
+        cs[0].target = cs[1].target;
+        assert!(matches!(p.optimize_set(&cs, l), Err(Error::Invalid)));
+    }
+}

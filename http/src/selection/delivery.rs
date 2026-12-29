@@ -377,3 +377,4 @@ mod executor;
 pub use executor::{Cancellation, Executor, Outcome, Report, RouteInput, RoutedReport, Routing};
 
 pub mod cost;
+pub mod global;

@@ -248,6 +248,9 @@ impl InstallQueue {
         self.enter_until(j, writing, None)
     }
 
+    pub(crate) fn route_parallel(&self) -> usize {
+        usize::try_from(self.parallel).unwrap_or(usize::MAX)
+    }
     pub(crate) fn route_budget(&self) -> u64 {
         self.budget
     }

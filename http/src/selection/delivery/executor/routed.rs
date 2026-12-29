@@ -25,6 +25,7 @@ pub enum RouteInput<'a> {
         seeks: u64,
     },
 }
+#[derive(Clone, Copy)]
 pub struct Routing<'a> {
     pub target: Target,
     pub policy: Policy,
@@ -198,6 +199,13 @@ fn packets(
     Ok(groups)
 }
 
+mod set;
+struct Fixed<'a, 'pool> {
+    credit: Option<&'a mut set::Credit<'pool>>,
+    quote: Option<&'a Quote>,
+    batch_failed: &'a mut bool,
+    phase: Option<bool>,
+}
 impl<'a> Executor<'a> {
     /// Compare the same bindings, generation and queue limits used at execution.
     pub fn preview_routed(&self, original: &Plan, route: &Routing<'_>) -> Result<cost::Comparison> {
@@ -271,6 +279,18 @@ impl<'a> Executor<'a> {
         report: &mut RoutedReport,
         write: impl FnMut(Target, Slice, &[u8]) -> Result<()>,
     ) -> Result<()> {
+        self.drive(original, route, tokens, report, write, None)
+    }
+
+    fn drive(
+        &self,
+        original: &Plan,
+        route: Routing<'_>,
+        tokens: &BTreeMap<u64, Cancellation>,
+        report: &mut RoutedReport,
+        write: impl FnMut(Target, Slice, &[u8]) -> Result<()>,
+        mut fixed: Option<Fixed<'_, '_>>,
+    ) -> Result<()> {
         *report = RoutedReport::default();
         let (s, mut policy, mut offers) = self.prepare(original, &route)?;
         let _guard = s.route_guard()?;
@@ -319,10 +339,34 @@ impl<'a> Executor<'a> {
             })
             .collect();
         let mut bindings: Vec<_> = (0..offers.len()).collect();
-        let cap = window(policy);
         'retry: loop {
             let mut have = initial.clone();
             have.extend_from_slice(&sink.report.completed);
+            // On a retry quote only the unfinished part of the current phase.
+            // Opposite-phase spans are exclusions, never permission to bridge.
+            let phase = fixed.as_ref().and_then(|f| f.phase);
+            if sink.report.replans > 0 || fixed.as_ref().is_some_and(|f| f.quote.is_none()) {
+                if let Some(required) = phase {
+                    policy.bridge_budget = 0;
+                    have.extend(
+                        original
+                            .runs()
+                            .iter()
+                            .filter(|r| r.target == t && !r.verified && r.required != required)
+                            .map(|r| Verified {
+                                target: t,
+                                offset: r.offset,
+                                len: r.len,
+                            }),
+                    );
+                    for i in (0..offers.len()).rev() {
+                        if matches!(route.inputs[bindings[i]], RouteInput::Install { .. }) {
+                            offers.remove(i);
+                            bindings.remove(i);
+                        }
+                    }
+                }
+            }
             let current = plan(
                 self.revision,
                 &requests,
@@ -332,27 +376,54 @@ impl<'a> Executor<'a> {
                 },
             )?;
             policy.paid_metadata = sink.report.charged;
-            let comparison = current.compare_routes(t, policy, &offers)?;
-            let Some(mut choice) = comparison.best().cloned() else {
-                sink.report.needed = comparison
-                    .alternatives
-                    .iter()
-                    .filter(|q| {
-                        q.rejected == Some(cost::Rejection::Network)
-                            && q.work.buffer <= policy.buffer_budget
-                            && q.work.temporary <= policy.temporary_budget
-                    })
-                    .filter_map(|q| q.work.network().ok())
-                    .min();
-                return Err(Error::Limit);
+            let mut choice = if let Some(q) = fixed
+                .as_ref()
+                .and_then(|f| f.quote)
+                .filter(|_| sink.report.replans == 0)
+            {
+                q.clone()
+            } else {
+                // Lock only while pricing and reserving the replacement. Never
+                // hold the shared credit during queue waits, I/O or callbacks.
+                let credit = fixed.as_mut().and_then(|f| f.credit.as_deref_mut());
+                let mut free = credit.as_ref().map(|c| c.pool.lock().unwrap());
+                if let (Some(c), Some(n)) = (credit.as_ref(), free.as_ref()) {
+                    policy.network_budget = c.limit.min(c.held.saturating_add(**n));
+                    policy.buffer_budget = c.buffer;
+                    policy.temporary_budget = c.temporary;
+                }
+                let comparison = current.compare_routes(t, policy, &offers)?;
+                let Some(choice) = comparison.best().cloned() else {
+                    sink.report.needed = comparison
+                        .alternatives
+                        .iter()
+                        .filter(|q| {
+                            q.rejected == Some(cost::Rejection::Network)
+                                && q.work.buffer <= policy.buffer_budget
+                                && q.work.temporary <= policy.temporary_budget
+                        })
+                        .filter_map(|q| q.work.network().ok())
+                        .min();
+                    return Err(Error::Limit);
+                };
+                if let (Some(c), Some(n)) = (credit, free.as_mut()) {
+                    let needed = policy
+                        .paid_metadata
+                        .checked_add(choice.work.network()?)
+                        .ok_or(Error::Limit)?;
+                    c.resize(needed, n)?;
+                    policy.network_budget = needed;
+                }
+                choice
             };
+            let cap = window(policy);
             let index = choice.offer;
             choice.offer = index.map(|i| bindings[i]);
             sink.report.choices.push(choice.clone());
             let pending: Vec<_> = current
                 .runs()
                 .iter()
-                .filter(|r| !r.verified)
+                .filter(|r| !r.verified && phase.is_none_or(|required| r.required == required))
                 .copied()
                 .collect();
             let mut covered: Vec<_> = have.iter().map(|v| v.offset..v.offset + v.len).collect();
@@ -490,6 +561,9 @@ impl<'a> Executor<'a> {
                                     return Err(e);
                                 }
                                 policy.knr1 = false;
+                                if let Some(f) = &mut fixed {
+                                    *f.batch_failed = true;
+                                }
                                 policy.bridge_budget = gap_left;
                                 sink.report.replans += 1;
                                 continue 'retry;
