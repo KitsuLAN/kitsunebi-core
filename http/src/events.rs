@@ -27,6 +27,7 @@ const INITIAL: Duration = Duration::from_millis(250);
 
 /// Pull-based subscription. Drop to cancel. A poll timeout never acknowledges an event.
 pub struct Subscription {
+    agent: ureq::Agent,
     url: String,
     branch: String,
     token: String,
@@ -52,6 +53,7 @@ impl Client {
         }
         bearer(passport)?;
         Ok(Subscription {
+            agent: self.agent.clone(),
             url: format!("{}/v1/{}/events", self.base, path(ns, branch)?),
             branch: branch.into(),
             token: passport.into(),
@@ -148,6 +150,7 @@ impl Subscription {
     }
 
     fn connect(&self) -> Result<Receiver<Frame>> {
+        let agent = self.agent.clone();
         let (tx, rx) = mpsc::sync_channel(0);
         let (url, token, branch, cursor) = (
             self.url.clone(),
@@ -161,7 +164,7 @@ impl Subscription {
             .name("kitsunebi-sse".into())
             .spawn(move || {
                 let result = (|| -> Result<()> {
-                    let mut stream = open(&url, &token, cursor)?;
+                    let mut stream = open(&agent, &url, &token, cursor)?;
                     loop {
                         let event = frame(&mut stream, &branch)?;
                         if tx.send(Ok(event)).is_err() {
@@ -177,18 +180,14 @@ impl Subscription {
     }
 }
 
-fn open(url: &str, token: &str, cursor: Option<u64>) -> Result<impl BufRead> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
+fn open(agent: &ureq::Agent, url: &str, token: &str, cursor: Option<u64>) -> Result<impl BufRead> {
+    let mut request = agent
+        .get(url)
+        .config()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
         .timeout_global(Some(Duration::from_secs(120)))
         .build()
-        .into();
-    let mut request = agent
-        .get(url)
         .header("Authorization", bearer(token)?)
         .header("Accept", "text/event-stream");
     if let Some(n) = cursor {

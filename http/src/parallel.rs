@@ -138,6 +138,17 @@ impl Client {
         if mirrors.len() > 7 || size > 1 << 40 {
             return Err(Error::Invalid);
         }
+        // An explicitly routed primary also owns the route for parallel lanes.
+        let routed;
+        let mirrors = if self.agent.config().proxy().is_some() || self.negotiating() {
+            routed = mirrors
+                .iter()
+                .map(|m| self.mirror_client(&m.base))
+                .collect::<Result<Vec<_>>>()?;
+            routed.as_slice()
+        } else {
+            mirrors
+        };
         let clients: Vec<_> = std::iter::once(self).chain(mirrors).collect();
         for (i, c) in clients.iter().enumerate() {
             if clients[..i].iter().any(|other| other.base == c.base) {

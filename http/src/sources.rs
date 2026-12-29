@@ -124,7 +124,7 @@ impl Client {
         client.pool = None;
         let mut clients = vec![client.clone()];
         for url in mirrors {
-            let mirror = Client::new(url)?;
+            let mirror = self.mirror_client(url)?;
             if clients.iter().any(|c| c.base == mirror.base) {
                 return Err(Error::Invalid);
             }

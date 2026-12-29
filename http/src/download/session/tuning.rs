@@ -58,6 +58,12 @@ impl Session {
             hasher.update(&(url.len() as u64).to_le_bytes());
             hasher.update(url.as_bytes());
         };
+        if self.http()?.negotiating() {
+            add("alpn/h2");
+        }
+        if let Some(route) = self.http()?.proxy_scope() {
+            add(&route);
+        }
         if let Some(pool) = &self.http()?.pool {
             for url in pool.endpoints() {
                 add(url);

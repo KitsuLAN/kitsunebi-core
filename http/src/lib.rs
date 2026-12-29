@@ -7,9 +7,14 @@ use ureq::{Agent, http::Uri};
 
 mod batch;
 mod download;
+#[cfg(feature = "http2")]
+mod http2;
 mod parallel;
+mod proxy;
 pub mod source;
 mod sources;
+#[cfg(feature = "wss")]
+pub mod wss;
 pub use parallel::{ParallelReport, SourceReport};
 pub use sources::MirrorStats;
 mod events;
@@ -30,6 +35,8 @@ pub use kitsunebi_delta::{Error, delta, update};
 #[derive(Clone)]
 pub struct Client {
     agent: Agent,
+    #[cfg(feature = "http2")]
+    h2: Option<http2::Transport>,
     pool: Option<Arc<sources::Pool>>,
     recovery: Option<sources::Recovery>,
     pub(crate) ranges_supported: Arc<Mutex<bool>>,
@@ -57,9 +64,13 @@ fn segment(s: &str) -> Result<String> {
 impl Client {
     /// Базовый URL без /v1. HTTP допускается только на loopback для локального узла.
     pub fn new(base: &str) -> Result<Self> {
+        Self::build(base, None)
+    }
+    fn build(base: &str, route: Option<ureq::Proxy>) -> Result<Self> {
         let uri: Uri = base.parse().map_err(|_| Error::Invalid)?;
         let host = uri.host().ok_or(Error::Invalid)?;
-        let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+        let local =
+            proxy::loopback(host) && route.as_ref().is_none_or(|p| proxy::loopback(p.host()));
         if !matches!(uri.scheme_str(), Some("https"))
             && !(local && uri.scheme_str() == Some("http"))
         {
@@ -69,7 +80,7 @@ impl Client {
             return Err(Error::Invalid);
         }
         let agent = Agent::config_builder()
-            .proxy(None)
+            .proxy(route)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
@@ -77,6 +88,8 @@ impl Client {
             .into();
         Ok(Self {
             agent,
+            #[cfg(feature = "http2")]
+            h2: None,
             pool: None,
             recovery: None,
             ranges_supported: Default::default(),
@@ -90,6 +103,13 @@ impl Client {
     pub fn with_cache(mut self, directory: impl Into<PathBuf>) -> Self {
         self.cache = Some(directory.into());
         self
+    }
+
+    fn negotiating(&self) -> bool {
+        #[cfg(feature = "http2")]
+        return self.h2.is_some();
+        #[cfg(not(feature = "http2"))]
+        false
     }
 
     fn get(
@@ -118,7 +138,16 @@ impl Client {
         range: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
-        let mut req = self.agent.get(format!("{}/v1/{path}", self.base));
+        let url = format!("{}/v1/{path}", self.base);
+        #[cfg(feature = "http2")]
+        if let Some(t) = &self.h2 {
+            let r = t.send(&url, token, range, timeout, None)?;
+            if r.status() != 200 {
+                return Err(Error::Status(r.status().as_u16()));
+            }
+            return Ok(r);
+        }
+        let mut req = self.agent.get(url);
         if timeout.is_some() {
             req = req.config().timeout_global(timeout).build();
         }
@@ -134,6 +163,27 @@ impl Client {
             return Err(Error::Status(status));
         }
         Ok(response)
+    }
+
+    fn post_ranges(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let url = format!("{}/v1/{path}", self.base);
+        #[cfg(feature = "http2")]
+        if let Some(t) = &self.h2 {
+            return t.send(&url, token, None, None, Some(body));
+        }
+        let mut req = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/octet-stream");
+        if let Some(t) = token {
+            req = req.header("Authorization", bearer(t)?);
+        }
+        req.send(body.as_slice()).map_err(|_| Error::Transport)
     }
 
     fn body(mut response: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Vec<u8>> {

@@ -137,14 +137,6 @@ impl Session {
         let base = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
         let mut fresh = Pairs::new();
         for batch in missing.chunks(BATCH) {
-            let mut req = self
-                .http()?
-                .agent
-                .post(format!("{}/v1/{base}/pairs", self.http()?.base))
-                .header("Content-Type", "application/octet-stream");
-            if let Some(t) = token {
-                req = req.header("Authorization", crate::bearer(t)?);
-            }
             let mut body = b"KNP1".to_vec();
             let n = (batch.len() as u16).to_be_bytes();
             body.extend(n);
@@ -153,7 +145,9 @@ impl Session {
             }
             cost.requests += 1;
             cost.request_bytes += body.len() as u64;
-            let mut res = req.send(body.as_slice()).map_err(|_| Error::Transport)?;
+            let mut res = self
+                .http()?
+                .post_ranges(&format!("{base}/pairs"), token, body)?;
             let status = res.status().as_u16();
             if status != 200 {
                 if matches!(status, 404 | 405 | 501) {

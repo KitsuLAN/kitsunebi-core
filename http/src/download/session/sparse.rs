@@ -174,21 +174,15 @@ impl Session {
         for batch in runs.chunks(64) {
             if supported {
                 let base = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
-                let mut req = self
-                    .http()?
-                    .agent
-                    .post(format!("{}/v1/{base}/ranges", self.http()?.base))
-                    .header("Content-Type", "application/octet-stream");
-                if let Some(t) = token {
-                    req = req.header("Authorization", crate::bearer(t)?);
-                }
                 let mut body = b"KNR1".to_vec();
                 body.extend_from_slice(&(batch.len() as u16).to_be_bytes());
                 for (a, b) in batch {
                     body.extend_from_slice(&a.to_be_bytes());
                     body.extend_from_slice(&b.to_be_bytes());
                 }
-                let mut response = req.send(body.as_slice()).map_err(|_| Error::Transport)?;
+                let mut response =
+                    self.http()?
+                        .post_ranges(&format!("{base}/ranges"), token, body)?;
                 if matches!(response.status().as_u16(), 404 | 405 | 501) {
                     *self.http()?.ranges_supported.lock().unwrap() = false;
                     if planned.is_some() {

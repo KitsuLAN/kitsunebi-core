@@ -234,7 +234,13 @@ class Client {
     };
 
 public:
+#ifdef KN_WSS
+    class Wss;
+#endif
     class Session {
+#ifdef KN_WSS
+        friend class Wss;
+#endif
         friend class InstallQueue;
         friend class Client;
     public:
@@ -626,6 +632,50 @@ public:
         detail::check(kn_plan_set(client_.get(),&snapshot,detail::text(build),selected.data(),
                                   selected.size(),have.data(),have.size(),&plan));
         return plan;
+    }
+
+#ifdef KN_WSS
+    class Wss {
+        friend class Client;
+        std::unique_ptr<kn_wss, decltype(&kn_wss_free)> handle_;
+        explicit Wss(kn_wss* raw) : handle_(raw, kn_wss_free) {}
+    public:
+        Session session(const kn_blob& blob, const std::string& cache = {}, uint64_t bytes = 0) const {
+            kn_session* raw = nullptr;
+            detail::check(kn_wss_session(handle_.get(), &blob,
+                cache.empty() ? nullptr : detail::text(cache), bytes, &raw));
+            return Session(raw);
+        }
+    };
+    Wss wss(const std::string& ca_pem = {}) const {
+        kn_wss* raw = nullptr;
+        detail::check(kn_client_wss(client_.get(),
+            ca_pem.empty() ? nullptr : detail::text(ca_pem), &raw));
+        return Wss(raw);
+    }
+#endif
+
+#ifdef KN_HTTP2
+    Client with_http2(const std::string& ca_pem = {}) const {
+        kn_client* raw = nullptr;
+        detail::check(kn_client_with_http2(client_.get(),
+            ca_pem.empty() ? nullptr : detail::text(ca_pem), &raw));
+        return Client(raw);
+    }
+    std::pair<uint64_t, uint64_t> protocol_counts() const {
+        uint64_t n[2]{};
+        detail::check(kn_client_protocol_counts(client_.get(), &n));
+        return {n[0], n[1]};
+    }
+#endif
+
+    Client with_proxy(const std::string& endpoint, const std::string& user = {},
+                      const std::string& password = {}) const {
+        kn_client* raw = nullptr;
+        detail::check(kn_client_with_proxy(client_.get(), detail::text(endpoint),
+            user.empty() ? nullptr : detail::text(user),
+            password.empty() ? nullptr : detail::text(password), &raw));
+        return Client(raw);
     }
 
     Client with_mirrors(const std::vector<std::string>& mirrors) const {

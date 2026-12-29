@@ -38,6 +38,11 @@ int main(int argc, char **argv) {
         assert(release.sequence == 1 && doc.sequence == 0);
         assert(doc.files.at(0).path == "demo.txt");
         auto blob = doc.files.at(0).blob;
+        auto routed = client.with_proxy(argv[5]);
+        try {
+            routed.read(blob, 1, 4);
+            assert(false);
+        } catch (const Error& e) { assert(e.result.code == KN_TRANSPORT); }
         auto bytes = client.read(blob, 1, 4);
         assert(std::string(bytes.begin(), bytes.end()) == "itsu");
         // The target is the first 12 bytes of the previous 13-byte object.

@@ -186,6 +186,50 @@ unsafe extern "C" fn kn_client_new(
     })
 }
 
+#[cfg(feature = "http2")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_with_http2(
+    client: Option<&Client>,
+    ca: *const c_char,
+    out: Out<'_, *mut Client>,
+) -> Status {
+    handle(out, || {
+        let pem = if ca.is_null() {
+            None
+        } else {
+            Some(unsafe { string(ca)? }.as_bytes())
+        };
+        client.ok_or(Error::Invalid)?.with_http2(pem)
+    })
+}
+#[cfg(feature = "http2")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_protocol_counts(
+    client: Option<&Client>,
+    out: Out<'_, [u64; 2]>,
+) -> Status {
+    output(out, || Ok(client.ok_or(Error::Invalid)?.protocol_counts()))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_with_proxy(
+    client: Option<&Client>,
+    endpoint: *const c_char,
+    user: *const c_char,
+    password: *const c_char,
+    out: Out<'_, *mut Client>,
+) -> Status {
+    handle(out, || {
+        let credentials = if user.is_null() && password.is_null() {
+            None
+        } else {
+            Some(unsafe { (string(user)?, string(password)?) })
+        };
+        client
+            .ok_or(Error::Invalid)?
+            .with_proxy(unsafe { string(endpoint)? }, credentials)
+    })
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kn_client_free(p: *mut Client) {
     if !p.is_null() {

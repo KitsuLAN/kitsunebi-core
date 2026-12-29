@@ -41,6 +41,16 @@ typedef int32_t (*kn_progress)(void *context, uint64_t done, uint64_t total);
    are set to NULL. Release each handle once, after all calls using it return.
    Passing NULL to any free function is allowed. */
 kn_result kn_client_new(const char *base, const char *cache_or_null, kn_client **out);
+#ifdef KN_HTTP2
+/* Build the library with --features http2. Optional additional root for GET/KNR1/KNP1. */
+kn_result kn_client_with_http2(const kn_client *, const char *ca_pem_or_null, kn_client **out);
+/* Responses in negotiated mode, HTTP/1.x then HTTP/2. */
+kn_result kn_client_protocol_counts(const kn_client *, uint64_t (*out)[2]);
+#endif
+/* New client, mandatory HTTP CONNECT or SOCKS5 route, target DNS at proxy.
+   Endpoint includes scheme, host and port. Pass both credentials or two NULLs. */
+kn_result kn_client_with_proxy(const kn_client *, const char *endpoint, const char *user,
+                               const char *password, kn_client **out);
 void kn_client_free(kn_client *);
 kn_result kn_release(const kn_client *, const char *issuer, const char *ns,
                      const char *name, uint64_t minimum, kn_manifest **out);
@@ -75,6 +85,13 @@ enum { KN_SOURCE_DATA=0, KN_SOURCE_OUTBOARD=1 };
    -1 I/O, -2 cancel. Do not retain dst, reenter the session, throw or longjmp. */
 typedef int64_t (*kn_source_read)(void *ctx, uint32_t part, uint64_t offset,
                                   uint8_t *dst, size_t capacity);
+#ifdef KN_WSS
+/* Lazy, public only. Sessions retain the shared channel after kn_wss_free. */
+typedef struct kn_wss kn_wss;
+kn_result kn_client_wss(const kn_client *, const char *ca_pem_or_null, kn_wss **out);
+kn_result kn_wss_session(const kn_wss *, const kn_blob *, const char *cache, uint64_t bytes, kn_session **out);
+void kn_wss_free(kn_wss *);
+#endif
 kn_result kn_session_from_files(const kn_blob *, const char *data, const char *outboard,
                                 const char *cache, uint64_t disk_bytes, kn_session **out);
 kn_result kn_session_from_reader(const kn_blob *, kn_source_read read, void *ctx,

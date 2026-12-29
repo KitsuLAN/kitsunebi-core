@@ -1,5 +1,11 @@
 # kitsunebi-http
 
+[Экспериментальный WSS для публичных диапазонов](WSS.md).
+
+[HTTP/2 с возвратом к HTTP/1.1 и замеры](HTTP2.md).
+
+[Обязательный прокси HTTP CONNECT или SOCKS5](PROXY.md).
+
 [Файловый источник, callback C++17 и интерфейс RangeSource](SOURCES.md).
 
 [Сохранение оценок между запусками](TUNING.md) · [Проект поддержки других транспортов](TRANSPORTS.md).

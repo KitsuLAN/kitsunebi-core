@@ -28,6 +28,11 @@ int main(int argc, char **argv) {
     assert(kn_client_new(NULL, NULL, &c).code == KN_INVALID && !c);
     assert(kn_client_new(argv[1], NULL, NULL).code == KN_INVALID);
     assert(kn_client_new(argv[1], NULL, &c).code == KN_OK);
+    kn_client *route = NULL;
+    const char *proxy = "socks5://127.0.0.1:1080";
+    assert(kn_client_with_proxy(c, proxy, NULL, "p", &route).code == KN_INVALID && !route);
+    assert(kn_client_with_proxy(c, proxy, "u", "p", &route).code == KN_OK && route);
+    kn_client_free(route);
     kn_result r = kn_release(c, argv[2], "pagucha:demo", "demo", 1, &m);
     if (!strcmp(argv[3], "withdrawn")) {
         assert(r.code == KN_WITHDRAWN && r.sequence == 2 && !m);

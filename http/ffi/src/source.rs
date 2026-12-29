@@ -84,3 +84,45 @@ extern "C" fn kn_session_cancel_source(s: Option<&Session>) -> Status {
 extern "C" fn kn_session_set_source_timeout(s: Option<&Session>, ms: u32) -> Status {
     run(|| s.ok_or(Error::Invalid)?.set_source_timeout(ms))
 }
+
+#[cfg(feature = "wss")]
+mod wss {
+    use super::*;
+    use kitsunebi_http::wss::Wss;
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn kn_client_wss(
+        c: Option<&Client>,
+        ca: *const c_char,
+        out: Out<'_, *mut Arc<Wss>>,
+    ) -> Status {
+        handle(out, || {
+            let pem = unsafe { session::token(ca)? };
+            c.ok_or(Error::Invalid)?.wss(pem.map(str::as_bytes))
+        })
+    }
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn kn_wss_session(
+        source: Option<&Arc<Wss>>,
+        blob: Option<&Blob>,
+        dir: *const c_char,
+        bytes: u64,
+        out: Out<'_, *mut Session>,
+    ) -> Status {
+        handle(out, || {
+            let b = blob.ok_or(Error::Invalid)?;
+            let dir = unsafe { session::token(dir)? };
+            Session::from_source(
+                b.root.bytes,
+                b.size,
+                source.ok_or(Error::Invalid)?.clone(),
+                cache(dir, bytes)?,
+            )
+        })
+    }
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn kn_wss_free(source: *mut Arc<Wss>) {
+        if !source.is_null() {
+            drop(unsafe { Box::from_raw(source) });
+        }
+    }
+}
