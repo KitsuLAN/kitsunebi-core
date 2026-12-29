@@ -183,6 +183,7 @@ struct Piece {
 }
 type Writer = extern "C" fn(*mut c_void, Piece, *const u8, usize) -> u32;
 
+#[derive(Clone)]
 struct Receipt {
     summary: Summary,
     prices: Vec<Quote>,
@@ -303,38 +304,35 @@ release!(kn_delivery_plan_free, Plan);
 release!(kn_delivery_cancel_free, Cancellation);
 release!(kn_delivery_report_free, Receipt);
 
+mod set;
 impl Config {
     // All pointer fields are borrowed only during this synchronous call.
     unsafe fn with_route<T>(
         &self,
         f: impl FnOnce(Routing<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let policy = Policy {
-            network_bps: self.network_bps,
-            disk_bps: self.disk_bps,
-            decode_bps: self.decode_bps,
-            verify_bps: self.verify_bps,
-            latency_us: self.latency_us,
-            seek_us: self.seek_us,
-            network_budget: self.network_budget,
-            buffer_budget: self.buffer_budget,
-            temporary_budget: self.temporary_budget,
-            paid_metadata: self.paid_metadata,
-            knr1: flag(self.knr1)?,
-            bridge_budget: self.bridge_budget,
-        };
+        let spans = unsafe { self.spans()? };
+        let inputs = unsafe { self.inputs(&spans)? };
+        f(self.route(&inputs)?)
+    }
+    unsafe fn spans(&self) -> Result<Vec<Vec<std::ops::Range<u64>>>, Error> {
         let raw = unsafe { array(self.inputs, self.input_count)? };
-        let spans = raw
-            .iter()
+        raw.iter()
             .map(|v| {
                 unsafe { array(v.ranges, v.count)? }
                     .iter()
                     .map(|r| Ok(r.offset..r.offset.checked_add(r.len).ok_or(Error::Invalid)?))
                     .collect::<Result<Vec<_>, Error>>()
             })
-            .collect::<Result<Vec<_>, Error>>()?;
+            .collect::<Result<Vec<_>, Error>>()
+    }
+    unsafe fn inputs<'a>(
+        &'a self,
+        spans: &'a [Vec<std::ops::Range<u64>>],
+    ) -> Result<Vec<RouteInput<'a>>, Error> {
+        let raw = unsafe { array(self.inputs, self.input_count)? };
         let mut inputs = Vec::new();
-        for (v, ranges) in raw.iter().zip(&spans) {
+        for (v, ranges) in raw.iter().zip(spans) {
             inputs.push(match v.kind {
                 1 => RouteInput::Cache(ranges),
                 2 => RouteInput::LocalPath(
@@ -355,10 +353,27 @@ impl Config {
                 _ => return Err(Error::Invalid),
             });
         }
-        f(Routing {
+        Ok(inputs)
+    }
+    fn route<'a>(&self, inputs: &'a [RouteInput<'a>]) -> Result<Routing<'a>, Error> {
+        let policy = Policy {
+            network_bps: self.network_bps,
+            disk_bps: self.disk_bps,
+            decode_bps: self.decode_bps,
+            verify_bps: self.verify_bps,
+            latency_us: self.latency_us,
+            seek_us: self.seek_us,
+            network_budget: self.network_budget,
+            buffer_budget: self.buffer_budget,
+            temporary_budget: self.temporary_budget,
+            paid_metadata: self.paid_metadata,
+            knr1: flag(self.knr1)?,
+            bridge_budget: self.bridge_budget,
+        };
+        Ok(Routing {
             target: self.target.into(),
             policy,
-            inputs: &inputs,
+            inputs,
             max_replans: self.max_replans,
         })
     }
@@ -433,13 +448,7 @@ unsafe extern "C" fn kn_delivery_execute(
         let ex = executor(queue, session, c)?;
         let p = plan.ok_or(Error::Invalid)?;
         let callback = writer.ok_or(Error::Invalid)?;
-        let mut cancel = BTreeMap::new();
-        for t in unsafe { array(tokens, n)? } {
-            let token = unsafe { t.cancel.as_ref() }.ok_or(Error::Invalid)?;
-            if cancel.insert(t.consumer, token.clone()).is_some() {
-                return Err(Error::Invalid);
-            }
-        }
+        let cancel = unsafe { cancellations(tokens, n)? };
         let mut report = RoutedReport::default();
         let write = |_: Target, s: Slice, b: &[u8]| match callback(
             ctx,
@@ -459,34 +468,7 @@ unsafe extern "C" fn kn_delivery_execute(
         };
         let result =
             unsafe { c.with_route(|r| ex.execute_routed(p, r, &cancel, &mut report, write)) };
-        let summary = Summary {
-            charged: report.charged,
-            needed: report.needed.unwrap_or(0),
-            has_needed: report.needed.is_some().into(),
-            reads: report.delivery.reads,
-            replans: report.replans,
-            reason: 0,
-            selected: usize::MAX,
-            quotes: report.choices.len(),
-            consumers: report.delivery.consumers.len(),
-            completed: report.completed.len(),
-        };
-        let consumers = report
-            .delivery
-            .consumers
-            .into_iter()
-            .map(|(consumer, o)| Consumer {
-                consumer,
-                delivered: o.delivered,
-                status: status_of(o.error.as_deref()),
-            })
-            .collect();
-        slot.write(Box::into_raw(Box::new(Receipt {
-            summary,
-            prices: report.choices,
-            consumers,
-            completed: report.completed,
-        })));
+        slot.write(Box::into_raw(Box::new(receipt(report))));
         result
     })
 }
@@ -527,45 +509,93 @@ extern "C" fn kn_delivery_completed_get(
 extern "C" fn kn_delivery_quote_get(r: Option<&Receipt>, i: usize, out: Out<'_, Price>) -> Status {
     output(out, || {
         let q = r.and_then(|r| r.prices.get(i)).ok_or(Error::Invalid)?;
-        let w = q.work;
-        Ok(Price {
-            offer: q.offer.unwrap_or(usize::MAX),
-            source: match q.source {
-                None => 0,
-                Some(Source::Cache) => 1,
-                Some(Source::Local) => 2,
-                Some(Source::Kbi1) => 3,
-                Some(Source::Knd1) => 4,
-                Some(Source::Knm1) => 5,
-                Some(Source::Bootstrap) => 6,
-            },
-            transport: match q.transport {
-                Transport::None => 0,
-                Transport::Verified => 1,
-                Transport::Knr1 => 2,
-                Transport::Bridge => 3,
-            },
-            rejected: match q.rejected {
-                None => 0,
-                Some(Rejection::Network) => 1,
-                Some(Rejection::Buffer) => 2,
-                Some(Rejection::Temporary) => 3,
-                Some(Rejection::WholeFileOnly) => 4,
-            },
-            supplied: q.supplied,
-            extra: q.extra,
-            batches: q.batches,
-            total_us: q.total_us,
-            required_us: q.required_us,
-            transfer: w.transfer,
-            metadata: w.metadata,
-            requests: w.requests,
-            disk_read: w.disk_read,
-            seeks: w.seeks,
-            decode: w.decode,
-            verify: w.verify,
-            buffer: w.buffer,
-            temporary: w.temporary,
-        })
+        Ok(price(q))
     })
+}
+fn price(q: &Quote) -> Price {
+    let w = q.work;
+    Price {
+        offer: q.offer.unwrap_or(usize::MAX),
+        source: match q.source {
+            None => 0,
+            Some(Source::Cache) => 1,
+            Some(Source::Local) => 2,
+            Some(Source::Kbi1) => 3,
+            Some(Source::Knd1) => 4,
+            Some(Source::Knm1) => 5,
+            Some(Source::Bootstrap) => 6,
+        },
+        transport: match q.transport {
+            Transport::None => 0,
+            Transport::Verified => 1,
+            Transport::Knr1 => 2,
+            Transport::Bridge => 3,
+        },
+        rejected: match q.rejected {
+            None => 0,
+            Some(Rejection::Network) => 1,
+            Some(Rejection::Buffer) => 2,
+            Some(Rejection::Temporary) => 3,
+            Some(Rejection::WholeFileOnly) => 4,
+        },
+        supplied: q.supplied,
+        extra: q.extra,
+        batches: q.batches,
+        total_us: q.total_us,
+        required_us: q.required_us,
+        transfer: w.transfer,
+        metadata: w.metadata,
+        requests: w.requests,
+        disk_read: w.disk_read,
+        seeks: w.seeks,
+        decode: w.decode,
+        verify: w.verify,
+        buffer: w.buffer,
+        temporary: w.temporary,
+    }
+}
+
+unsafe fn cancellations(
+    tokens: *const Token,
+    n: usize,
+) -> Result<BTreeMap<u64, Cancellation>, Error> {
+    let mut cancel = BTreeMap::new();
+    for t in unsafe { array(tokens, n)? } {
+        let token = unsafe { t.cancel.as_ref() }.ok_or(Error::Invalid)?;
+        if cancel.insert(t.consumer, token.clone()).is_some() {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(cancel)
+}
+
+fn receipt(report: RoutedReport) -> Receipt {
+    let summary = Summary {
+        charged: report.charged,
+        needed: report.needed.unwrap_or(0),
+        has_needed: report.needed.is_some().into(),
+        reads: report.delivery.reads,
+        replans: report.replans,
+        reason: 0,
+        selected: usize::MAX,
+        quotes: report.choices.len(),
+        consumers: report.delivery.consumers.len(),
+        completed: report.completed.len(),
+    };
+    let consumers = report
+        .delivery
+        .consumers
+        .into_iter()
+        .map(|(consumer, o)| Consumer {
+            consumer,
+            delivered: o.delivered,
+            status: status_of(o.error.as_deref()),
+        })
+        .collect();
+    Receipt {
+        summary,
+        prices: report.choices,
+        consumers,
+        completed: report.completed,
+    }
 }

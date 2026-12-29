@@ -1021,6 +1021,7 @@ public:
 };
 
 class DeliveryReport {
+    friend class DeliverySetReport;
     friend class DeliveryPlan;
     std::unique_ptr<kn_delivery_report, decltype(&kn_delivery_report_free)>
         report_{nullptr, kn_delivery_report_free};
@@ -1048,12 +1049,73 @@ public:
     }
 };
 
+class DeliverySetReport {
+    friend class DeliveryPlan;
+    std::unique_ptr<kn_delivery_set_report, decltype(&kn_delivery_set_report_free)>
+        report_{nullptr, kn_delivery_set_report_free};
+public:
+    explicit operator bool() const noexcept { return bool(report_); }
+    kn_delivery_set_summary summary() const {
+        kn_delivery_set_summary out{};
+        detail::check(kn_delivery_set_summary_get(report_.get(), &out));
+        return out;
+    }
+    kn_delivery_target blocked(size_t i) const {
+        kn_delivery_target out{};
+        detail::check(kn_delivery_set_blocked_get(report_.get(), i, &out));
+        return out;
+    }
+    kn_delivery_set_route route(size_t i) const {
+        kn_delivery_set_route out{};
+        detail::check(kn_delivery_set_route_get(report_.get(), i, &out));
+        return out;
+    }
+    kn_delivery_set_step step(size_t i) const {
+        kn_delivery_set_step out{};
+        detail::check(kn_delivery_set_step_get(report_.get(), i, &out));
+        return out;
+    }
+    kn_delivery_set_sample sample(size_t i) const {
+        kn_delivery_set_sample out{};
+        detail::check(kn_delivery_set_sample_get(report_.get(), i, &out));
+        return out;
+    }
+    kn_delivery_set_update update(size_t i) const {
+        kn_delivery_set_update out{};
+        detail::check(kn_delivery_set_update_get(report_.get(), i, &out));
+        return out;
+    }
+    DeliveryReport detail(size_t i) const {
+        DeliveryReport result;
+        kn_delivery_report* p = nullptr;
+        auto status = kn_delivery_set_detail_get(report_.get(), i, &p);
+        result.report_.reset(p);
+        detail::check(status);
+        return result;
+    }
+};
+
 class DeliveryPlan {
 public:
+    using SetWriter = std::function<uint32_t(kn_delivery_target, kn_delivery_piece,
+                                             const uint8_t*, size_t)>;
     using Writer = std::function<uint32_t(kn_delivery_piece, const uint8_t*, size_t)>;
 private:
     std::unique_ptr<kn_delivery_plan, decltype(&kn_delivery_plan_free)>
         plan_{nullptr, kn_delivery_plan_free};
+    struct SetCallback {
+        const SetWriter& write;
+        std::exception_ptr failure;
+        static uint32_t invoke(void* ctx, kn_delivery_target target, kn_delivery_piece piece,
+                               const uint8_t* bytes, size_t n) noexcept {
+            auto& cb = *static_cast<SetCallback*>(ctx);
+            try { return cb.write(target, piece, bytes, n); }
+            catch (...) {
+                if (!cb.failure) cb.failure = std::current_exception();
+                return KN_IO;
+            }
+        }
+    };
     struct Callback {
         const Writer& write;
         std::exception_ptr failure;
@@ -1090,6 +1152,34 @@ public:
     static kn_delivery_input install(const Client::Session::InstallPlan& p, const char* scratch,
                                      uint64_t disk_read, uint64_t seeks) {
         return {KN_INPUT_INSTALL, nullptr, 0, nullptr, nullptr, p.plan_.get(), scratch, disk_read, seeks};
+    }
+    // The session and nested inputs must remain alive through preview/execute.
+    static kn_delivery_binding bind(const Client::Session& session, kn_delivery_config config) {
+        return {session.handle_.get(), config};
+    }
+    static kn_delivery_binding bind(const Client::Session&&, kn_delivery_config) = delete;
+    DeliverySetReport preview_set(const InstallQueue& queue,
+                                  const std::vector<kn_delivery_binding>& bindings,
+                                  const kn_delivery_set_options& options) const {
+        DeliverySetReport result;
+        kn_delivery_set_report* p = nullptr;
+        auto status = kn_delivery_set_preview(plan_.get(), queue.q_.get(), bindings.data(),
+                                              bindings.size(), &options, &p);
+        result.report_.reset(p);
+        detail::check(status);
+        return result;
+    }
+    void execute_set(const InstallQueue& queue, const std::vector<kn_delivery_binding>& bindings,
+                     const kn_delivery_set_options& options, DeliverySetReport& result,
+                     const SetWriter& writer, const std::vector<kn_delivery_token>& tokens = {}) const {
+        SetCallback cb{writer, {}};
+        kn_delivery_set_report* p = nullptr;
+        auto status = kn_delivery_set_execute(plan_.get(), queue.q_.get(), bindings.data(),
+            bindings.size(), &options, tokens.data(), tokens.size(),
+            writer ? SetCallback::invoke : nullptr, &cb, &p);
+        result.report_.reset(p);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(status);
     }
     DeliveryReport compare(const InstallQueue& queue, const Client::Session& session,
                            const kn_delivery_config& options) const {

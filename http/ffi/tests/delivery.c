@@ -11,6 +11,12 @@ static uint32_t write_slice(void *ctx, kn_delivery_piece p, const uint8_t *bytes
     return KN_OK;
 }
 
+static uint32_t write_set(void *ctx, kn_delivery_target t, kn_delivery_piece p,
+                          const uint8_t *bytes, size_t n) {
+    assert(t.representation == 7 && t.size == 13);
+    return write_slice(ctx, p, bytes, n);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3 && strlen(argv[2]) == 64);
     kn_delivery_config cfg = {0};
@@ -58,6 +64,48 @@ int main(int argc, char **argv) {
     int writes = 0;
     assert(kn_delivery_execute(plan,q,s,&cfg,tokens,2,write_slice,&writes,&r).code == KN_INVALID && !r);
     assert(kn_delivery_execute(plan,q,s,&cfg,tokens,1,write_slice,&writes,&r).code == KN_OK);
+    kn_delivery_binding binding = {s, cfg};
+    kn_delivery_set_options opts = {21, 21, 0, 10, 0, 0, 0, KN_GOAL_COMPLETE, KN_SET_SERIAL};
+    kn_delivery_set_report *set = NULL;
+    kn_delivery_set_summary totals;
+    assert(kn_delivery_set_preview(plan,q,NULL,1,&opts,&set).code == KN_INVALID && !set);
+    binding.config.revision.generation++;
+    assert(kn_delivery_set_preview(plan,q,&binding,1,&opts,&set).code == KN_STALE && !set);
+    binding.config.revision.generation--;
+    opts.buffer = 0;
+    assert(kn_delivery_set_preview(plan,q,&binding,1,&opts,&set).code == KN_OK);
+    assert(kn_delivery_set_summary_get(set,&totals).code == KN_OK);
+    assert(!totals.feasible && !totals.has_minimum && totals.blocked == 1);
+    kn_delivery_target blocked;
+    assert(kn_delivery_set_blocked_get(set,0,&blocked).code == KN_OK && blocked.size == 13);
+    kn_delivery_set_report_free(set);
+    opts.buffer = 21;
+    opts.network = 20;
+    int count = 0;
+    assert(kn_delivery_set_execute(plan,q,&binding,1,&opts,tokens,1,write_set,&count,&set).code == KN_LIMIT);
+    assert(kn_delivery_set_summary_get(set,&totals).code == KN_OK && totals.has_minimum);
+    assert(totals.minimum_network == 21 && !totals.feasible && !count && !totals.steps);
+    kn_delivery_set_report_free(set);
+    opts.network = 21;
+    opts.mode = KN_SET_ADAPTIVE;
+    assert(kn_delivery_set_execute(plan,q,&binding,1,&opts,NULL,0,write_set,&count,&set).code == KN_INVALID && !set);
+    opts.mode = KN_SET_SERIAL;
+    assert(kn_delivery_set_execute(plan,q,&binding,1,&opts,tokens,2,write_set,&count,&set).code == KN_INVALID && !set);
+    assert(kn_delivery_set_execute(plan,q,&binding,1,&opts,tokens,1,write_set,&count,&set).code == KN_OK);
+    assert(kn_delivery_set_summary_get(set,&totals).code == KN_OK && totals.feasible);
+    assert(count == 1 && totals.steps == 1 && totals.charged == 21 && totals.routes == 1);
+    kn_delivery_set_route choice;
+    assert(kn_delivery_set_route_get(set,0,&choice).code == KN_OK);
+    assert(choice.required_network == 21 && choice.quote.transfer == 21);
+    kn_delivery_set_step step;
+    assert(kn_delivery_set_step_get(set,1,&step).code == KN_INVALID);
+    assert(kn_delivery_set_step_get(set,0,&step).code == KN_OK && step.required);
+    kn_delivery_report *detail = NULL;
+    assert(kn_delivery_set_detail_get(set,0,&detail).code == KN_OK);
+    kn_delivery_set_report_free(set);
+    kn_delivery_set_report_free(NULL);
+    assert(kn_delivery_summary_get(detail,&summary).code == KN_OK && summary.charged == 21);
+    kn_delivery_report_free(detail);
     kn_delivery_cancel_free(token);
     kn_delivery_plan_free(plan);
     kn_session_free(s);

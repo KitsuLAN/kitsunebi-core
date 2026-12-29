@@ -761,6 +761,15 @@ fn patch_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
 
 #[test]
 fn parallel_patches_share_one_scratch_reservation() {
+    check_patch_pair(false);
+}
+
+#[test]
+fn adaptive_patch_application_is_timed() {
+    check_patch_pair(true);
+}
+
+fn check_patch_pair(adaptive: bool) {
     let (d, old, patch, catalog) = patch_fixture();
     let t = target(&d);
     let u = Target {
@@ -823,21 +832,337 @@ fn parallel_patches_share_one_scratch_reservation() {
     limits.temporary = e.temp_bytes;
     let mut report = global::ParallelReport::default();
     let mut received = 0;
-    ex.execute_set_parallel(
-        &pending(&[req(t, 0, M, 1), req(u, 0, M, 2)]),
-        &routes,
-        global::Parallel { limits, workers: 2 },
-        &Default::default(),
-        &mut report,
-        |_, _, data| {
-            received += data.len();
-            Ok(())
-        },
-    )
-    .unwrap();
+    let p = pending(&[req(t, 0, M, 1), req(u, 0, M, 2)]);
+    let parallel = global::Parallel { limits, workers: 2 };
+    let write = |_: Target, _: Slice, data: &[u8]| {
+        received += data.len();
+        Ok(())
+    };
+    if adaptive {
+        let mut measured = global::AdaptiveReport::default();
+        ex.execute_set_adaptive(
+            &p,
+            &routes,
+            global::Adaptive {
+                parallel,
+                every_steps: 1,
+                max_updates: 1,
+            },
+            &Default::default(),
+            &mut measured,
+            write,
+        )
+        .unwrap();
+        assert_eq!(measured.updates.len(), 1);
+        assert!(
+            measured
+                .samples
+                .iter()
+                .all(|m| m.decoded_bytes == t.size && !m.apply_time.is_zero())
+        );
+        report = measured.parallel;
+    } else {
+        ex.execute_set_parallel(
+            &p,
+            &routes,
+            parallel,
+            &Default::default(),
+            &mut report,
+            write,
+        )
+        .unwrap();
+    }
     assert_eq!(received, 2 * M);
     assert_eq!(report.peak_active, 1);
     assert_eq!(report.peak_temporary, e.temp_bytes);
     assert_eq!(report.set.charged, limits.network);
     assert_eq!(log.join().unwrap().len(), 4);
+}
+
+mod adaptive {
+    use super::*;
+    use global::{Adaptive, AdaptiveReport, Parallel};
+    fn options(network: u64) -> Adaptive {
+        Adaptive {
+            parallel: Parallel {
+                workers: 2,
+                limits: shared(network),
+            },
+            every_steps: 1,
+            max_updates: 3,
+        }
+    }
+
+    #[test]
+    fn slow_verified_read_switches_only_untouched_target_to_local() {
+        for adaptive in [false, true] {
+            let mut times: Vec<_> = (0..5).map(|_| slow_read(adaptive)).collect();
+            times.sort_unstable();
+            eprintln!("adaptive={adaptive} times={times:?}");
+        }
+    }
+
+    fn slow_read(adaptive: bool) -> std::time::Duration {
+        let a = vec![43; G];
+        let b = vec![54; G];
+        let (t, u) = (target(&a), target(&b));
+        let body = answer(&a, 0, G);
+        let n = body.len() as u64;
+        let mut replies = vec![(200, body)];
+        if !adaptive {
+            replies.push((200, answer(&b, 0, G)));
+        }
+        let (base, log) = server_with_hook(replies, |_| {
+            thread::sleep(std::time::Duration::from_millis(40))
+        });
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("b");
+        fs::write(&path, &b).unwrap();
+        let sa = public_session(&base, dir.path(), &a);
+        let sb = public_session(&base, dir.path(), &b);
+        let queue = InstallQueue::new(2, 2 * G as u64, 0).unwrap();
+        let ex = Executor::new(&queue, REV, [(t, &sa), (u, &sb)]).unwrap();
+        let spans = std::iter::once(0..u.size).collect::<Vec<_>>();
+        let inputs = [RouteInput::LocalPath(&path, None, &spans)];
+        let mut route = settings(u, &inputs);
+        route.policy.network_bps = 1 << 30;
+        route.policy.latency_us = 0;
+        route.policy.disk_bps = 2 << 20;
+        route.policy.paid_metadata = 11;
+        let mut next = req(u, 0, G, 2);
+        next.required = false;
+        let plan = pending(&[req(t, 0, G, 1), next]);
+        let mut report = AdaptiveReport::default();
+        let mut count = 0;
+        let start = std::time::Instant::now();
+        if !adaptive {
+            ex.execute_set_parallel(
+                &plan,
+                &[settings(t, &[]), route],
+                options(2 * n + 11).parallel,
+                &Default::default(),
+                &mut report.parallel,
+                |_, s, bytes| {
+                    assert_eq!(bytes, if s.consumer == 1 { &a } else { &b });
+                    count += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(count, 2);
+            assert_eq!(report.parallel.set.charged, 2 * n + 11);
+            assert_eq!(log.join().unwrap().len(), 2);
+            return elapsed;
+        }
+        ex.execute_set_adaptive(
+            &plan,
+            &[settings(t, &[]), route],
+            options(2 * n + 11),
+            &Default::default(),
+            &mut report,
+            |_, s, bytes| {
+                assert_eq!(bytes, if s.consumer == 1 { &a } else { &b });
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(count, 2);
+        assert_eq!(report.updates.len(), 1);
+        let event = &report.updates[0];
+        assert_eq!((event.changed, event.before, event.after), (1, n, 0));
+        assert_eq!(report.parallel.set.charged, n + 11);
+        assert_eq!(report.samples[0].network_bytes, n);
+        assert_eq!(report.samples[1].local_bytes, G as u64);
+        assert_eq!(
+            report.parallel.set.steps[1].result.choices[0].source,
+            Some(Source::Local)
+        );
+        assert_eq!(log.join().unwrap().len(), 1);
+        elapsed
+    }
+
+    #[test]
+    fn missing_local_path_respects_remaining_credit() {
+        for enough in [false, true] {
+            let a = vec![17; G];
+            let b = vec![18; G];
+            let (t, u) = (target(&a), target(&b));
+            let first = answer(&a, 0, G);
+            let n = first.len() as u64;
+            let mut replies = vec![(200, first)];
+            if enough {
+                replies.push((200, answer(&b, 0, G)))
+            }
+            let (base, log) = server(replies);
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("candidate");
+            fs::write(&path, &b).unwrap();
+            let sa = public_session(&base, dir.path(), &a);
+            let sb = public_session(&base, dir.path(), &b);
+            let queue = InstallQueue::new(2, 2 * G as u64, 0).unwrap();
+            let ex = Executor::new(&queue, REV, [(t, &sa), (u, &sb)]).unwrap();
+            let spans = std::iter::once(0..u.size).collect::<Vec<_>>();
+            let inputs = [RouteInput::LocalPath(&path, None, &spans)];
+            let mut next = req(u, 0, G, 2);
+            next.required = false;
+            let plan = pending(&[req(t, 0, G, 1), next]);
+            let mut report = AdaptiveReport::default();
+            let budget = 2 * n - u64::from(!enough);
+            let result = ex.execute_set_adaptive(
+                &plan,
+                &[settings(t, &[]), settings(u, &inputs)],
+                options(budget),
+                &Default::default(),
+                &mut report,
+                |target, _, _| {
+                    if target == t {
+                        fs::remove_file(&path).unwrap();
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(report.updates[0].skipped, !enough);
+            if enough {
+                result.unwrap();
+                assert_eq!(report.updates[0].after, n);
+                assert_eq!(report.parallel.set.steps[1].result.replans, 0);
+            } else {
+                assert!(matches!(result, Err(Error::Limit)))
+            }
+            assert_eq!(report.parallel.set.charged, if enough { 2 * n } else { n });
+            assert_eq!(log.join().unwrap().len(), 1 + usize::from(enough));
+        }
+    }
+
+    #[test]
+    fn unavailable_batch_is_shared_within_endpoint_only() {
+        let a = vec![73; 3 * G];
+        let b = vec![74; 3 * G];
+        for same in [true, false] {
+            let (t, u) = (target(&a), target(&b));
+            let mut replies = vec![
+                (404, vec![]),
+                (200, answer(&a, 0, G)),
+                (200, answer(&a, 2 * G, 3 * G)),
+            ];
+            let mut other = vec![(200, answer(&b, 0, G)), (200, answer(&b, 2 * G, 3 * G))];
+            let second = if same {
+                replies.append(&mut other);
+                None
+            } else {
+                other.insert(0, (404, vec![]));
+                Some(server(other))
+            };
+            let (base, log) = server(replies);
+            let dir = tempdir().unwrap();
+            let sa = public_session(&base, dir.path(), &a);
+            let sb = public_session(second.as_ref().map_or(&base, |v| &v.0), dir.path(), &b);
+            let queue = InstallQueue::new(2, 2 * G as u64, 0).unwrap();
+            let ex = Executor::new(&queue, REV, [(t, &sa), (u, &sb)]).unwrap();
+            let mut jobs = vec![];
+            for i in [0, 2 * G] {
+                jobs.push(req(t, i, G, 1));
+                let mut r = req(u, i, G, 2);
+                r.required = false;
+                jobs.push(r);
+            }
+            let mut opts = options(M as u64);
+            opts.every_steps = 10;
+            let mut report = AdaptiveReport::default();
+            ex.execute_set_adaptive(
+                &pending(&jobs),
+                &[settings(t, &[]), settings(u, &[])],
+                opts,
+                &Default::default(),
+                &mut report,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+            assert!(report.samples[0].unsupported_batch);
+            assert_eq!(report.updates[0].changed, usize::from(same));
+            assert_eq!(
+                report.parallel.set.steps[1].result.replans,
+                u32::from(!same)
+            );
+            assert_eq!(log.join().unwrap().len(), if same { 5 } else { 3 });
+            if let Some((_, log)) = second {
+                assert_eq!(log.join().unwrap().len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_excludes_inflight_and_split_targets() {
+        let a = vec![55; G + 731];
+        let b = vec![56; G];
+        let c = vec![57; G];
+        let (t, u, v) = (target(&a), target(&b), target(&c));
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("third");
+        fs::write(&data, &c).unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let (base, log) = server_with_hook(
+            vec![(200, answer(&a, 0, G)), (200, answer(&a, G, a.len()))],
+            move |i| {
+                if i == 1 {
+                    recv.recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+            },
+        );
+        let (base2, log2) = server_with_hook(vec![(200, answer(&b, 0, G))], move |_| {
+            send.send(()).unwrap()
+        });
+        let sa = public_session(&base, dir.path(), &a);
+        let sb = public_session(&base2, dir.path(), &b);
+        let sc = public_session("http://127.0.0.1:1", dir.path(), &c);
+        let queue = InstallQueue::new(2, 2 * G as u64, 0).unwrap();
+        let ex = Executor::new(&queue, REV, [(t, &sa), (u, &sb), (v, &sc)]).unwrap();
+        let mut tail = req(t, G, 731, 1);
+        tail.required = false;
+        let mut second = req(u, 0, G, 2);
+        second.rank = 1;
+        let mut third = req(v, 0, G, 3);
+        third.required = false;
+        third.rank = 2;
+        let p = pending(&[req(t, 0, G, 1), tail, second, third]);
+        let spans = std::iter::once(0..v.size).collect::<Vec<_>>();
+        let inputs = [RouteInput::LocalPath(&data, None, &spans)];
+        let routes = [settings(t, &[]), settings(u, &[]), settings(v, &inputs)];
+        let network = ex
+            .preview_set(&p, &routes, shared(M as u64))
+            .unwrap()
+            .selected
+            .unwrap()
+            .network;
+        let mut report = AdaptiveReport::default();
+        let mut total = 0;
+        ex.execute_set_adaptive(
+            &p,
+            &routes,
+            options(network),
+            &Default::default(),
+            &mut report,
+            |_, _, bytes| {
+                total += bytes.len();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(total, 3 * G + 731);
+        assert_eq!(report.parallel.set.charged, network);
+        assert_eq!(report.parallel.set.steps.len(), 4);
+        assert!(
+            report
+                .updates
+                .iter()
+                .all(|e| e.targets == 1 && e.before == 0 && e.after == 0)
+        );
+        assert!(!report.updates.is_empty());
+        assert_eq!(log.join().unwrap().len(), 2);
+        assert_eq!(log2.join().unwrap().len(), 1);
+    }
 }

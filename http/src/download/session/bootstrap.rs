@@ -118,6 +118,7 @@ impl Part {
 }
 
 pub(super) struct Transfer {
+    decode_sample: Option<(std::time::Duration, u64)>,
     budget: u64,
     proof: Option<Proof>,
     parts: Option<(Part, Part)>,
@@ -278,7 +279,12 @@ impl Transfer {
             }
         };
         let frame = patch.read(s, range, token, &mut self.report.patch_bytes)?;
+        let started = self.decode_sample.map(|_| std::time::Instant::now());
         let data = crate::delta::bootstrap_record(&frame, n as usize)?;
+        if let (Some((time, bytes)), Some(start)) = (&mut self.decode_sample, started) {
+            *time += start.elapsed();
+            *bytes = bytes.saturating_add(n);
+        }
         // A valid patch proof alone does not authenticate the target.
         for &(from, to) in runs {
             for p in (from..to).step_by(G as usize) {
@@ -318,6 +324,7 @@ impl Session {
         let first = range.start / G * G;
         let last = (range.end.div_ceil(G) * G).min(self.size);
         let mut transfer = Transfer {
+            decode_sample: None,
             budget,
             proof: None,
             parts: None,

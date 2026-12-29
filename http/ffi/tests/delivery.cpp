@@ -79,6 +79,48 @@ int main(int argc, char** argv) {
     DeliveryReport partial;
     retry.execute(queue,session,cfg,partial,[](auto, auto, size_t) { return KN_IO; });
     assert(partial.consumer(0).status.code == KN_IO && partial.consumer(0).delivered == 0);
+    static_assert(!std::is_copy_constructible_v<DeliverySetReport>);
+    auto second = client.session({t.root,t.size},0);
+    auto cfg2 = cfg;
+    cfg2.target.scope.bytes[0] = 1;
+    DeliveryPlan pair(cfg.revision, {{t,0,13,1,1,0},{cfg2.target,0,13,2,1,0}});
+    InstallQueue parallel(2,32768,0);
+    kn_delivery_set_options opts{0,32768,0,100,2,0,0,KN_GOAL_COMPLETE,KN_SET_PARALLEL};
+    const auto one = DeliveryPlan::bind(session,cfg);
+    const auto two = DeliveryPlan::bind(second,cfg2);
+    auto set_preview = pair.preview_set(parallel,{two,one},opts);
+    assert(set_preview.summary().routes == 2 && set_preview.route(1).target.scope.bytes[0] == 1);
+    assert(set_preview.route(0).quote.source == KN_ORIGIN_LOCAL);
+    try { pair.preview_set(parallel,{one,one},opts); assert(false); }
+    catch (const Error& e) { assert(e.result.code == KN_INVALID); }
+    DeliverySetReport group;
+    try {
+        pair.execute_set(parallel,{one,two},opts,group,[&](auto target,auto piece,auto bytes,size_t n) {
+            if (target.scope.bytes[0]) throw std::runtime_error("parallel writer");
+            return ok(piece,bytes,n);
+        });
+        assert(false);
+    } catch (const std::runtime_error& e) { assert(std::string(e.what()) == "parallel writer"); }
+    assert(group && group.summary().steps == 2 && group.summary().peak_active >= 1);
+    for (size_t i=0; i<2; ++i) {
+        const auto status = group.detail(i).consumer(0).status;
+        assert(status.code == (group.step(i).target.scope.bytes[0] ? KN_IO : KN_OK));
+    }
+    try { group.sample(0); assert(false); }
+    catch (const Error& e) { assert(e.result.code == KN_INVALID); }
+    DeliveryCancel stop;
+    stop.cancel();
+    auto write_set = [&](auto,auto piece,auto bytes,size_t n) { return ok(piece,bytes,n); };
+    try {
+        retry.execute_set(parallel,{one},opts,group,write_set,{stop.bind(2)});
+        assert(false);
+    } catch (const Error& e) { assert(e.result.code == KN_CANCELLED); }
+    assert(group && group.summary().steps == 1);
+    auto stopped = group.detail(0);
+    DeliveryCancel again;
+    retry.execute_set(parallel,{one},opts,group,write_set,{again.bind(2)});
+    assert(group.detail(0).consumer(0).delivered == 13);
+    assert(stopped.consumer(0).status.code == KN_CANCELLED);
     cfg.revision.installation++;
     try { plan.compare(queue,session,cfg); assert(false); }
     catch (const Error& e) { assert(e.result.code == KN_STALE); }

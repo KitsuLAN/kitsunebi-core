@@ -6,6 +6,9 @@ impl Session {
     pub(crate) fn route_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
         self.routed.try_lock().map_err(|_| Error::Stale)
     }
+    pub(crate) fn route_endpoint(&self) -> Result<&str> {
+        Ok(&self.http()?.base)
+    }
     pub(crate) fn route_http(&self) -> bool {
         !self.private && matches!(&self.backend,Backend::Http(c) if c.pool.is_none())
     }

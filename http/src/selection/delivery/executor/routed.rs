@@ -5,7 +5,9 @@ use super::super::{
     plan,
 };
 use super::*;
+use crate::selection::delivery::global::Measurement;
 use crate::{InstallPlan, source::FileSource};
+use std::time::Instant;
 use std::{
     io::{Read, Seek, SeekFrom},
     ops::Range,
@@ -122,6 +124,7 @@ impl<'a, F: FnMut(Target, Slice, &[u8]) -> Result<()>> Sink<'a, F> {
         policy: Policy,
         covered: &[Range<u64>],
         gap_left: &mut u64,
+        mut sample: Option<&mut Measurement>,
     ) -> Result<()> {
         let cap = window(policy);
         let batch = packet.len() > 1;
@@ -136,18 +139,35 @@ impl<'a, F: FnMut(Target, Slice, &[u8]) -> Result<()>> Sink<'a, F> {
             if i == 0 {
                 self.charge(wire, policy.network_budget)?;
                 self.report.delivery.reads += 1;
+                let start = sample.as_ref().map(|_| Instant::now());
                 match s.route_open(packet) {
                     Ok(stream) => reader = Some(stream),
                     Err(e @ Error::Status(404 | 405 | 501)) if batch => {
+                        if let Some(m) = sample.as_deref_mut() {
+                            m.unsupported_batch = true;
+                        }
                         // Unsupported endpoint. The POST body has already been sent.
                         self.report.charged -= wire - (6 + 16 * packet.len() as u64);
                         return Err(e);
                     }
                     Err(e) => return Err(e),
                 }
+                if let (Some(m), Some(start)) = (sample.as_deref_mut(), start) {
+                    m.open_time += start.elapsed();
+                    m.opens += 1;
+                }
             }
+            let start = sample.as_ref().map(|_| Instant::now());
             let chunks =
                 s.route_part(reader.as_mut().unwrap(), &r, batch, i + 1 == packet.len())?;
+            if let (Some(m), Some(start)) = (sample.as_deref_mut(), start) {
+                m.network_time += start.elapsed();
+                m.network_bytes = m.network_bytes.saturating_add(if batch {
+                    cost::verified(&r, cap)?.transfer + 24
+                } else {
+                    wire
+                });
+            }
             for (n, data) in chunks.iter().enumerate() {
                 let at = r.offset + n as u64 * G;
                 let k = covered.partition_point(|v| v.end <= at);
@@ -205,6 +225,9 @@ struct Fixed<'a, 'pool> {
     quote: Option<&'a Quote>,
     batch_failed: &'a mut bool,
     phase: Option<bool>,
+}
+fn measurement<'a>(fixed: &'a mut Option<Fixed<'_, '_>>) -> Option<&'a mut Measurement> {
+    fixed.as_mut()?.credit.as_mut()?.sample.as_mut()
 }
 impl<'a> Executor<'a> {
     /// Compare the same bindings, generation and queue limits used at execution.
@@ -440,7 +463,14 @@ impl<'a> Executor<'a> {
                     let path = dir.path().join("object");
                     let result = if plan.route_source_available()? {
                         sink.charge(offer.work.network()?, policy.network_budget)?;
-                        plan.execute(s, Some(&path), None, |_, _| !sink.stopped())
+                        plan.execute_timed(
+                            s,
+                            Some(&path),
+                            None,
+                            |_, _| !sink.stopped(),
+                            measurement(&mut fixed)
+                                .map(|m| (&mut m.apply_time, &mut m.decoded_bytes)),
+                        )
                     } else {
                         Err(Error::Stale)
                     };
@@ -486,6 +516,7 @@ impl<'a> Executor<'a> {
                                 .step_by(G as usize)
                             {
                                 let _permit = sink.permit(r, G.min(t.size - at))?;
+                                let start = measurement(&mut fixed).map(|_| Instant::now());
                                 let bytes: Result<Arc<[u8]>> = match input {
                                     RouteInput::Cache(_) => s.route_cached(at),
                                     RouteInput::Local(source, _) => {
@@ -510,7 +541,15 @@ impl<'a> Executor<'a> {
                                     _ => unreachable!(),
                                 };
                                 match bytes {
-                                    Ok(data) => sink.send(at, &data)?,
+                                    Ok(data) => {
+                                        if let (Some(m), Some(start)) =
+                                            (measurement(&mut fixed), start)
+                                        {
+                                            m.local_time += start.elapsed();
+                                            m.local_bytes += data.len() as u64;
+                                        }
+                                        sink.send(at, &data)?
+                                    }
                                     Err(e)
                                         if matches!(e, Error::Stale)
                                             || matches!(&e,Error::Io(io) if matches!(io.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::UnexpectedEof)) =>
@@ -553,7 +592,14 @@ impl<'a> Executor<'a> {
                             packet[0].offset = cursor;
                             packet[0].len = cap.min(end - cursor)
                         }
-                        match sink.packet(s, &packet, policy, &covered, &mut gap_left) {
+                        match sink.packet(
+                            s,
+                            &packet,
+                            policy,
+                            &covered,
+                            &mut gap_left,
+                            measurement(&mut fixed),
+                        ) {
                             Err(e @ (Error::Status(404 | 405 | 501) | Error::Transport))
                                 if batch =>
                             {

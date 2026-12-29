@@ -614,6 +614,68 @@ kn_result kn_delivery_summary_get(const kn_delivery_report *, kn_delivery_summar
 kn_result kn_delivery_quote_get(const kn_delivery_report *, size_t, kn_delivery_quote *);
 kn_result kn_delivery_consumer_get(const kn_delivery_report *, size_t, kn_delivery_consumer *);
 kn_result kn_delivery_completed_get(const kn_delivery_report *, size_t, kn_delivery_span *);
+
+/* Multi-target delivery. All bindings and nested inputs are borrowed through
+   the synchronous call. Provide one distinct public HTTP session per target. */
+#define KN_HAS_DELIVERY_SET 1
+typedef struct kn_delivery_set_report kn_delivery_set_report;
+typedef struct { const kn_session *session; kn_delivery_config config; } kn_delivery_binding;
+enum { KN_GOAL_LAUNCH=0, KN_GOAL_COMPLETE=1 };
+enum { KN_SET_SERIAL=0, KN_SET_PARALLEL=1, KN_SET_ADAPTIVE=2 };
+typedef struct {
+    uint64_t network, buffer, temporary;
+    size_t max_states, workers, every_steps, max_updates;
+    uint32_t goal, mode;
+} kn_delivery_set_options;
+typedef struct {
+    uint64_t paid_metadata, minimum_network, network, required_us, total_us, requests;
+    uint64_t planned_buffer, planned_temporary, charged, peak_buffer, peak_temporary;
+    size_t states, blocked, routes, steps, peak_active, samples, updates;
+    uint32_t has_preview, has_minimum, feasible;
+} kn_delivery_set_summary;
+typedef struct {
+    kn_delivery_target target;
+    kn_delivery_quote quote;
+    uint64_t required_network, required_extra;
+} kn_delivery_set_route;
+typedef struct {
+    kn_delivery_target target;
+    uint64_t reserved, charged;
+    uint32_t required;
+} kn_delivery_set_step;
+typedef struct {
+    uint64_t network_bytes, network_ns, opens, open_ns, local_bytes, local_ns;
+    uint64_t decoded_bytes, apply_ns;
+    uint32_t unsupported_batch;
+} kn_delivery_set_sample;
+typedef struct {
+    size_t after_steps, targets, changed;
+    uint64_t before, after;
+    uint32_t skipped;
+} kn_delivery_set_update;
+/* Same return codes as kn_delivery_write. Parallel/adaptive calls are serialized
+   on worker threads. Context must be transferable and live until return.
+   Never retain the bytes, reenter the queue or unwind across this boundary. */
+typedef uint32_t (*kn_delivery_set_write)(void *, kn_delivery_target, kn_delivery_piece,
+                                          const uint8_t *, size_t);
+/* Preview uses only budgets, max_states and goal. Check feasible on KN_OK. */
+kn_result kn_delivery_set_preview(const kn_delivery_plan *, const kn_queue *,
+                                  const kn_delivery_binding *, size_t,
+                                  const kn_delivery_set_options *, kn_delivery_set_report **);
+/* Even on error, free any non-null partial report returned in out. */
+kn_result kn_delivery_set_execute(const kn_delivery_plan *, const kn_queue *,
+                                  const kn_delivery_binding *, size_t,
+                                  const kn_delivery_set_options *, const kn_delivery_token *, size_t,
+                                  kn_delivery_set_write, void *, kn_delivery_set_report **out);
+void kn_delivery_set_report_free(kn_delivery_set_report *);
+kn_result kn_delivery_set_summary_get(const kn_delivery_set_report *, kn_delivery_set_summary *);
+kn_result kn_delivery_set_blocked_get(const kn_delivery_set_report *, size_t, kn_delivery_target *);
+kn_result kn_delivery_set_route_get(const kn_delivery_set_report *, size_t, kn_delivery_set_route *);
+kn_result kn_delivery_set_step_get(const kn_delivery_set_report *, size_t, kn_delivery_set_step *);
+/* Owned copy of one step. Release separately with kn_delivery_report_free. */
+kn_result kn_delivery_set_detail_get(const kn_delivery_set_report *, size_t, kn_delivery_report **);
+kn_result kn_delivery_set_sample_get(const kn_delivery_set_report *, size_t, kn_delivery_set_sample *);
+kn_result kn_delivery_set_update_get(const kn_delivery_set_report *, size_t, kn_delivery_set_update *);
 #ifdef __cplusplus
 }
 #endif

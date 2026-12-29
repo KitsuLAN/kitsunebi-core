@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
+use crate::selection::delivery::global::{Adaptive, AdaptiveReport, Reprice};
+mod adaptive;
+use adaptive::Feedback;
 use std::{collections::VecDeque, thread};
 
 struct State<'a> {
     routes: BTreeMap<Target, Routing<'a>>,
+    quotes: BTreeMap<Target, Quote>,
+    feedback: Option<Feedback>,
     failed: BTreeMap<Target, Vec<u64>>,
     pending: VecDeque<Item>,
     active: usize,
@@ -17,7 +22,7 @@ struct State<'a> {
 impl State<'_> {
     // All workers admitted during a phase have distinct targets. Bypass
     // jobs that cannot currently fit, but never cross the launch barrier.
-    fn admit(&mut self, selected: &Selection, limits: Limits) -> Option<Item> {
+    fn admit(&mut self, limits: Limits) -> Option<Item> {
         let optional = self.pending.front()?.0;
         if optional && self.launch_active != 0 {
             return None;
@@ -27,12 +32,12 @@ impl State<'_> {
             .iter()
             .take_while(|j| j.0 == optional)
             .position(|j| {
-                let w = selected.routes[&j.2].work;
+                let w = self.quotes[&j.2].work;
                 w.buffer <= limits.buffer - self.buffer
                     && w.temporary <= limits.temporary - self.temporary
             })?;
         let item = self.pending.remove(i)?;
-        let work = selected.routes[&item.2].work;
+        let work = self.quotes[&item.2].work;
         self.active += 1;
         self.launch_active += usize::from(!optional);
         self.buffer += work.buffer;
@@ -55,6 +60,45 @@ impl Executor<'_> {
         tokens: &BTreeMap<u64, Cancellation>,
         report: &mut ParallelReport,
         write: impl FnMut(Target, Slice, &[u8]) -> Result<()> + Send,
+    ) -> Result<()> {
+        self.parallel_run(plan, routes, options, tokens, report, write, None)
+    }
+
+    /// Reprice only untouched targets. The original preview remains available.
+    pub fn execute_set_adaptive(
+        &self,
+        plan: &Plan,
+        routes: &[Routing<'_>],
+        options: Adaptive,
+        tokens: &BTreeMap<u64, Cancellation>,
+        report: &mut AdaptiveReport,
+        write: impl FnMut(Target, Slice, &[u8]) -> Result<()> + Send,
+    ) -> Result<()> {
+        *report = AdaptiveReport::default();
+        if options.every_steps == 0 || options.max_updates == 0 {
+            return Err(Error::Invalid);
+        }
+        self.parallel_run(
+            plan,
+            routes,
+            options.parallel,
+            tokens,
+            &mut report.parallel,
+            write,
+            Some((options, &mut report.samples, &mut report.updates)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parallel_run(
+        &self,
+        plan: &Plan,
+        routes: &[Routing<'_>],
+        options: Parallel,
+        tokens: &BTreeMap<u64, Cancellation>,
+        report: &mut ParallelReport,
+        write: impl FnMut(Target, Slice, &[u8]) -> Result<()> + Send,
+        adaptive: Option<(Adaptive, &mut Vec<Measurement>, &mut Vec<Reprice>)>,
     ) -> Result<()> {
         *report = ParallelReport::default();
         if options.workers == 0 {
@@ -81,6 +125,8 @@ impl Executor<'_> {
             .min(self.queue.route_parallel());
         let state = Mutex::new(State {
             routes,
+            quotes: selected.routes.clone(),
+            feedback: adaptive.as_ref().map(|(opts, _, _)| Feedback::new(*opts)),
             failed: BTreeMap::new(),
             pending: pending.into(),
             active: 0,
@@ -99,19 +145,21 @@ impl Executor<'_> {
                     if s.error.is_some() || s.pending.is_empty() {
                         return Ok(());
                     }
-                    if let Some(item) = s.admit(selected, limits) {
+                    if let Some(item) = s.admit(limits) {
                         break item;
                     }
                     s = changed.wait(s).unwrap();
                 };
                 let mut route = s.routes[&target];
                 let failures = s.failed.remove(&target);
+                let quote = s.quotes[&target].clone();
+                let sample = s.feedback.as_mut().map(|f| f.begin(target));
                 drop(s);
-
-                let q = &selected.routes[&target];
+                let q = &quote;
                 configure(&mut route, q, phase, reserved)?;
                 let paid = route.policy.paid_metadata;
                 let mut credit = Credit {
+                    sample,
                     pool: &pool,
                     held: paid.checked_add(reserved).ok_or(Error::Limit)?,
                     limit: route.policy.network_budget,
@@ -165,6 +213,9 @@ impl Executor<'_> {
                 if let Err(e) = status {
                     s.error.get_or_insert(e);
                 }
+                if let Some(sample) = credit.sample {
+                    s.observe(self, plan, target, sample, &pool, limits)?;
+                }
                 changed.notify_all();
             }
         };
@@ -193,6 +244,10 @@ impl Executor<'_> {
             }
         });
         let s = state.into_inner().unwrap();
+        if let (Some((_, samples, updates)), Some(f)) = (adaptive, s.feedback) {
+            *samples = f.samples;
+            *updates = f.updates;
+        }
         *report = s.report;
         report.set.preview = Some(preview);
         s.error.map_or(Ok(()), Err)

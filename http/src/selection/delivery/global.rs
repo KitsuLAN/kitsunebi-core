@@ -241,3 +241,44 @@ pub struct ParallelReport {
     pub peak_buffer: u64,
     pub peak_temporary: u64,
 }
+
+/// Opt-in repricing of unstarted targets after successful delivery steps.
+#[derive(Clone, Copy, Debug)]
+pub struct Adaptive {
+    pub parallel: Parallel,
+    pub every_steps: usize,
+    pub max_updates: usize,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Measurement {
+    pub network_bytes: u64,
+    pub network_time: std::time::Duration,
+    pub opens: u64,
+    pub open_time: std::time::Duration,
+    pub local_bytes: u64,
+    pub local_time: std::time::Duration,
+    pub decoded_bytes: u64,
+    pub apply_time: std::time::Duration,
+    pub unsupported_batch: bool,
+}
+
+#[derive(Default, Debug)]
+pub struct AdaptiveReport {
+    pub parallel: ParallelReport,
+    /// One sample per completed step in completion order.
+    pub samples: Vec<Measurement>,
+    pub updates: Vec<Reprice>,
+}
+
+#[derive(Debug)]
+pub struct Reprice {
+    pub after_steps: usize,
+    pub targets: usize,
+    pub changed: usize,
+    /// Outstanding body reservations excluding paid metadata.
+    pub before: u64,
+    pub after: u64,
+    /// The original schedule remains in force when the bounded search fails.
+    pub skipped: bool,
+}

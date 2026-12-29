@@ -142,6 +142,7 @@ pub struct InstallPlan {
 }
 fn transfer(budget: u64) -> Transfer {
     Transfer {
+        decode_sample: None,
         budget,
         parts: None,
         proof: None,
@@ -653,7 +654,18 @@ impl InstallPlan {
         s: &Session,
         destination: Option<&Path>,
         token: Option<&str>,
+        progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<()> {
+        self.execute_timed(s, destination, token, progress, None)
+    }
+
+    pub(crate) fn execute_timed(
+        &self,
+        s: &Session,
+        destination: Option<&Path>,
+        token: Option<&str>,
         mut progress: impl FnMut(u64, u64) -> bool,
+        timing: Option<(&mut std::time::Duration, &mut u64)>,
     ) -> Result<()> {
         s.authorize(token)?;
         if !Arc::ptr_eq(&self.id, &s.identity) || destination.is_some() != self.full {
@@ -696,24 +708,31 @@ impl InstallPlan {
                             .map_err(|_| Error::Integrity)?;
                         temp.write_all(&data)?;
                     }
-                    let Some((old, path)) = source else {
-                        return s.publish_patch(
+                    let start = timing.as_ref().map(|_| std::time::Instant::now());
+                    if let Some((old, path)) = source {
+                        s.publish_patch(
+                            *old,
+                            *patch,
+                            fs::File::open(path)?,
+                            temp.path(),
+                            dest,
+                            progress,
+                        )?;
+                    } else {
+                        s.publish_patch(
                             (*blake3::hash(&[]).as_bytes(), 0),
                             *patch,
                             std::io::Cursor::new([]),
                             temp.path(),
                             dest,
                             progress,
-                        );
-                    };
-                    return s.publish_patch(
-                        *old,
-                        *patch,
-                        fs::File::open(path)?,
-                        temp.path(),
-                        dest,
-                        progress,
-                    );
+                        )?;
+                    }
+                    if let (Some((elapsed, bytes)), Some(start)) = (timing, start) {
+                        *bytes = s.size;
+                        *elapsed = start.elapsed();
+                    }
+                    return Ok(());
                 }
                 Alternative::Map(update, path, opts, approved) => {
                     let report = s.scan_update(
@@ -732,6 +751,7 @@ impl InstallPlan {
             }
         }
         let mut stream = transfer(self.transfer.budget);
+        stream.decode_sample = timing.as_ref().map(|_| Default::default());
         stream.parts = self.transfer.parts.clone();
         stream.proof = self.transfer.proof.clone();
         let mut staged = destination
@@ -777,6 +797,10 @@ impl InstallPlan {
             }
             file.persist(dest).map_err(|err| Error::Io(err.error))?;
             s.state.lock().unwrap().stats.published_bytes += s.size;
+        }
+        if let (Some((elapsed, bytes)), Some((time, n))) = (timing, stream.decode_sample) {
+            *elapsed = time;
+            *bytes = n;
         }
         Ok(())
     }

@@ -11,6 +11,7 @@ from pathlib import Path
 
 sample = json.loads(Path("tests/release.json").read_text())
 data = b"Kitsunebi v1\n"
+abc = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
 work = Path(sys.argv[1])
 
 
@@ -25,6 +26,8 @@ class Handler(BaseHTTPRequestHandler):
                 status, body = 401, b""
         elif self.path.startswith("/v1/public/releases/"):
             body = json.dumps({"pointers": [sample[self.server.token]]}).encode()
+        elif self.path.endswith(f"/{abc}/verified"):
+            body = struct.pack("<Q", 3) + b"abc"
         elif self.path.endswith("/verified"):
             body = struct.pack("<Q", len(data)) + data
         else:
@@ -49,7 +52,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server, HTTPServer(("127.0.0.1", 0
         subprocess.run([work / "cpp", f"http://127.0.0.1:{server.server_port}",
                         sample["issuer"], "private", digest, mirror], check=True, timeout=30,
                        env=dict(os.environ, KN_TEST_TICKET="fixture"))
-        for name, args in [("delivery-c", []), ("delivery-cpp", [work / "local.bin"])]:
+        for name, args in [("delivery-c", []), ("delivery-cpp", [work / "local.bin"]),
+                           ("global-cpp", [abc, work / "absent.bin"])]:
             if (work / name).exists():
                 subprocess.run([work / name, f"http://127.0.0.1:{server.server_port}",
                                 digest, *args], check=True, timeout=30)
