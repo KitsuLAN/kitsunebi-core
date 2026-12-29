@@ -519,12 +519,56 @@ public:
                             const std::vector<std::string>& allowed, kn_peer_report& report,
                             const Progress& progress = {}, const std::string& ns = {},
                             const std::string& grant = {}) const {
+            prefetch_peers_parallel(opts, ranges, allowed, 1, report, progress, ns, grant);
+        }
+
+        kn_udp_reply announce_udp(const std::string& tracker, const kn_peer_options& opts,
+                                  const kn_udp_announce& announce) const {
+            kn_udp_reply reply{};
+            detail::check(kn_announce_udp(handle_.get(), detail::text(tracker), &opts, &announce, &reply));
+            return reply;
+        }
+
+        void prefetch_adaptive(const kn_peer_options& opts, const std::vector<kn_extent>& ranges,
+                               const std::string& local, const std::vector<std::string>& allowed,
+                               uint64_t http_budget, kn_adaptive_report& report,
+                               const Progress& progress = {}, const std::string& ns = {},
+                               const std::string& grant = {}) const {
+            prefetch_adaptive_parallel(opts, ranges, local, allowed, http_budget, 1, report, progress, ns, grant);
+        }
+
+        kn_adaptive_stats_t adaptive_stats() const {
+            kn_adaptive_stats_t stats{};
+            detail::check(kn_adaptive_stats(handle_.get(), &stats));
+            return stats;
+        }
+
+        void prefetch_adaptive_parallel(const kn_peer_options& opts, const std::vector<kn_extent>& ranges,
+                               const std::string& local, const std::vector<std::string>& allowed,
+                               uint64_t http_budget, size_t parallelism, kn_adaptive_report& report,
+                               const Progress& progress = {}, const std::string& ns = {},
+                               const std::string& grant = {}) const {
             Callback cb{progress, {}};
             std::vector<const char*> peers;
             for (const auto& address : allowed) peers.push_back(detail::text(address));
-            auto status = kn_prefetch_peers(handle_.get(), &opts, ranges.data(), ranges.size(),
+            auto status = kn_prefetch_adaptive_parallel(handle_.get(), &opts, local.empty()?nullptr:detail::text(local),
+                http_budget, ranges.data(), ranges.size(), peers.data(), peers.size(),
+                ns.empty()?nullptr:detail::text(ns), grant.empty()?nullptr:detail::text(grant),
+                parallelism, progress?Callback::invoke:nullptr, &cb, &report);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(status);
+        }
+
+        void prefetch_peers_parallel(const kn_peer_options& opts, const std::vector<kn_extent>& ranges,
+                            const std::vector<std::string>& allowed, size_t parallelism, kn_peer_report& report,
+                            const Progress& progress = {}, const std::string& ns = {},
+                            const std::string& grant = {}) const {
+            Callback cb{progress, {}};
+            std::vector<const char*> peers;
+            for (const auto& address : allowed) peers.push_back(detail::text(address));
+            auto status = kn_prefetch_peers_parallel(handle_.get(), &opts, ranges.data(), ranges.size(),
                 peers.data(), peers.size(), ns.empty()?nullptr:detail::text(ns),
-                grant.empty()?nullptr:detail::text(grant), progress?Callback::invoke:nullptr, &cb, &report);
+                grant.empty()?nullptr:detail::text(grant), parallelism, progress?Callback::invoke:nullptr, &cb, &report);
             if (cb.failure) std::rethrow_exception(cb.failure);
             detail::check(status);
         }

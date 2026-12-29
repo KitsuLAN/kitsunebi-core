@@ -15,7 +15,10 @@ pub use bootstrap::{
     planner::{InstallCoverage, InstallEstimate, InstallOptions, InstallPlan},
 };
 #[cfg(feature = "bittorrent")]
-pub use torrent::{PeerOptions, PeerReport, Peers};
+pub use torrent::{
+    AdaptiveReport, AdaptiveSources, AdaptiveStats, PeerOptions, PeerReport, Peers, RouteStats,
+    UdpAnnounce, UdpReply,
+};
 mod pairs;
 mod sparse;
 use super::{
@@ -77,6 +80,8 @@ pub struct Session {
     disk: Option<Disk>,
     outboard: Mutex<Option<Arc<tree::Outboard>>>,
     pairs: Mutex<Arc<pairs::Pairs>>,
+    #[cfg(feature = "bittorrent")]
+    history: Mutex<torrent::History>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -88,6 +93,10 @@ struct State {
     meta_requests: u64,
     meta_sent: u64,
     busy: bool,
+    #[cfg(feature = "bittorrent")]
+    in_flight: std::collections::BTreeSet<u64>,
+    #[cfg(feature = "bittorrent")]
+    joined: u64,
     paused: bool,
     // Held only by a startup batch while it owns the background lane.
     reserved: Option<Arc<std::collections::HashSet<u64>>>,
@@ -233,6 +242,8 @@ impl Session {
             disk,
             outboard: Mutex::new(None),
             pairs: Default::default(),
+            #[cfg(feature = "bittorrent")]
+            history: Default::default(),
             state: Mutex::new(State {
                 seen: vec![0; groups.div_ceil(64) as usize],
                 ..State::default()
@@ -462,6 +473,8 @@ impl Session {
         let mut file = None;
         while at < r.end || force {
             let mut s = self.state.lock().unwrap();
+            #[cfg(feature = "bittorrent")]
+            let mut joined = false;
             let bytes = loop {
                 let allowed = urgent || (!s.paused && s.stats.active_reads == 0);
                 if allowed && !force {
@@ -473,9 +486,26 @@ impl Session {
                         break data;
                     }
                 }
+                #[cfg(feature = "bittorrent")]
+                let allowed = if s.in_flight.contains(&at) {
+                    if urgent && !joined {
+                        s.joined += 1;
+                        joined = true;
+                    }
+                    false
+                } else {
+                    allowed
+                };
                 if allowed && !s.busy {
                     s.busy = true;
                     let limit = r.end.min(at + s.sizing.limit());
+                    // Never let a coalesced HTTP range overlap an adaptive worker.
+                    #[cfg(feature = "bittorrent")]
+                    let limit = s
+                        .in_flight
+                        .range(at..)
+                        .next()
+                        .map_or(limit, |next| limit.min(*next));
                     drop(s);
                     let result = self.fill(at, limit, token, force, &mut file, sample);
                     s = self.state.lock().unwrap();

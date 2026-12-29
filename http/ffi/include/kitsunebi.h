@@ -158,6 +158,41 @@ typedef struct {
    Report includes partial transfers even on error. */
 kn_result kn_prefetch_peers(const kn_session *, const kn_peer_options *, const kn_extent *, size_t,
     const char *const *, size_t, const char *, const char *, kn_progress, void *, kn_peer_report *);
+kn_result kn_prefetch_peers_parallel(const kn_session *, const kn_peer_options *, const kn_extent *, size_t,
+    const char *const *, size_t, const char *, const char *, size_t, kn_progress, void *, kn_peer_report *);
+typedef struct { uint64_t attempts, failures, verified_bytes, elapsed_us; } kn_route_stats;
+typedef struct {
+    kn_peer_report peer;
+    kn_route_stats local, tcp, http;
+    uint64_t http_reserved, http_body_bytes, switches, proof_fallbacks;
+} kn_adaptive_report;
+/* Public HTTP session. Optional local path. Zero addresses disables peers.
+   HTTP budget counts requested content, excluding metadata and proofs. */
+kn_result kn_prefetch_adaptive(const kn_session *, const kn_peer_options *, const char *, uint64_t,
+    const kn_extent *, size_t, const char *const *, size_t, const char *, const char *,
+    kn_progress, void *, kn_adaptive_report *);
+/* 1..8 concurrent routes. Existing prefetch_adaptive uses one. */
+kn_result kn_prefetch_adaptive_parallel(const kn_session *, const kn_peer_options *, const char *, uint64_t,
+    const kn_extent *, size_t, const char *const *, size_t, const char *, const char *,
+    size_t, kn_progress, void *, kn_adaptive_report *);
+typedef struct {
+    kn_route_stats local, tcp, http;
+    uint64_t reused_estimates, peak_in_flight, joined_reads;
+} kn_adaptive_stats_t;
+kn_result kn_adaptive_stats(const kn_session *, kn_adaptive_stats_t *);
+/* Explicit public BEP 15 announce. Publishes a real listening port.
+   Event 0 periodic, 1 completed, 2 started, 3 stopped. Filter peers before use. */
+typedef struct {
+    uint64_t downloaded, left, uploaded;
+    uint32_t key, event;
+    uint16_t port;
+} kn_udp_announce;
+typedef struct {
+    uint32_t interval, leechers, seeders, count;
+    char peers[32][64];
+} kn_udp_reply;
+kn_result kn_announce_udp(const kn_session *, const char *, const kn_peer_options *,
+                          const kn_udp_announce *, kn_udp_reply *);
 #endif
 
 typedef struct kn_queue kn_queue;

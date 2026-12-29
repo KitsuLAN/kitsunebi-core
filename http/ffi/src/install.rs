@@ -355,36 +355,217 @@ unsafe extern "C" fn kn_prefetch_peers(
     ctx: *mut c_void,
     out: Out<'_, kitsunebi_http::PeerReport>,
 ) -> Status {
-    use kitsunebi_http::{PeerReport, Peers};
+    unsafe {
+        kn_prefetch_peers_parallel(
+            session, options, ranges, count, addresses, n, ns, grant, 1, cb, ctx, out,
+        )
+    }
+}
+
+#[cfg(feature = "bittorrent")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_prefetch_peers_parallel(
+    session: Option<&Session>,
+    options: Option<&kitsunebi_http::PeerOptions>,
+    ranges: *const Extent,
+    count: usize,
+    addresses: *const *const c_char,
+    n: usize,
+    ns: *const c_char,
+    grant: *const c_char,
+    parallelism: usize,
+    cb: Option<Progress>,
+    ctx: *mut c_void,
+    out: Out<'_, kitsunebi_http::PeerReport>,
+) -> Status {
+    use kitsunebi_http::PeerReport;
     run(|| {
         let report = out.ok_or(Error::Invalid)?.write(PeerReport::default());
         if !(1..=64).contains(&count) || !(1..=8).contains(&n) {
             return Err(Error::Invalid);
         }
-        let list = unsafe { array(addresses, n)? }
-            .iter()
-            .map(|&p| {
-                unsafe { string(p)? }
-                    .parse::<std::net::SocketAddr>()
-                    .map_err(|_| Error::Invalid)
+        unsafe {
+            with_peers(addresses, n, ns, grant, |peers| {
+                session.ok_or(Error::Invalid)?.prefetch_peers_parallel(
+                    *options.ok_or(Error::Invalid)?,
+                    peers,
+                    array(ranges, count)?,
+                    parallelism,
+                    report,
+                    |a, b| cb.is_none_or(|f| f(ctx, a, b) != 0),
+                )
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut approve = |addr| list.contains(&addr);
-        let peers = match (ns.is_null(), grant.is_null()) {
-            (true, true) => Peers::Known(&list),
-            (false, false) => Peers::Tracker {
-                namespace: unsafe { string(ns)? },
-                pass: unsafe { string(grant)? },
-                approve: &mut approve,
-            },
-            _ => return Err(Error::Invalid),
-        };
-        session.ok_or(Error::Invalid)?.prefetch_peers(
-            *options.ok_or(Error::Invalid)?,
-            peers,
-            unsafe { array(ranges, count)? },
-            report,
-            |a, b| cb.is_none_or(|f| f(ctx, a, b) != 0),
+        }
+    })
+}
+
+#[cfg(feature = "bittorrent")]
+unsafe fn with_peers(
+    addresses: *const *const c_char,
+    n: usize,
+    ns: *const c_char,
+    grant: *const c_char,
+    call: impl FnOnce(kitsunebi_http::Peers<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    use kitsunebi_http::Peers;
+    let list = unsafe { array(addresses, n)? }
+        .iter()
+        .map(|&p| {
+            unsafe { string(p)? }
+                .parse::<std::net::SocketAddr>()
+                .map_err(|_| Error::Invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut approve = |addr| list.contains(&addr);
+    let peers = match (ns.is_null(), grant.is_null()) {
+        (true, true) => Peers::Known(&list),
+        (false, false) => Peers::Tracker {
+            namespace: unsafe { string(ns)? },
+            pass: unsafe { string(grant)? },
+            approve: &mut approve,
+        },
+        _ => return Err(Error::Invalid),
+    };
+    call(peers)
+}
+
+#[cfg(feature = "bittorrent")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_prefetch_adaptive(
+    session: Option<&Session>,
+    options: Option<&kitsunebi_http::PeerOptions>,
+    local: *const c_char,
+    http_budget: u64,
+    ranges: *const Extent,
+    count: usize,
+    addresses: *const *const c_char,
+    n: usize,
+    ns: *const c_char,
+    grant: *const c_char,
+    cb: Option<Progress>,
+    ctx: *mut c_void,
+    out: Out<'_, kitsunebi_http::AdaptiveReport>,
+) -> Status {
+    unsafe {
+        kn_prefetch_adaptive_parallel(
+            session,
+            options,
+            local,
+            http_budget,
+            ranges,
+            count,
+            addresses,
+            n,
+            ns,
+            grant,
+            1,
+            cb,
+            ctx,
+            out,
         )
+    }
+}
+
+#[cfg(feature = "bittorrent")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_adaptive_stats(
+    session: Option<&Session>,
+    out: Out<'_, kitsunebi_http::AdaptiveStats>,
+) -> Status {
+    output(out, || Ok(session.ok_or(Error::Invalid)?.adaptive_stats()))
+}
+
+#[cfg(feature = "bittorrent")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_prefetch_adaptive_parallel(
+    session: Option<&Session>,
+    options: Option<&kitsunebi_http::PeerOptions>,
+    local: *const c_char,
+    http_budget: u64,
+    ranges: *const Extent,
+    count: usize,
+    addresses: *const *const c_char,
+    n: usize,
+    ns: *const c_char,
+    grant: *const c_char,
+    parallelism: usize,
+    cb: Option<Progress>,
+    ctx: *mut c_void,
+    out: Out<'_, kitsunebi_http::AdaptiveReport>,
+) -> Status {
+    use kitsunebi_http::{AdaptiveReport, AdaptiveSources};
+    run(|| {
+        let report = out.ok_or(Error::Invalid)?.write(AdaptiveReport::default());
+        if !(1..=64).contains(&count) || n > 8 {
+            return Err(Error::Invalid);
+        }
+        let s = session.ok_or(Error::Invalid)?;
+        let options = *options.ok_or(Error::Invalid)?;
+        let local = unsafe { passport(local)? }.map(Path::new);
+        let ranges = unsafe { array(ranges, count)? };
+        let mut call = |peers: Option<kitsunebi_http::Peers<'_>>| {
+            s.prefetch_adaptive_parallel(
+                AdaptiveSources {
+                    options,
+                    local,
+                    http_budget,
+                    peers,
+                },
+                ranges,
+                parallelism,
+                report,
+                |a, b| cb.is_none_or(|f| f(ctx, a, b) != 0),
+            )
+        };
+        if n == 0 {
+            if !ns.is_null() || !grant.is_null() {
+                return Err(Error::Invalid);
+            }
+            call(None)
+        } else {
+            unsafe { with_peers(addresses, n, ns, grant, |peers| call(Some(peers))) }
+        }
+    })
+}
+
+#[cfg(feature = "bittorrent")]
+#[repr(C)]
+struct TrackerReply {
+    interval: u32,
+    leechers: u32,
+    seeders: u32,
+    count: u32,
+    peers: [[u8; 64]; 32],
+}
+
+#[cfg(feature = "bittorrent")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_announce_udp(
+    session: Option<&Session>,
+    tracker: *const c_char,
+    opts: Option<&kitsunebi_http::PeerOptions>,
+    announce: Option<&kitsunebi_http::UdpAnnounce>,
+    out: Out<'_, TrackerReply>,
+) -> Status {
+    output(out, || {
+        let r = session.ok_or(Error::Invalid)?.announce_udp(
+            unsafe { string(tracker)? }
+                .parse()
+                .map_err(|_| Error::Invalid)?,
+            *opts.ok_or(Error::Invalid)?,
+            *announce.ok_or(Error::Invalid)?,
+        )?;
+        let mut reply = TrackerReply {
+            interval: r.interval,
+            leechers: r.leechers,
+            seeders: r.seeders,
+            count: r.peers.len() as u32,
+            peers: [[0; 64]; 32],
+        };
+        for (buf, addr) in reply.peers.iter_mut().zip(r.peers) {
+            let text = addr.to_string();
+            buf[..text.len()].copy_from_slice(text.as_bytes());
+        }
+        Ok(reply)
     })
 }

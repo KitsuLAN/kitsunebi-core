@@ -28,7 +28,10 @@ pub use download::{
     ShiftReport, StartupProfile, StartupRange,
 };
 #[cfg(feature = "bittorrent")]
-pub use download::{PeerOptions, PeerReport, Peers};
+pub use download::{
+    AdaptiveReport, AdaptiveSources, AdaptiveStats, PeerOptions, PeerReport, Peers, RouteStats,
+    UdpAnnounce, UdpReply,
+};
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 
 use kitsunebi_delta::Result;

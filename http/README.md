@@ -1,5 +1,7 @@
 # kitsunebi-http
 
+[Адаптивный выбор между локальным файлом, TCP и HTTP](ADAPTIVE_SOURCES.md).
+
 [Фоновый импорт из BitTorrent по TCP](BITTORRENT.md).
 
 [Экспериментальный WSS для публичных диапазонов](WSS.md).

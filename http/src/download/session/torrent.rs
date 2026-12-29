@@ -9,7 +9,12 @@ use std::{
     time::Duration,
 };
 
+mod adaptive;
+pub(super) use adaptive::History;
+pub use adaptive::{AdaptiveReport, AdaptiveSources, AdaptiveStats, RouteStats};
+mod udp;
 mod wire;
+pub use udp::{UdpAnnounce, UdpReply};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -39,6 +44,17 @@ pub struct PeerReport {
     pub failures: u64,
     pub handshake_us: u64,
     pub first_verified_us: u64,
+}
+
+impl PeerReport {
+    fn merge_wire(&mut self, w: &PeerReport) {
+        self.connections += w.connections;
+        self.requests += w.requests;
+        self.handshake_us += w.handshake_us;
+        self.payload_bytes += w.payload_bytes;
+        self.received_bytes += w.received_bytes;
+        self.sent_bytes += w.sent_bytes;
+    }
 }
 
 pub enum Peers<'a> {
@@ -72,7 +88,97 @@ struct Peer {
     link: Option<wire::Link>,
 }
 
+struct Download {
+    peer: Peer,
+    group: Extent,
+    wire: PeerReport,
+    block: std::io::Result<Vec<u8>>,
+}
+
+impl Peer {
+    fn request(mut self, group: Extent, o: PeerOptions, size: u64) -> Download {
+        let until = Instant::now() + Duration::from_millis(o.timeout_ms as u64);
+        let mut wire = PeerReport::default();
+        let block = (|| {
+            if self.link.is_none() {
+                self.link = Some(wire::Link::connect(self.addr, &o, size, until, &mut wire)?);
+            }
+            self.link
+                .as_mut()
+                .unwrap()
+                .block(group.offset, size, &o, until, &mut wire)
+        })();
+        Download {
+            peer: self,
+            group,
+            wire,
+            block,
+        }
+    }
+}
+
+// One outstanding request per peer. Join the entire wave before reserving
+// more payload, even when a peer is slow or sends a partial block.
+fn wave(mut jobs: Vec<(Peer, Extent)>, o: PeerOptions, size: u64) -> Result<Vec<Download>> {
+    if jobs.len() == 1 {
+        let (p, g) = jobs.pop().unwrap();
+        return Ok(vec![p.request(g, o, size)]);
+    }
+    std::thread::scope(|scope| {
+        let mut tasks = Vec::new();
+        for (p, g) in jobs {
+            tasks.push(
+                std::thread::Builder::new().spawn_scoped(scope, move || p.request(g, o, size))?,
+            );
+        }
+        tasks
+            .into_iter()
+            .map(|t| t.join().map_err(|_| Error::Transport))
+            .collect()
+    })
+}
+
 impl Session {
+    fn validate_peers(&self, o: PeerOptions) -> Result<()> {
+        if self.private
+            || self.http()?.agent.config().proxy().is_some()
+            || !(1..=30000).contains(&o.timeout_ms)
+            || !o.piece_length.is_power_of_two()
+            || !(G..=4 * BLOCK).contains(&(o.piece_length as u64))
+            || self.size.div_ceil(o.piece_length as u64) > 8 * 1024 * 1024
+            || o.peer_id == [0; 20]
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    fn peer_groups(&self, ranges: &[Extent], report: &mut PeerReport) -> Result<BTreeSet<u64>> {
+        if !(1..=64).contains(&ranges.len()) {
+            return Err(Error::Invalid);
+        }
+        let mut groups = BTreeSet::new();
+        for r in ranges {
+            let end = r.offset.checked_add(r.len).ok_or(Error::Invalid)?;
+            if r.len == 0 || end > self.size {
+                return Err(Error::Invalid);
+            }
+            for at in (r.offset / G * G..end).step_by(G as usize) {
+                if groups.insert(at) {
+                    report.selected_bytes += G.min(self.size - at);
+                    if groups.len() > 256 {
+                        return Err(Error::Limit);
+                    }
+                }
+            }
+        }
+        Ok(groups)
+    }
+    fn peer_record(&self, proof: &Proof, at: u64, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+        match proof {
+            Proof::Full(tree) => Ok(tree.verified_record(at, bytes)),
+            Proof::Pairs(pairs) => self.pair_record(pairs, at, bytes),
+        }
+    }
     fn candidates(
         &self,
         o: &PeerOptions,
@@ -165,36 +271,28 @@ impl Session {
         src: Peers<'_>,
         ranges: &[Extent],
         report: &mut PeerReport,
+        progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<()> {
+        self.prefetch_peers_parallel(o, src, ranges, 1, report, progress)
+    }
+
+    /// Up to eight distinct peers. Progress and cache writes stay on the caller thread.
+    pub fn prefetch_peers_parallel(
+        &self,
+        o: PeerOptions,
+        src: Peers<'_>,
+        ranges: &[Extent],
+        parallelism: usize,
+        report: &mut PeerReport,
         mut progress: impl FnMut(u64, u64) -> bool,
     ) -> Result<()> {
         *report = PeerReport::default();
         let start = Instant::now();
-        if self.private
-            || self.http()?.agent.config().proxy().is_some()
-            || !(1..=64).contains(&ranges.len())
-            || !(1..=30000).contains(&o.timeout_ms)
-            || !o.piece_length.is_power_of_two()
-            || !(G..=4 * BLOCK).contains(&(o.piece_length as u64))
-            || self.size.div_ceil(o.piece_length as u64) > 8 * 1024 * 1024
-            || o.peer_id == [0; 20]
-        {
+        if !(1..=8).contains(&parallelism) {
             return Err(Error::Invalid);
         }
-        let mut groups = BTreeSet::new();
-        for r in ranges {
-            let end = r.offset.checked_add(r.len).ok_or(Error::Invalid)?;
-            if r.len == 0 || end > self.size {
-                return Err(Error::Invalid);
-            }
-            for at in (r.offset / G * G..end).step_by(G as usize) {
-                if groups.insert(at) {
-                    report.selected_bytes += G.min(self.size - at);
-                    if groups.len() > 256 {
-                        return Err(Error::Limit);
-                    }
-                }
-            }
-        }
+        self.validate_peers(o)?;
+        let groups = self.peer_groups(ranges, report)?;
         let total = report.selected_bytes;
         self.peer_ready(0, total, &mut progress)?;
         let mut peers = self.candidates(&o, src, report)?;
@@ -230,46 +328,57 @@ impl Session {
         report.metadata_requests += cost.requests;
         let proof = proof?;
         let mut done = report.cached_bytes;
-        for group in missing {
-            let at = group.offset;
-            let rejected = report.rejected_bytes;
-            loop {
-                self.peer_ready(done, total, &mut progress)?;
-                if self.cached(at, &mut file)? {
+        let mut pending = VecDeque::from(missing);
+        let mut corrupt = BTreeSet::new();
+        while !pending.is_empty() {
+            self.peer_ready(done, total, &mut progress)?;
+            let mut jobs = Vec::new();
+            let mut available = o.payload_budget - report.payload_bytes;
+            while jobs.len() < parallelism {
+                let Some(group) = pending.pop_front() else {
+                    break;
+                };
+                if self.cached(group.offset, &mut file)? {
                     report.cached_bytes += group.len;
+                    done += group.len;
+                    continue;
+                }
+                if peers.is_empty() || group.len > available {
+                    pending.push_front(group);
                     break;
                 }
-                let Some(mut peer) = peers.pop_front() else {
-                    return Err(if report.rejected_bytes > rejected {
-                        Error::Integrity
-                    } else {
-                        Error::Transport
-                    });
-                };
-                if report.payload_bytes + group.len > o.payload_budget {
-                    return Err(Error::Limit);
-                }
-                let until = Instant::now() + Duration::from_millis(o.timeout_ms as u64);
-                let block = (|| -> std::io::Result<Vec<u8>> {
-                    if peer.link.is_none() {
-                        peer.link = Some(wire::Link::connect(
-                            peer.addr, &o, self.size, until, report,
-                        )?);
-                    }
-                    peer.link
-                        .as_mut()
-                        .unwrap()
-                        .block(at, self.size, &o, until, report)
-                })();
+                available -= group.len;
+                jobs.push((peers.pop_front().unwrap(), group));
+            }
+            if jobs.is_empty() {
+                let Some(first) = pending.front() else { break };
+                return Err(if !peers.is_empty() {
+                    Error::Limit
+                } else if corrupt.contains(&first.offset) {
+                    Error::Integrity
+                } else {
+                    Error::Transport
+                });
+            }
+            let replies = wave(jobs, o, self.size)?;
+            for d in &replies {
+                let w = &d.wire;
+                report.merge_wire(w);
+            }
+            for Download {
+                peer, group, block, ..
+            } in replies
+            {
+                let at = group.offset;
                 let Ok(bytes) = block else {
                     report.failures += 1;
+                    pending.push_front(group);
                     continue;
                 };
-                let record = match &proof {
-                    Proof::Full(tree) => tree.verified_record(at, &bytes),
-                    Proof::Pairs(pairs) => self.pair_record(pairs, at, &bytes)?,
-                };
+                let record = self.peer_record(&proof, at, &bytes)?;
                 let Some(record) = record else {
+                    corrupt.insert(at);
+                    pending.push_front(group);
                     report.rejected_bytes += group.len;
                     report.failures += 1;
                     continue;
@@ -284,9 +393,8 @@ impl Session {
                 }
                 report.accepted_bytes += group.len;
                 peers.push_back(peer);
-                break;
+                done += group.len;
             }
-            done += group.len;
         }
         if !progress(done, total) {
             return Err(Error::Cancelled);

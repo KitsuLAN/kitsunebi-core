@@ -341,13 +341,16 @@ impl Blob<'_> {
 }
 mod session;
 pub use session::scan;
+#[cfg(feature = "bittorrent")]
+pub use session::{
+    AdaptiveReport, AdaptiveSources, AdaptiveStats, PeerOptions, PeerReport, Peers, RouteStats,
+    UdpAnnounce, UdpReply,
+};
 pub use session::{
     BootstrapReport, ImportReport, IndexOptions, IndexReport, InstallCoverage, InstallEstimate,
     InstallOptions, InstallPlan, LocalIndex, LocalSource, RangeStats, ReadaheadStats, ReuseReport,
     Seed, Session, SessionStats, ShiftOptions, ShiftReport, StartupProfile, StartupRange,
 };
-#[cfg(feature = "bittorrent")]
-pub use session::{PeerOptions, PeerReport, Peers};
 
 mod catalog;
 pub use catalog::{Artifact, Catalog};

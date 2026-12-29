@@ -229,6 +229,27 @@ impl Session {
         Ok(Some(record))
     }
 
+    pub(super) fn store_verified(
+        &self,
+        state: &mut State,
+        file: &mut Option<fs::File>,
+        at: u64,
+        bytes: &[u8],
+        record: &[u8],
+    ) -> Result<()> {
+        if let Some(disk) = &self.disk {
+            if file.is_none() {
+                *file = Some(disk.open()?);
+            }
+            if let Some(f) = file.as_mut() {
+                disk.seek(f, at)?;
+                f.write_all(record)?;
+            }
+        }
+        state.remember(at, bytes.into());
+        Ok(())
+    }
+
     pub(super) fn import_records(
         &self,
         mut at: u64,
@@ -251,16 +272,7 @@ impl Session {
             while state.busy || state.stats.active_reads != 0 || (background && state.paused) {
                 state = self.changed.wait(state).unwrap();
             }
-            if let Some(disk) = &self.disk {
-                if file.is_none() {
-                    file = Some(disk.open()?);
-                }
-                if let Some(f) = file.as_mut() {
-                    disk.seek(f, at)?;
-                    f.write_all(&record)?;
-                }
-            }
-            state.remember(at, bytes.into());
+            self.store_verified(&mut state, &mut file, at, bytes, &record)?;
             drop(state);
             self.changed.notify_all();
             report.accepted_bytes += n;
