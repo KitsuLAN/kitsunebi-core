@@ -256,8 +256,8 @@ python3 ffi/tests/peer.py target/debug/peer-test
 ### Разреженный старт и цепочки обновлений
 
 Для ограниченного набора групп используйте
-[DeliveryJournal::Packed](../JOURNAL.md#knj3-для-разреженного-старта).
-Для [возобновления цепочки через KNJ2](../INSTALL_PLAN.md#этап-52-возобновление-цепочки-и-план-набора)
+[DeliveryJournal::Packed](../JOURNAL.md#knj1-packed-для-разреженного-старта).
+Для [возобновления цепочки через KNJ1 Compact](../INSTALL_PLAN.md#этап-52-возобновление-цепочки-и-план-набора)
 передайте публичную сессию в DeliveryJournal::plan_chain. Результат с
 непустым chain_steps можно включить в набор через DeliveryPlan::install.
 Примеры приведены в [journal.cpp](examples/journal.cpp) и [delta.cpp](tests/delta.cpp).

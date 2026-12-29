@@ -107,6 +107,7 @@ impl Executor<'_> {
         if rechecked != *resumed {
             return Err(Error::Stale);
         }
+        journal.prepare_stage(resumed)?;
         let mut staging = Executor::new(
             self.queue,
             self.revision,

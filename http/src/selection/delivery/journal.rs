@@ -63,6 +63,18 @@ fn regular(path: &Path) -> Result<()> {
     Ok(())
 }
 
+// Keep the published compact layout readable. Packed, tags and classic
+// files have disjoint names even when they share the KNJ1 suffix.
+fn tags_path(path: &Path) -> Result<PathBuf> {
+    let old = path.with_extension("knj2");
+    regular(&old)?;
+    Ok(if old.try_exists()? {
+        old
+    } else {
+        path.with_extension("tags.knj1")
+    })
+}
+
 impl Records {
     fn open(path: &Path, compact: bool, write: bool) -> Result<Option<Self>> {
         let open = |p: &Path| -> Result<Option<File>> {
@@ -83,7 +95,7 @@ impl Records {
             return Ok(None);
         };
         let tags = if compact {
-            let Some(tags) = open(&path.with_extension("knj2"))? else {
+            let Some(tags) = open(&tags_path(path)?)? else {
                 return Ok(None);
             };
             Some(tags)
@@ -157,7 +169,7 @@ impl Journal {
             pack: None,
         })
     }
-    /// One dense file per installation, independent of target offsets.
+    /// Dense size classes per installation, independent of target offsets.
     /// Capacity is measured in groups across all targets.
     pub fn open_packed(
         directory: &Path,
@@ -261,6 +273,95 @@ impl Journal {
         }
         Ok(())
     }
+    pub(super) fn prepare_stage(&self, plan: &Plan) -> Result<()> {
+        if let Some(pack) = &self.pack {
+            pack.prepare(self, plan)?;
+        }
+        Ok(())
+    }
+
+    /// Move only requested verified groups to compact staging. Sync each
+    /// batch before reclaiming packed storage. Safe to repeat on restart.
+    pub fn promote(
+        &self,
+        packed: &Journal,
+        queue: &InstallQueue,
+        request: &Plan,
+        cancel: Option<&Cancellation>,
+    ) -> Result<Plan> {
+        self.promote_checked(packed, queue, request, || check(cancel))
+    }
+    fn promote_checked(
+        &self,
+        packed: &Journal,
+        queue: &InstallQueue,
+        request: &Plan,
+        mut active: impl FnMut() -> Result<()>,
+    ) -> Result<Plan> {
+        let pack = packed.pack.as_ref().ok_or(Error::Invalid)?;
+        if !self.compact || self.key != packed.key {
+            return Err(Error::Invalid);
+        }
+        let rev = request.revision();
+        self.revision(rev)?;
+        packed.revision(rev)?;
+        let _dest = self.acquire()?;
+        let _source = packed.acquire()?;
+        active()?;
+        let _writer = queue.writer(rev.generation)?;
+        let mut runs = request.runs().to_vec();
+        // Allocate distant groups first so APFS can preserve sparse gaps.
+        runs.sort_unstable_by_key(|r| (r.target, std::cmp::Reverse(r.offset)));
+        let mut buf = vec![0; G as usize];
+        for group in runs.chunk_by(|a, b| a.target == b.target) {
+            let t = group[0].target;
+            let (path, key) = self.object(t)?;
+            let mut output = None;
+            let mut batch = Vec::with_capacity(64);
+            for r in group {
+                for i in (0..r.len.div_ceil(G)).rev() {
+                    active()?;
+                    let at = r.offset + i * G;
+                    let len = G.min(t.size - at);
+                    let data = &mut buf[..len as usize];
+                    if !pack.read(&key, at, data)? {
+                        continue;
+                    }
+                    if output.is_none() {
+                        output = Records::open(&path, true, true)?;
+                    }
+                    let out = output.as_mut().ok_or(Error::Integrity)?;
+                    out.write(&key, at, data)?;
+                    batch.push((at, len));
+                    if batch.len() == 64 {
+                        self.flush_promotion(out, pack, &key, &batch, &mut active)?;
+                        batch.clear();
+                    }
+                }
+            }
+            if let Some(out) = output.filter(|_| !batch.is_empty()) {
+                self.flush_promotion(&out, pack, &key, &batch, &mut active)?;
+            }
+        }
+        self.scan(request, active)
+    }
+
+    fn flush_promotion(
+        &self,
+        out: &Records,
+        pack: &packed::Pack,
+        key: &[u8; 32],
+        batch: &[(u64, u64)],
+        active: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        out.data.sync_all()?;
+        out.tags.as_ref().ok_or(Error::Invalid)?.sync_all()?;
+        #[cfg(unix)]
+        File::open(&self.directory)?.sync_all()?;
+        active()?;
+        pack.release(key, batch)
+    }
+
     /// Rebuild coverage exclusively from authenticated records. No network or
     /// application paths. The returned plan retains the current consumer list.
     pub fn resume(&self, request: &Plan, cancel: Option<&Cancellation>) -> Result<Plan> {
@@ -275,7 +376,12 @@ impl Journal {
         let revision = request.revision();
         self.revision(revision)?;
         active()?;
-        let mut free = self.pack.as_ref().map_or(0, packed::Pack::available);
+        if let Some(pack) = &self.pack {
+            let mut free = pack.capacity;
+            for r in request.runs() {
+                free = free.checked_sub(r.len.div_ceil(G)).ok_or(Error::Limit)?;
+            }
+        }
         let mut runs = request.runs().to_vec();
         runs.sort_unstable_by_key(|r| (r.target, r.offset));
         let mut verified: Vec<Verified> = Vec::new();
@@ -303,12 +409,7 @@ impl Journal {
                     let len = G.min(target.size - at);
                     let data = &mut buf[..len as usize];
                     let valid = if let Some(pack) = &self.pack {
-                        if !pack.contains(&key, at) {
-                            free = free.checked_sub(1).ok_or(Error::Limit)?;
-                            false
-                        } else {
-                            pack.read(&key, at, data)?
-                        }
+                        pack.read(&key, at, data)?
                     } else {
                         let end = if self.compact {
                             at + len
@@ -352,7 +453,10 @@ impl Journal {
         };
         for run in restored.runs().iter().filter(|r| !r.verified) {
             if self.pack.is_some() {
-                add(&mut bytes, run.len.div_ceil(G) * packed::STRIDE)?;
+                add(&mut bytes, (run.len / G) * packed::stride(G))?;
+                if run.len % G != 0 {
+                    add(&mut bytes, packed::stride(run.len % G))?;
+                }
                 continue;
             }
             position(run.offset + run.len - 1)?;
@@ -468,7 +572,9 @@ impl Journal {
             check(cancel)?;
             fs::rename(&path, dest)?;
             // Commit point passed. Orphan tags alone cannot establish coverage.
-            let _ = fs::remove_file(path.with_extension("knj2"));
+            if let Ok(tags) = tags_path(&path) {
+                let _ = fs::remove_file(tags);
+            }
         }
         Ok(())
     }
@@ -542,7 +648,7 @@ mod tests {
         j.migrate(&queue, rev, t, None)?;
         assert!(!legacy.exists());
         let part = j.object(t)?.0;
-        let tags = part.with_extension("knj2");
+        let tags = tags_path(&part)?;
         assert_eq!(part.metadata()?.len(), t.size);
         assert_eq!(tags.metadata()?.len(), 129 * TAG);
         assert_eq!(j.resume(&wanted, None)?.estimate().pending, 0);

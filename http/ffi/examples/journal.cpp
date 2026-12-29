@@ -32,6 +32,16 @@ int main(int argc, char** argv) {
     // Test key only. Applications load a persistent random secret from secure storage.
     kn_hash secret{};
     secret.bytes[0] = 42;
+    if (argc == 7 && std::string(argv[6]) == "promote") {
+        DeliveryJournal startup(DeliveryJournal::Packed{2}, argv[4], a.revision.installation, secret);
+        DeliveryJournal install(DeliveryJournal::Compact{}, argv[4], a.revision.installation, secret);
+        auto remaining = install.promote(startup, queue, desired);
+        if (remaining.estimate().pending || startup.resume(desired).estimate().pending != 16)
+            return 6;
+        install.publish(queue, a.revision, a.target, argv[5]);
+        std::cout << "promoted" << std::endl;
+        return 0;
+    }
     const bool packed = argc == 7 && std::string(argv[6]) == "packed";
     auto journal = packed
         ? DeliveryJournal(DeliveryJournal::Packed{2}, argv[4], a.revision.installation, secret)
@@ -46,7 +56,7 @@ int main(int argc, char** argv) {
     auto disk = DeliveryJournal::bytes(work);
     kn_delivery_set_options opts{32, 16384, 0, 100, 1, 1, 1, KN_GOAL_COMPLETE, KN_SET_ADAPTIVE};
     auto preview = work.preview_set(queue, bindings, opts);
-    if (!preview.summary().feasible || disk > (packed ? 32896u : 80u)) return 3;
+    if (!preview.summary().feasible || disk > (packed ? 160u : 80u)) return 3;
     opts.network = preview.summary().network;
     std::cout << "pending=" << work.estimate().pending << " network=" << opts.network
               << " journal=" << disk << std::endl;

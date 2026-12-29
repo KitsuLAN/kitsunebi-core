@@ -95,7 +95,7 @@ impl Checkpoints {
         mut active: impl FnMut() -> bool,
     ) -> Result<PathBuf> {
         let (path, key) = self.object(id);
-        let tags = path.with_extension("knj2");
+        let tags = tags_path(&path)?;
         regular(&path)?;
         regular(&tags)?;
         if file.as_file().metadata()?.len() != id.1 {
@@ -126,7 +126,7 @@ impl Checkpoints {
                 continue;
             }
             let (path, _) = self.object(id);
-            for p in [path.with_extension("knj2"), path] {
+            for p in [tags_path(&path)?, path] {
                 regular(&p)?;
                 match fs::remove_file(p) {
                     Ok(()) => (),

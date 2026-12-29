@@ -111,18 +111,20 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server, HTTPServer(("127.0.0.1", 0
             assert subprocess.check_output(cmd + ["compact"], timeout=15).strip() == b"pending=0 network=0 journal=0"
             assert dest.read_bytes() == data
             stage = work / "journal"
-            assert not list(stage.glob("*.knj1"))
+            assert not [p for p in stage.glob("*.knj1") if not p.name.endswith(".tags.knj1")]
             assert [p.stat().st_size for p in stage.glob("*.part")] == [3]
-            assert [p.stat().st_size for p in stage.glob("*.knj2")] == [32]
+            assert [p.stat().st_size for p in stage.glob("*.tags.knj1")] == [32]
             assert server.received == [digest, abc, abc]
             # A consumed target is staged anew, the other remains available.
             assert subprocess.check_output(cmd + ["compact"], timeout=15).strip() == b"pending=13 network=21 journal=45"
             assert server.received == [digest, abc, abc, digest]
             assert dest.read_bytes() == data
             packed = cmd + ["packed"]
-            assert subprocess.check_output(packed, timeout=15).strip() == b"pending=16 network=32 journal=32896"
-            assert [p.stat().st_size for p in stage.glob("*.knj3")] == [32896]
+            assert subprocess.check_output(packed, timeout=15).strip() == b"pending=16 network=32 journal=160"
+            assert [p.stat().st_size for p in stage.glob("packed-*.knj1")] == [160]
             assert subprocess.check_output(packed, timeout=15).strip() == b"pending=0 network=0 journal=0"
+            assert subprocess.check_output(cmd + ["promote"], timeout=15).strip() == b"promoted"
+            assert sum(p.stat().st_size for p in stage.glob("packed-*.knj1")) == 0
             assert server.received == [digest, abc, abc, digest, digest, abc]
             assert dest.read_bytes() == data
             server.staging = False

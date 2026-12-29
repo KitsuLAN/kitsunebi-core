@@ -716,18 +716,25 @@ typedef struct kn_delivery_journal kn_delivery_journal;
 kn_result kn_delivery_journal_open(const char *directory, uint64_t installation,
                                    const kn_hash *secret, kn_delivery_journal **);
 /* Compact publication consumes staging by rename on the same filesystem.
-   Migrate v1 before resume. Retry migration after interruption. */
+   Migrate classic records before resume. Retry migration after interruption. */
 #define KN_HAS_COMPACT_JOURNAL 1
 kn_result kn_delivery_journal_open_compact(const char *directory, uint64_t installation,
                                            const kn_hash *secret, kn_delivery_journal **);
 kn_result kn_delivery_journal_migrate(const kn_delivery_journal *, const kn_queue *,
                                       kn_delivery_revision, kn_delivery_target,
                                       const kn_delivery_cancel *);
-/* Dense fixed-size slots shared across all public targets of an installation. */
+/* KNJ1 packed size classes. Capacity counts groups across public targets.
+   Staging may evict groups absent from the entire supplied plan. */
 #define KN_HAS_PACKED_JOURNAL 1
 kn_result kn_delivery_journal_open_packed(const char *directory, uint64_t installation,
     const kn_hash *secret, uint64_t capacity_groups, kn_delivery_journal **);
-/* KNJ2 only, public objects. Repeat planning after each interruption. */
+/* Move verified groups in request from packed to compact. Returns a new
+   owned compact plan. Repeat after interruption with the original request. */
+#define KN_HAS_JOURNAL_PROMOTE 1
+kn_result kn_delivery_journal_promote(const kn_delivery_journal *compact,
+    const kn_delivery_journal *packed, const kn_queue *, const kn_delivery_plan *request,
+    const kn_delivery_cancel *, kn_delivery_plan **out);
+/* KNJ1 compact only, public objects. Repeat planning after each interruption. */
 #define KN_HAS_RESUMABLE_CHAIN 1
 kn_result kn_plan_chain_resumable(const kn_session *, const kn_delivery_journal *,
     kn_delivery_target, const kn_install_options *, const kn_blob *previous,

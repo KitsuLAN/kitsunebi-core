@@ -292,7 +292,7 @@ fn interrupted_chain_checks_checkpoint_before_retry() {
                 .read_dir()
                 .unwrap()
                 .flatten()
-                .all(|e| e.path().extension().unwrap_or_default() != "knj2")
+                .all(|e| e.path().extension().unwrap_or_default() != "knj1")
         });
         assert!(matches!(result, Err(Error::Cancelled)));
         assert_eq!(log.join().unwrap().len(), 4);

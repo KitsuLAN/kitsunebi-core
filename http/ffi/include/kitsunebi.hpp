@@ -1343,6 +1343,13 @@ public:
         detail::check(kn_delivery_journal_open(detail::text(directory), installation, &secret, &p));
         journal_.reset(p);
     }
+    DeliveryPlan promote(const DeliveryJournal& packed, const InstallQueue& queue,
+                         const DeliveryPlan& plan, const DeliveryCancel* stop = nullptr) const {
+        kn_delivery_plan* p = nullptr;
+        detail::check(kn_delivery_journal_promote(journal_.get(), packed.journal_.get(),
+            queue.q_.get(), plan.plan_.get(), stop ? stop->token_.get() : nullptr, &p));
+        return DeliveryPlan(p);
+    }
     DeliveryPlan resume(const DeliveryPlan& plan, const DeliveryCancel* stop = nullptr) const {
         kn_delivery_plan* p = nullptr;
         detail::check(kn_delivery_journal_resume(journal_.get(), plan.plan_.get(),

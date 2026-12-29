@@ -204,3 +204,22 @@ unsafe extern "C" fn kn_plan_chain_resumable(
         )
     })
 }
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_delivery_journal_promote(
+    compact: Option<&Journal>,
+    packed: Option<&Journal>,
+    queue: Option<&InstallQueue>,
+    request: Option<&Plan>,
+    stop: Option<&Cancellation>,
+    out: Out<'_, *mut Plan>,
+) -> Status {
+    handle(out, || {
+        compact.ok_or(Error::Invalid)?.promote(
+            packed.ok_or(Error::Invalid)?,
+            queue.ok_or(Error::Invalid)?,
+            request.ok_or(Error::Invalid)?,
+            stop,
+        )
+    })
+}
