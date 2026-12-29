@@ -32,7 +32,7 @@ impl ScanReader for Reader {
         }
     }
 }
-unsafe fn array<'a, T>(p: *const T, n: usize) -> Result<&'a [T], Error> {
+pub(super) unsafe fn array<'a, T>(p: *const T, n: usize) -> Result<&'a [T], Error> {
     if n == 0 {
         return Ok(&[]);
     }

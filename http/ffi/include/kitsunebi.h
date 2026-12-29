@@ -519,6 +519,101 @@ kn_result kn_download_batch(const kn_client *, const char *ns, const char *passp
 size_t kn_batch_count(const kn_batch *); /* NULL yields 0 */
 kn_result kn_batch_get(const kn_batch *, size_t index, kn_batch_item *out);
 void kn_batch_free(kn_batch *); /* NULL allowed */
+
+/* Optional delivery API. Opaque handles own their output data. All input arrays,
+   strings, session, queue, install plans and tokens are borrowed for one call.
+   Zero counts allow NULL. Flags must be 0 or 1. Indices start at zero. */
+#define KN_DELIVERY_API 1
+typedef struct kn_delivery_plan kn_delivery_plan;
+typedef struct kn_delivery_report kn_delivery_report;
+typedef struct kn_delivery_cancel kn_delivery_cancel;
+typedef struct { kn_hash snapshot; uint64_t installation, generation; } kn_delivery_revision;
+typedef struct { kn_hash scope, root; uint64_t size; uint32_t representation; } kn_delivery_target;
+typedef struct {
+    kn_delivery_target target;
+    uint64_t offset, len, consumer;
+    uint32_t required, rank;
+} kn_delivery_request;
+typedef struct { kn_delivery_target target; uint64_t offset, len; } kn_delivery_verified;
+typedef struct {
+    kn_delivery_target target;
+    uint64_t offset, len;
+    uint32_t required, rank, verified;
+} kn_delivery_run;
+typedef struct {
+    uint64_t unique_payload, local_verified, pending, required_payload, required_pending;
+    uint64_t requests, proof, transport_body;
+    size_t runs;
+} kn_delivery_estimate;
+typedef struct { uint64_t offset, len; } kn_delivery_span;
+enum { KN_INPUT_CACHE=1, KN_INPUT_LOCAL=2, KN_INPUT_INSTALL=3 };
+typedef struct {
+    uint32_t kind;
+    const kn_delivery_span *ranges;
+    size_t count;
+    const char *data, *outboard;
+    const kn_install_plan *install;
+    const char *scratch;
+    uint64_t disk_read, seeks;
+} kn_delivery_input;
+/* Rates in bytes/s, delays in microseconds, budgets in bytes per target.
+   Zero budget forbids spending. Enable knr1 only on a supporting node. */
+typedef struct {
+    kn_delivery_revision revision;
+    kn_delivery_target target;
+    uint64_t network_bps, disk_bps, decode_bps, verify_bps, latency_us, seek_us;
+    uint64_t network_budget, buffer_budget, temporary_budget, paid_metadata, bridge_budget;
+    uint32_t knr1, max_replans;
+    const kn_delivery_input *inputs;
+    size_t input_count;
+} kn_delivery_config;
+typedef struct { uint64_t consumer; const kn_delivery_cancel *cancel; } kn_delivery_token;
+enum { KN_REASON_EXECUTION=0, KN_REASON_NO_FIT=1, KN_REASON_ONLY=2, KN_REASON_FASTER=3,
+       KN_REASON_EARLIER=4, KN_REASON_TRAFFIC=5, KN_REASON_TIE=6 };
+/* Preview lists alternatives. Execution lists choices in order, including replans.
+   selected is SIZE_MAX for execution or no feasible route. */
+typedef struct {
+    uint64_t charged, needed, reads;
+    uint32_t replans, has_needed, reason;
+    size_t selected, quotes, consumers, completed;
+} kn_delivery_summary;
+enum { KN_ORIGIN_NONE=0, KN_ORIGIN_CACHE=1, KN_ORIGIN_LOCAL=2, KN_ORIGIN_KBI1=3,
+       KN_ORIGIN_KND1=4, KN_ORIGIN_KNM1=5, KN_ORIGIN_BOOTSTRAP=6 };
+enum { KN_WIRE_NONE=0, KN_WIRE_VERIFIED=1, KN_WIRE_KNR1=2, KN_WIRE_BRIDGE=3 };
+enum { KN_REJECT_NONE=0, KN_REJECT_NETWORK=1, KN_REJECT_BUFFER=2,
+       KN_REJECT_TEMPORARY=3, KN_REJECT_WHOLE_FILE=4 };
+typedef struct {
+    size_t offer; /* index in inputs or SIZE_MAX */
+    uint32_t source, transport, rejected;
+    uint64_t supplied, extra, batches, total_us, required_us;
+    uint64_t transfer, metadata, requests, disk_read, seeks, decode, verify, buffer, temporary;
+} kn_delivery_quote;
+typedef struct { uint64_t consumer, delivered; kn_result status; } kn_delivery_consumer;
+typedef struct { uint64_t consumer, offset; uint32_t required, rank; } kn_delivery_piece;
+/* Borrowed verified slice at an absolute offset. Return KN_OK, KN_CANCELLED
+   or KN_IO per consumer. Do not reenter the queue or throw across the ABI. */
+typedef uint32_t (*kn_delivery_write)(void *, kn_delivery_piece, const uint8_t *, size_t);
+kn_result kn_delivery_plan_new(kn_delivery_revision, const kn_delivery_request *, size_t,
+                               kn_delivery_revision, const kn_delivery_verified *, size_t,
+                               kn_delivery_plan **);
+void kn_delivery_plan_free(kn_delivery_plan *);
+kn_result kn_delivery_estimate_get(const kn_delivery_plan *, kn_delivery_estimate *);
+kn_result kn_delivery_run_get(const kn_delivery_plan *, size_t, kn_delivery_run *);
+kn_result kn_delivery_cancel_new(kn_delivery_cancel **);
+kn_result kn_delivery_cancel_request(const kn_delivery_cancel *); /* thread-safe, one-shot */
+void kn_delivery_cancel_free(kn_delivery_cancel *);
+kn_result kn_delivery_compare(const kn_delivery_plan *, const kn_queue *, const kn_session *,
+                              const kn_delivery_config *, kn_delivery_report **);
+/* Even on failure *out may contain a report. Always free it. Also inspect
+   per-consumer status on success. Completed spans do not prove durable writes. */
+kn_result kn_delivery_execute(const kn_delivery_plan *, const kn_queue *, const kn_session *,
+                              const kn_delivery_config *, const kn_delivery_token *, size_t,
+                              kn_delivery_write, void *, kn_delivery_report **out);
+void kn_delivery_report_free(kn_delivery_report *);
+kn_result kn_delivery_summary_get(const kn_delivery_report *, kn_delivery_summary *);
+kn_result kn_delivery_quote_get(const kn_delivery_report *, size_t, kn_delivery_quote *);
+kn_result kn_delivery_consumer_get(const kn_delivery_report *, size_t, kn_delivery_consumer *);
+kn_result kn_delivery_completed_get(const kn_delivery_report *, size_t, kn_delivery_span *);
 #ifdef __cplusplus
 }
 #endif

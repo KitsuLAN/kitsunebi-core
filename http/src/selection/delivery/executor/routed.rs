@@ -1,0 +1,516 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use super::super::{
+    Coverage, Run, Verified,
+    cost::{self, Offer, Policy, Quote, Source, Transport},
+    plan,
+};
+use super::*;
+use crate::{InstallPlan, source::FileSource};
+use std::{
+    io::{Read, Seek, SeekFrom},
+    ops::Range,
+    path::Path,
+};
+
+pub enum RouteInput<'a> {
+    Cache(&'a [Range<u64>]),
+    Local(&'a FileSource, &'a [Range<u64>]),
+    /// Open only if this candidate wins. No file descriptors retained by a preview.
+    LocalPath(&'a Path, Option<&'a Path>, &'a [Range<u64>]),
+    /// A pinned whole-file plan and a scratch directory, never a live destination.
+    Install {
+        plan: &'a InstallPlan,
+        scratch: &'a Path,
+        disk_read: u64,
+        seeks: u64,
+    },
+}
+pub struct Routing<'a> {
+    pub target: Target,
+    pub policy: Policy,
+    pub inputs: &'a [RouteInput<'a>],
+    pub max_replans: u32,
+}
+#[derive(Default, Debug)]
+pub struct RoutedReport {
+    pub delivery: Report,
+    pub choices: Vec<Quote>,
+    /// Reserved body bytes including paid metadata and ambiguous failed attempts.
+    pub charged: u64,
+    pub replans: u32,
+    /// Verified input groups processed in this invocation, not proof of durable writes.
+    pub completed: Vec<Verified>,
+    /// Cheapest additional body reservation when no network route fits.
+    pub needed: Option<u64>,
+}
+
+struct Sink<'a, F> {
+    queue: &'a InstallQueue,
+    tokens: &'a BTreeMap<u64, Cancellation>,
+    write: F,
+    report: &'a mut RoutedReport,
+    original: &'a Plan,
+    order: Vec<(u64, usize)>,
+    target: Target,
+}
+impl<'a, F: FnMut(Target, Slice, &[u8]) -> Result<()>> Sink<'a, F> {
+    fn stopped(&self) -> bool {
+        self.report.delivery.consumers.iter().all(|(id, o)| {
+            o.error.is_some() || self.tokens.get(id).is_some_and(Cancellation::cancelled)
+        })
+    }
+    fn send(&mut self, at: u64, data: &[u8]) -> Result<()> {
+        let n = self.order.partition_point(|(start, _)| *start <= at);
+        let &(start, i) = self
+            .order
+            .get(n.checked_sub(1).ok_or(Error::Integrity)?)
+            .ok_or(Error::Integrity)?;
+        let group = self
+            .original
+            .window(i, (at - start) / G, 1)?
+            .next()
+            .ok_or(Error::Integrity)?;
+        if group.offset != at || group.len != data.len() as u64 {
+            return Err(Error::Integrity);
+        }
+        let _writer = self.queue.writer(self.original.revision().generation)?;
+        for s in group.slices() {
+            let out = self.report.delivery.consumers.get_mut(&s.consumer).unwrap();
+            if out.error.is_some()
+                || self
+                    .tokens
+                    .get(&s.consumer)
+                    .is_some_and(Cancellation::cancelled)
+            {
+                continue;
+            }
+            let pos = (s.offset - at) as usize;
+            match (self.write)(self.target, s, &data[pos..pos + s.len as usize]) {
+                Ok(()) => out.delivered += s.len,
+                Err(e) => out.error = Some(Arc::new(e)),
+            }
+        }
+        let done = &mut self.report.completed;
+        if let Some(last) = done.last_mut().filter(|v| v.offset + v.len == at) {
+            last.len += group.len
+        } else {
+            done.push(Verified {
+                target: self.target,
+                offset: at,
+                len: group.len,
+            })
+        }
+        Ok(())
+    }
+    fn permit(&self, r: Run, len: u64) -> Result<Permit<'a>> {
+        self.queue.route_permit(
+            Job {
+                offset: r.offset,
+                len,
+                generation: self.original.revision().generation,
+                class: if r.required { 1 } else { 2 },
+                rank: r.rank,
+            },
+            &|_| self.stopped(),
+        )
+    }
+    fn packet(
+        &mut self,
+        s: &Session,
+        packet: &[Run],
+        policy: Policy,
+        covered: &[Range<u64>],
+        gap_left: &mut u64,
+    ) -> Result<()> {
+        let cap = window(policy);
+        let batch = packet.len() > 1;
+        let wire = if batch {
+            cost::batch(packet, cap, |_| {})?.0.transfer
+        } else {
+            cost::verified(&packet[0], cap)?.transfer
+        };
+        let mut reader = None;
+        for (i, &r) in packet.iter().enumerate() {
+            let _permit = self.permit(r, r.len)?;
+            if i == 0 {
+                self.charge(wire, policy.network_budget)?;
+                self.report.delivery.reads += 1;
+                match s.route_open(packet) {
+                    Ok(stream) => reader = Some(stream),
+                    Err(e @ Error::Status(404 | 405 | 501)) if batch => {
+                        // Unsupported endpoint. The POST body has already been sent.
+                        self.report.charged -= wire - (6 + 16 * packet.len() as u64);
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let chunks =
+                s.route_part(reader.as_mut().unwrap(), &r, batch, i + 1 == packet.len())?;
+            for (n, data) in chunks.iter().enumerate() {
+                let at = r.offset + n as u64 * G;
+                let k = covered.partition_point(|v| v.end <= at);
+                if covered.get(k).is_some_and(|v| v.start <= at) {
+                    *gap_left = gap_left
+                        .checked_sub(data.len() as u64)
+                        .ok_or(Error::Limit)?;
+                } else {
+                    self.send(at, data)?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, n: u64, limit: u64) -> Result<()> {
+        let total = self.report.charged.checked_add(n).ok_or(Error::Limit)?;
+        if total > limit {
+            return Err(Error::Limit);
+        }
+        self.report.charged = total;
+        Ok(())
+    }
+}
+
+fn window(policy: Policy) -> u64 {
+    G << (policy.buffer_budget.min(1 << 20) / G).max(1).ilog2()
+}
+
+fn packets(
+    runs: &[Run],
+    mode: Transport,
+    policy: Policy,
+    covered: &[Range<u64>],
+) -> Result<Vec<Vec<Run>>> {
+    let mut groups = Vec::new();
+    let cap = window(policy);
+    match mode {
+        Transport::Knr1 => {
+            cost::batch(runs, cap, |batch| groups.push(batch.to_vec()))?;
+        }
+        Transport::Bridge => {
+            cost::bridge(runs, covered, policy.bridge_budget, cap, |r| {
+                groups.push(vec![r])
+            })?;
+        }
+        _ => groups.extend(runs.iter().map(|r| vec![*r])),
+    }
+    Ok(groups)
+}
+
+impl<'a> Executor<'a> {
+    /// Compare the same bindings, generation and queue limits used at execution.
+    pub fn preview_routed(&self, original: &Plan, route: &Routing<'_>) -> Result<cost::Comparison> {
+        let (_, policy, offers) = self.prepare(original, route)?;
+        original.compare_routes(route.target, policy, &offers)
+    }
+
+    fn prepare(
+        &self,
+        original: &Plan,
+        route: &Routing<'_>,
+    ) -> Result<(&'a Session, Policy, Vec<Offer>)> {
+        let t = route.target;
+        let s = *self.sessions.get(&t).ok_or(Error::Invalid)?;
+        if original.revision() != self.revision {
+            return Err(Error::Stale);
+        }
+        if !s.route_http() {
+            return Err(Error::Invalid);
+        }
+
+        drop(self.queue.writer(self.revision.generation)?);
+        let mut policy = route.policy;
+        policy.buffer_budget = policy.buffer_budget.min(self.queue.route_budget());
+        let mut offers = Vec::new();
+        let mut metadata = 0;
+        for input in route.inputs {
+            offers.push(match input {
+                RouteInput::Cache(r) => Offer::local(self.revision, t, Source::Cache, r.to_vec())?,
+                RouteInput::Local(_, r) | RouteInput::LocalPath(_, _, r) => {
+                    Offer::local(self.revision, t, Source::Local, r.to_vec())?
+                }
+                RouteInput::Install {
+                    plan,
+                    disk_read,
+                    seeks,
+                    ..
+                } => {
+                    if !plan.routed_full(s) {
+                        return Err(Error::Stale);
+                    }
+                    let e = plan.estimate();
+                    if e.strategy == 1
+                        && !original
+                            .requests()
+                            .iter()
+                            .any(|q| q.target == t && q.offset == 0 && q.len == t.size)
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    super::super::add(&mut metadata, e.metadata_bytes)?;
+                    let mut o = Offer::installation(self.revision, t, e, *disk_read, *seeks)?;
+                    o.work.buffer = o.work.buffer.max(G.min(t.size));
+                    o
+                }
+            });
+        }
+        if metadata > policy.paid_metadata {
+            return Err(Error::Invalid);
+        }
+        Ok((s, policy, offers))
+    }
+
+    /// Execute one target. The caller retains the report on every error.
+    /// The budget is per invocation. Resume with revalidated coverage and remaining credit.
+    pub fn execute_routed(
+        &self,
+        original: &Plan,
+        route: Routing<'_>,
+        tokens: &BTreeMap<u64, Cancellation>,
+        report: &mut RoutedReport,
+        write: impl FnMut(Target, Slice, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        *report = RoutedReport::default();
+        let (s, mut policy, mut offers) = self.prepare(original, &route)?;
+        let _guard = s.route_guard()?;
+        let t = route.target;
+        let requests: Vec<_> = original
+            .requests()
+            .iter()
+            .filter(|q| q.target == t)
+            .copied()
+            .collect();
+        if requests.is_empty() {
+            return Err(Error::Invalid);
+        }
+        *report = RoutedReport {
+            charged: policy.paid_metadata,
+            ..Default::default()
+        };
+        for q in &requests {
+            report.delivery.consumers.entry(q.consumer).or_default();
+        }
+        let mut order: Vec<_> = original
+            .runs()
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.target == t)
+            .map(|(i, r)| (r.offset, i))
+            .collect();
+        order.sort_unstable();
+        let mut sink = Sink {
+            queue: self.queue,
+            tokens,
+            write,
+            report,
+            original,
+            order,
+            target: t,
+        };
+        let initial: Vec<_> = original
+            .runs()
+            .iter()
+            .filter(|r| r.target == t && r.verified)
+            .map(|r| Verified {
+                target: t,
+                offset: r.offset,
+                len: r.len,
+            })
+            .collect();
+        let mut bindings: Vec<_> = (0..offers.len()).collect();
+        let cap = window(policy);
+        'retry: loop {
+            let mut have = initial.clone();
+            have.extend_from_slice(&sink.report.completed);
+            let current = plan(
+                self.revision,
+                &requests,
+                Coverage {
+                    revision: self.revision,
+                    ranges: &have,
+                },
+            )?;
+            policy.paid_metadata = sink.report.charged;
+            let comparison = current.compare_routes(t, policy, &offers)?;
+            let Some(mut choice) = comparison.best().cloned() else {
+                sink.report.needed = comparison
+                    .alternatives
+                    .iter()
+                    .filter(|q| {
+                        q.rejected == Some(cost::Rejection::Network)
+                            && q.work.buffer <= policy.buffer_budget
+                            && q.work.temporary <= policy.temporary_budget
+                    })
+                    .filter_map(|q| q.work.network().ok())
+                    .min();
+                return Err(Error::Limit);
+            };
+            let index = choice.offer;
+            choice.offer = index.map(|i| bindings[i]);
+            sink.report.choices.push(choice.clone());
+            let pending: Vec<_> = current
+                .runs()
+                .iter()
+                .filter(|r| !r.verified)
+                .copied()
+                .collect();
+            let mut covered: Vec<_> = have.iter().map(|v| v.offset..v.offset + v.len).collect();
+            cost::normalize(&mut covered);
+            let mut left = pending.clone();
+            if let Some(i) = index {
+                let offer = &offers[i];
+                let input = &route.inputs[bindings[i]];
+                left = cost::residual(&pending, offer)?;
+                if let RouteInput::Install { plan, scratch, .. } = input {
+                    let r = *pending.first().ok_or(Error::Invalid)?;
+                    let _permit = sink.permit(r, offer.work.buffer)?;
+                    let dir = tempfile::tempdir_in(scratch)?;
+                    let path = dir.path().join("object");
+                    let result = if plan.route_source_available()? {
+                        sink.charge(offer.work.network()?, policy.network_budget)?;
+                        plan.execute(s, Some(&path), None, |_, _| !sink.stopped())
+                    } else {
+                        Err(Error::Stale)
+                    };
+                    if matches!(result, Err(Error::Stale | Error::Status(404 | 405 | 501))) {
+                        if sink.report.replans >= route.max_replans {
+                            return Err(Error::Stale);
+                        }
+                        sink.report.replans += 1;
+                        offers.remove(i);
+                        bindings.remove(i);
+                        continue 'retry;
+                    }
+                    result?;
+                    let mut f = std::fs::File::open(path)?;
+                    let mut buf = vec![0; G.min(t.size) as usize];
+                    for r in &pending {
+                        f.seek(SeekFrom::Start(r.offset))?;
+                        for at in (r.offset..r.offset + r.len).step_by(G as usize) {
+                            if sink.stopped() {
+                                return Err(Error::Cancelled);
+                            }
+                            let dst = &mut buf[..G.min(t.size - at) as usize];
+                            f.read_exact(dst)?;
+                            sink.send(at, dst)?;
+                        }
+                    }
+                    break;
+                }
+            }
+            let mut local_file = None;
+            let mut gap_left = policy.bridge_budget;
+            for required in [true, false] {
+                if let Some(i) = index {
+                    let input = &route.inputs[bindings[i]];
+                    for &r in pending.iter().filter(|r| r.required == required) {
+                        let ranges = &offers[i].ranges;
+                        for span in ranges
+                            .iter()
+                            .skip(ranges.partition_point(|v| v.end <= r.offset))
+                            .take_while(|v| v.start < r.offset + r.len)
+                        {
+                            for at in (r.offset.max(span.start)..span.end.min(r.offset + r.len))
+                                .step_by(G as usize)
+                            {
+                                let _permit = sink.permit(r, G.min(t.size - at))?;
+                                let bytes: Result<Arc<[u8]>> = match input {
+                                    RouteInput::Cache(_) => s.route_cached(at),
+                                    RouteInput::Local(source, _) => {
+                                        s.route_local(source, at).map(Into::into)
+                                    }
+                                    RouteInput::LocalPath(data, tree, _) => {
+                                        if local_file.is_none() {
+                                            match FileSource::new(data, *tree, t.size) {
+                                                Ok(file) => local_file = Some(file),
+                                                Err(Error::Io(e))
+                                                    if e.kind() == std::io::ErrorKind::NotFound => {
+                                                }
+                                                Err(e) => return Err(e),
+                                            }
+                                        }
+                                        local_file
+                                            .as_ref()
+                                            .ok_or(Error::Stale)
+                                            .and_then(|f| s.route_local(f, at))
+                                            .map(Into::into)
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                match bytes {
+                                    Ok(data) => sink.send(at, &data)?,
+                                    Err(e)
+                                        if matches!(e, Error::Stale)
+                                            || matches!(&e,Error::Io(io) if matches!(io.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::UnexpectedEof)) =>
+                                    {
+                                        if sink.report.replans >= route.max_replans {
+                                            return Err(e);
+                                        }
+                                        policy.bridge_budget = gap_left;
+                                        sink.report.replans += 1;
+                                        offers.remove(i);
+                                        bindings.remove(i);
+                                        continue 'retry;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                    }
+                }
+                let split = left.partition_point(|r| r.required);
+                let part = if required {
+                    &left[..split]
+                } else {
+                    &left[split..]
+                };
+                for mut packet in packets(
+                    part,
+                    choice.transport,
+                    Policy {
+                        bridge_budget: gap_left,
+                        ..policy
+                    },
+                    &covered,
+                )? {
+                    let batch = packet.len() > 1;
+                    let mut cursor = packet[0].offset;
+                    let end = cursor + packet[0].len;
+                    while cursor < end {
+                        if !batch {
+                            packet[0].offset = cursor;
+                            packet[0].len = cap.min(end - cursor)
+                        }
+                        match sink.packet(s, &packet, policy, &covered, &mut gap_left) {
+                            Err(e @ (Error::Status(404 | 405 | 501) | Error::Transport))
+                                if batch =>
+                            {
+                                if sink.report.replans >= route.max_replans {
+                                    return Err(e);
+                                }
+                                policy.knr1 = false;
+                                policy.bridge_budget = gap_left;
+                                sink.report.replans += 1;
+                                continue 'retry;
+                            }
+                            result => result?,
+                        }
+                        cursor += packet[0].len;
+                    }
+                }
+            }
+            break;
+        }
+        Ok(())
+    }
+}
+impl<F> Drop for Sink<'_, F> {
+    fn drop(&mut self) {
+        for (id, o) in &mut self.report.delivery.consumers {
+            if o.error.is_none() && self.tokens.get(id).is_some_and(Cancellation::cancelled) {
+                o.error = Some(Arc::new(Error::Cancelled))
+            }
+        }
+    }
+}

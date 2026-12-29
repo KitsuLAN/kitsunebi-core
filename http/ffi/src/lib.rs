@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! C ABI v1. The caller follows the lifetime and aliasing contract in kitsunebi.h.
 mod batch;
+mod delivery;
 mod install;
 mod session;
 mod snapshots;
@@ -16,6 +17,7 @@ use std::{
 };
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Status {
     code: u32,
     http_status: u32,
@@ -23,25 +25,35 @@ struct Status {
 }
 
 fn run(f: impl FnOnce() -> Result<(), Error>) -> Status {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => status_of(result.as_ref().err()),
+        Err(_) => Status {
+            code: 11,
+            http_status: 0,
+            sequence: 0,
+        },
+    }
+}
+fn status_of(error: Option<&Error>) -> Status {
     let mut status = Status {
         code: 0,
         http_status: 0,
         sequence: 0,
     };
-    status.code = match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => 0,
-        Ok(Err(err)) => match err {
+    status.code = match error {
+        None => 0,
+        Some(err) => match err {
             Error::Invalid => 1,
             Error::Transport => 2,
             Error::Status(s) => {
-                status.http_status = s.into();
+                status.http_status = (*s).into();
                 3
             }
             Error::Limit => 4,
             Error::Integrity => 5,
             Error::NoRelease => 6,
             Error::Withdrawn(n) => {
-                status.sequence = n;
+                status.sequence = *n;
                 7
             }
             Error::Stale => 8,
@@ -49,7 +61,7 @@ fn run(f: impl FnOnce() -> Result<(), Error>) -> Status {
             Error::Io(_) => 10,
             Error::Conflict(n) => {
                 status.http_status = 409;
-                status.sequence = n;
+                status.sequence = *n;
                 12
             }
             Error::OperationReused => {
@@ -61,7 +73,6 @@ fn run(f: impl FnOnce() -> Result<(), Error>) -> Status {
                 14
             }
         },
-        Err(_) => 11,
     };
     status
 }

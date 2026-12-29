@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::{Client, Error, Result, Session};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub mod delivery;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFile {
+    pub path: String,
+    pub root: [u8; 32],
+    pub size: u64,
+    pub required: bool,
+}
+
+pub struct ResolvedSet {
+    snapshot: [u8; 32],
+    files: Vec<ResolvedFile>,
+    objects: HashMap<[u8; 32], (u64, bool)>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Component {
@@ -28,6 +45,16 @@ impl Client {
         selected: &[Component],
         have: &[[u8; 32]],
     ) -> Result<SetPlan> {
+        self.resolve_set(snapshot, build, selected)?.summary(have)
+    }
+
+    /// Fetch and validate manifests once, keeping a stable order of destination paths.
+    pub fn resolve_set(
+        &self,
+        snapshot: [u8; 32],
+        build: &str,
+        selected: &[Component],
+    ) -> Result<ResolvedSet> {
         let top = self.manifest(snapshot)?;
         if top.version != build {
             return Err(Error::Stale);
@@ -36,16 +63,15 @@ impl Client {
         if allowed.len() != top.includes.len() {
             return Err(Error::Integrity);
         }
-        let mut paths = HashMap::new();
+        let mut paths = BTreeMap::new();
         let mut objects = HashMap::new();
         let mut add = |files: Vec<kitsunebi_core::release::File>, required: bool| -> Result<()> {
             for f in files {
-                if paths
-                    .insert(f.path, f.blake3)
-                    .is_some_and(|old| old != f.blake3)
-                {
+                let (root, required_path) = paths.entry(f.path).or_insert((f.blake3, false));
+                if *root != f.blake3 {
                     return Err(Error::Integrity);
                 }
+                *required_path |= required;
                 if paths.len() > kitsunebi_core::release::MAX_FILES {
                     return Err(Error::Limit);
                 }
@@ -68,6 +94,28 @@ impl Client {
             }
             add(part.files, c.required == 1)?;
         }
+        let files = paths
+            .into_iter()
+            .map(|(path, (root, required))| ResolvedFile {
+                path,
+                root,
+                size: objects[&root].0,
+                required,
+            })
+            .collect();
+        Ok(ResolvedSet {
+            snapshot,
+            files,
+            objects,
+        })
+    }
+}
+impl ResolvedSet {
+    pub fn files(&self) -> &[ResolvedFile] {
+        &self.files
+    }
+    pub fn summary(&self, have: &[[u8; 32]]) -> Result<SetPlan> {
+        let objects = &self.objects;
         let have: HashSet<_> = have.iter().collect();
         let mut p = SetPlan {
             objects: objects.len() as u64,
@@ -75,12 +123,12 @@ impl Client {
             complete: 1,
             ..Default::default()
         };
-        for (root, (size, must)) in objects {
+        for (root, &(size, must)) in objects {
             p.bytes = p.bytes.checked_add(size).ok_or(Error::Limit)?;
             if must {
                 p.required_bytes += size;
             }
-            if !have.contains(&root) {
+            if !have.contains(root) {
                 p.delta += size;
                 p.missing += 1;
                 p.complete = 0;

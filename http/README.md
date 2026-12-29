@@ -1,5 +1,7 @@
 # kitsunebi-http
 
+[Планирование доставки набора в Rust](DELIVERY.md).
+
 [Адаптивный выбор между локальным файлом, TCP и HTTP](ADAPTIVE_SOURCES.md).
 
 [Фоновый импорт из BitTorrent по TCP](BITTORRENT.md).

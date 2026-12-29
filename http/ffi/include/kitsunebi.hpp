@@ -164,6 +164,7 @@ struct ParallelReport {
     uint64_t duplicate_bytes;
 };
 
+class DeliveryPlan;
 class InstallQueue;
 class Client {
     explicit Client(kn_client* raw) { client_.reset(raw); }
@@ -241,6 +242,7 @@ public:
 #ifdef KN_WSS
         friend class Wss;
 #endif
+        friend class DeliveryPlan;
         friend class InstallQueue;
         friend class Client;
     public:
@@ -320,6 +322,7 @@ public:
         }
 
         class InstallPlan {
+            friend class DeliveryPlan;
             friend class Session;
             std::unique_ptr<kn_install_plan, decltype(&kn_install_plan_free)> plan_;
             explicit InstallPlan(kn_install_plan* p) : plan_(p, kn_install_plan_free) {}
@@ -937,6 +940,7 @@ public:
     }
 };
 class InstallQueue {
+    friend class DeliveryPlan;
     std::unique_ptr<kn_queue,decltype(&kn_queue_free)> q_{nullptr,kn_queue_free};
     void control(uint32_t op,uint64_t epoch=0) const {
         detail::check(kn_queue_control(q_.get(),op,epoch));
@@ -999,6 +1003,113 @@ public:
     void stage(const Client::Session& s,kn_job job,const std::string& path,const std::string& pass={}) const {
         detail::check(kn_queue_run(q_.get(),s.handle_.get(),pass.empty()?nullptr:detail::text(pass),
                                    job,nullptr,detail::text(path)));
+    }
+};
+
+class DeliveryCancel {
+    std::unique_ptr<kn_delivery_cancel, decltype(&kn_delivery_cancel_free)>
+        token_{nullptr, kn_delivery_cancel_free};
+public:
+    DeliveryCancel() {
+        kn_delivery_cancel* p = nullptr;
+        detail::check(kn_delivery_cancel_new(&p));
+        token_.reset(p);
+    }
+    void cancel() const { detail::check(kn_delivery_cancel_request(token_.get())); }
+    kn_delivery_token bind(uint64_t consumer) const & { return {consumer, token_.get()}; }
+    kn_delivery_token bind(uint64_t) const && = delete;
+};
+
+class DeliveryReport {
+    friend class DeliveryPlan;
+    std::unique_ptr<kn_delivery_report, decltype(&kn_delivery_report_free)>
+        report_{nullptr, kn_delivery_report_free};
+public:
+    explicit operator bool() const noexcept { return bool(report_); }
+    kn_delivery_summary summary() const {
+        kn_delivery_summary out{};
+        detail::check(kn_delivery_summary_get(report_.get(), &out));
+        return out;
+    }
+    kn_delivery_quote quote(size_t i) const {
+        kn_delivery_quote out{};
+        detail::check(kn_delivery_quote_get(report_.get(), i, &out));
+        return out;
+    }
+    kn_delivery_consumer consumer(size_t i) const {
+        kn_delivery_consumer out{};
+        detail::check(kn_delivery_consumer_get(report_.get(), i, &out));
+        return out;
+    }
+    kn_delivery_span completed(size_t i) const {
+        kn_delivery_span out{};
+        detail::check(kn_delivery_completed_get(report_.get(), i, &out));
+        return out;
+    }
+};
+
+class DeliveryPlan {
+public:
+    using Writer = std::function<uint32_t(kn_delivery_piece, const uint8_t*, size_t)>;
+private:
+    std::unique_ptr<kn_delivery_plan, decltype(&kn_delivery_plan_free)>
+        plan_{nullptr, kn_delivery_plan_free};
+    struct Callback {
+        const Writer& write;
+        std::exception_ptr failure;
+        static uint32_t invoke(void* ctx, kn_delivery_piece piece, const uint8_t* bytes, size_t n) noexcept {
+            auto& cb = *static_cast<Callback*>(ctx);
+            try { return cb.write(piece, bytes, n); }
+            catch (...) {
+                if (!cb.failure) cb.failure = std::current_exception();
+                return KN_IO;
+            }
+        }
+    };
+public:
+    DeliveryPlan(kn_delivery_revision revision, const std::vector<kn_delivery_request>& requests)
+        : DeliveryPlan(revision, requests, revision, {}) {}
+    DeliveryPlan(kn_delivery_revision revision, const std::vector<kn_delivery_request>& requests,
+                 kn_delivery_revision coverage, const std::vector<kn_delivery_verified>& verified) {
+        kn_delivery_plan* p = nullptr;
+        detail::check(kn_delivery_plan_new(revision, requests.data(), requests.size(),
+                                           coverage, verified.data(), verified.size(), &p));
+        plan_.reset(p);
+    }
+    kn_delivery_estimate estimate() const {
+        kn_delivery_estimate out{};
+        detail::check(kn_delivery_estimate_get(plan_.get(), &out));
+        return out;
+    }
+    kn_delivery_run run(size_t i) const {
+        kn_delivery_run out{};
+        detail::check(kn_delivery_run_get(plan_.get(), i, &out));
+        return out;
+    }
+    // Both the install plan and scratch string must outlive the call using this input.
+    static kn_delivery_input install(const Client::Session::InstallPlan& p, const char* scratch,
+                                     uint64_t disk_read, uint64_t seeks) {
+        return {KN_INPUT_INSTALL, nullptr, 0, nullptr, nullptr, p.plan_.get(), scratch, disk_read, seeks};
+    }
+    DeliveryReport compare(const InstallQueue& queue, const Client::Session& session,
+                           const kn_delivery_config& options) const {
+        DeliveryReport result;
+        kn_delivery_report* p = nullptr;
+        auto status = kn_delivery_compare(plan_.get(), queue.q_.get(), session.handle_.get(), &options, &p);
+        result.report_.reset(p);
+        detail::check(status);
+        return result;
+    }
+    void execute(const InstallQueue& queue, const Client::Session& session,
+                 const kn_delivery_config& options, DeliveryReport& result,
+                 const Writer& writer, const std::vector<kn_delivery_token>& tokens = {}) const {
+        Callback cb{writer, {}};
+        kn_delivery_report* p = nullptr;
+        auto status = kn_delivery_execute(plan_.get(), queue.q_.get(), session.handle_.get(),
+            &options, tokens.data(), tokens.size(), writer ? Callback::invoke : nullptr, &cb, &p);
+        result.report_.reset(p);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(status);
     }
 };
 } // namespace kitsunebi

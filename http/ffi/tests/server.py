@@ -49,6 +49,10 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server, HTTPServer(("127.0.0.1", 0
         subprocess.run([work / "cpp", f"http://127.0.0.1:{server.server_port}",
                         sample["issuer"], "private", digest, mirror], check=True, timeout=30,
                        env=dict(os.environ, KN_TEST_TICKET="fixture"))
+        for name, args in [("delivery-c", []), ("delivery-cpp", [work / "local.bin"])]:
+            if (work / name).exists():
+                subprocess.run([work / name, f"http://127.0.0.1:{server.server_port}",
+                                digest, *args], check=True, timeout=30)
         for phase in ("live", "withdrawn"):
             server.token = "pointer" if phase == "live" else "withdrawal"
             for binary in ("c", "cpp"):

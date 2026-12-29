@@ -3800,3 +3800,6 @@ fn offline_prefix_then_http_resume_and_private_denial() {
 #[cfg(feature = "bittorrent")]
 #[path = "http/bittorrent.rs"]
 mod bittorrent;
+
+#[path = "http/routing.rs"]
+mod routing;

@@ -59,12 +59,21 @@ pub struct InstallQueue {
     state: Mutex<State>,
     changed: Condvar,
 }
-struct Permit<'a> {
+pub(crate) struct Permit<'a> {
     queue: &'a InstallQueue,
     bytes: u64,
     class: u32,
     sample: Sample,
 }
+pub(crate) struct Writer<'a>(&'a InstallQueue);
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock().unwrap();
+        s.writers -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
 impl State {
     fn permit<'a>(&mut self, queue: &'a InstallQueue, len: u64, class: u32) -> Permit<'a> {
         self.active += 1;
@@ -201,8 +210,66 @@ impl InstallQueue {
         self.changed.notify_all();
         Ok(())
     }
+    pub(crate) fn delivery_budget(&self) -> u64 {
+        self.budget.min(1 << 20)
+    }
+
+    pub(crate) fn writer(&self, generation: u64) -> Result<Writer<'_>> {
+        let mut s = self.state.lock().unwrap();
+        if s.cancelled {
+            return Err(Error::Cancelled);
+        }
+        if s.frozen || generation != s.generation {
+            return Err(Error::Stale);
+        }
+        s.writers += 1;
+        Ok(Writer(self))
+    }
+
+    pub(crate) fn delivery_read(
+        &self,
+        session: &Session,
+        j: Job,
+        stop: &dyn Fn(bool) -> bool,
+    ) -> Result<(Vec<u8>, Permit<'_>)> {
+        let mut permit = self.enter_until(j, true, Some(stop))?;
+        let data = session.read_measured(
+            j.offset..j.offset + j.len,
+            None,
+            false,
+            None,
+            &mut permit.sample,
+        )?;
+        self.state.lock().unwrap().stats.bytes[j.class as usize] += j.len;
+        Ok((data, permit))
+    }
+
     fn enter(&self, j: Job, writing: bool) -> Result<Permit<'_>> {
-        if j.class > 2 || j.len == 0 || j.len > 1 << 20 || j.offset.checked_add(j.len).is_none() {
+        self.enter_until(j, writing, None)
+    }
+
+    pub(crate) fn route_budget(&self) -> u64 {
+        self.budget
+    }
+    pub(crate) fn route_permit(&self, job: Job, stop: &dyn Fn(bool) -> bool) -> Result<Permit<'_>> {
+        self.enter_bounded(job, true, Some(stop), self.budget)
+    }
+    fn enter_until(
+        &self,
+        j: Job,
+        writing: bool,
+        stop: Option<&dyn Fn(bool) -> bool>,
+    ) -> Result<Permit<'_>> {
+        self.enter_bounded(j, writing, stop, 1 << 20)
+    }
+    fn enter_bounded(
+        &self,
+        j: Job,
+        writing: bool,
+        stop: Option<&dyn Fn(bool) -> bool>,
+        maximum: u64,
+    ) -> Result<Permit<'_>> {
+        if j.class > 2 || j.len == 0 || j.len > maximum || j.offset.checked_add(j.len).is_none() {
             return Err(Error::Invalid);
         }
         if j.len > self.budget {
@@ -222,8 +289,9 @@ impl InstallQueue {
                 self.changed.notify_all();
                 return Err(Error::Stale);
             }
-            if s.cancelled {
+            if s.cancelled || stop.is_some_and(|f| f(false)) {
                 s.pending.remove(&ticket);
+                self.changed.notify_all();
                 return Err(Error::Cancelled);
             }
             if s.pending.first() == Some(&ticket)
@@ -234,8 +302,24 @@ impl InstallQueue {
                 if j.class == 2 {
                     let now = Instant::now();
                     if let Some(wait) = s.pacer.wait(self.rate, s.urgent, now) {
-                        s = self.changed.wait_timeout(s, wait).unwrap().0;
+                        s = self
+                            .changed
+                            .wait_timeout(
+                                s,
+                                if stop.is_some() {
+                                    wait.min(Duration::from_millis(10))
+                                } else {
+                                    wait
+                                },
+                            )
+                            .unwrap()
+                            .0;
                         continue;
+                    }
+                    if stop.is_some_and(|f| f(true)) {
+                        s.pending.remove(&ticket);
+                        self.changed.notify_all();
+                        return Err(Error::Cancelled);
                     }
                     let urgent = s.urgent;
                     s.pacer.charge(self.rate, urgent, now, j.len);
@@ -245,7 +329,14 @@ impl InstallQueue {
                 self.changed.notify_all();
                 return Ok(permit);
             }
-            s = self.changed.wait(s).unwrap();
+            s = if stop.is_some() {
+                self.changed
+                    .wait_timeout(s, Duration::from_millis(10))
+                    .unwrap()
+                    .0
+            } else {
+                self.changed.wait(s).unwrap()
+            };
         }
     }
     /// Opportunistic class-2 work. Never wait for a permit or bypass pending jobs.

@@ -625,6 +625,23 @@ impl Session {
     }
 }
 impl InstallPlan {
+    pub(crate) fn route_source_available(&self) -> Result<bool> {
+        if let Some(Alternative::Patch(Some((old, path)), _, _)) = &self.alternative {
+            // Do not hash the base twice. execute() revalidates the full root.
+            return match fs::metadata(path)
+                .map(|m| m.len() == old.1)
+                .map_err(Error::Io)
+            {
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                result => result,
+            };
+        }
+        Ok(true)
+    }
+    pub(crate) fn routed_full(&self, s: &Session) -> bool {
+        self.full && Arc::ptr_eq(&self.id, &s.identity) && !s.private
+    }
+
     pub fn coverage(&self) -> InstallCoverage {
         self.coverage
     }

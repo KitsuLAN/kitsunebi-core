@@ -66,6 +66,7 @@ enum Backend {
 }
 pub struct Session {
     identity: Arc<()>,
+    routed: Mutex<()>,
     backend: Backend,
     epoch: Arc<AtomicU64>,
     timeout_ms: AtomicU32,
@@ -141,6 +142,10 @@ impl Blob<'_> {
     }
 }
 impl Session {
+    pub(crate) fn matches_public(&self, root: [u8; 32], size: u64) -> bool {
+        !self.private && self.root == root && self.size == size
+    }
+
     /// Cancel active external reads. The next request starts a fresh generation.
     pub fn cancel_source(&self) -> Result<()> {
         if !matches!(self.backend, Backend::External(_)) {
@@ -228,6 +233,7 @@ impl Session {
         }
         Ok(Self {
             identity: Arc::new(()),
+            routed: Mutex::new(()),
             backend,
             epoch: Arc::default(),
             timeout_ms: AtomicU32::new(0),
@@ -960,3 +966,5 @@ impl Session {
         Ok(())
     }
 }
+
+mod routed;
