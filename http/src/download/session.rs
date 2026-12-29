@@ -10,7 +10,7 @@ pub use sizing::RangeStats;
 mod bootstrap;
 pub use bootstrap::{
     BootstrapReport,
-    planner::{InstallEstimate, InstallOptions, InstallPlan},
+    planner::{InstallCoverage, InstallEstimate, InstallOptions, InstallPlan},
 };
 mod pairs;
 mod sparse;
@@ -85,6 +85,8 @@ struct State {
     meta_sent: u64,
     busy: bool,
     paused: bool,
+    // Held only by a startup batch while it owns the background lane.
+    reserved: Option<Arc<std::collections::HashSet<u64>>>,
     hot: VecDeque<(u64, Arc<[u8]>)>,
     seen: Vec<u64>,
     stats: SessionStats,
@@ -94,6 +96,8 @@ struct State {
 struct Disk {
     path: PathBuf,
     slots: u64,
+    // Derived from the ranked profile. No new on-disk index or trusted tags.
+    relocated: Mutex<Arc<HashMap<u64, u64>>>,
 }
 
 impl Blob<'_> {
@@ -107,6 +111,7 @@ impl Blob<'_> {
             .map(|dir| Disk {
                 path: dir.join(format!("{}.groups-v1", self.cache_key.finalize())),
                 slots,
+                relocated: Default::default(),
             })
     }
 
@@ -170,6 +175,7 @@ impl Session {
                 super::public_cache_key(root, size).finalize()
             )),
             slots,
+            relocated: Default::default(),
         });
         Self::build(
             root,
@@ -251,8 +257,18 @@ impl Disk {
         Ok(file)
     }
 
+    fn slot(&self, at: u64) -> u64 {
+        at / G % self.slots
+    }
     fn seek(&self, file: &mut fs::File, at: u64) -> Result<()> {
-        file.seek(SeekFrom::Start((at / G % self.slots) * SLOT))?;
+        let slot = self
+            .relocated
+            .lock()
+            .unwrap()
+            .get(&at)
+            .copied()
+            .unwrap_or_else(|| self.slot(at));
+        file.seek(SeekFrom::Start(slot * SLOT))?;
         Ok(())
     }
 }
@@ -502,6 +518,10 @@ impl Session {
         {
             return Ok(true);
         }
+        self.cached_disk(at, file, true)
+    }
+
+    fn cached_disk(&self, at: u64, file: &mut Option<fs::File>, promote: bool) -> Result<bool> {
         let (Some(disk), Some(file)) = (&self.disk, file) else {
             return Ok(false);
         };
@@ -511,7 +531,9 @@ impl Session {
         match file.read_exact(&mut buf) {
             Ok(()) => {
                 if let Ok(bytes) = tree::decode(self.root, self.size, at, end, &buf) {
-                    self.remember(at, bytes);
+                    if promote {
+                        self.remember(at, bytes);
+                    }
                     return Ok(true);
                 }
             }
@@ -760,7 +782,14 @@ impl State {
     fn remember(&mut self, at: u64, bytes: Arc<[u8]>) {
         self.hot.retain(|(pos, _)| *pos != at);
         if self.hot.len() == HOT {
-            if let Some((old, _)) = self.hot.pop_front() {
+            let victim = match &self.reserved {
+                Some(keep) => match self.hot.iter().position(|(pos, _)| !keep.contains(pos)) {
+                    Some(i) => i,
+                    None => return, // All hot slots hold selected memory-only groups.
+                },
+                None => 0,
+            };
+            if let Some((old, _)) = self.hot.remove(victim) {
                 let wasted = self.ahead.evicted(old);
                 self.sizing.feedback(0, wasted);
             }

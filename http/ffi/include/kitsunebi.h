@@ -310,6 +310,12 @@ typedef struct {
 kn_result kn_plan_install(const kn_session *, const char *passport, const kn_install_options *,
     const kn_profile *, uint64_t selected, const kn_blob *previous, const char *source,
     kn_progress, void *, kn_install_plan **out);
+/* Startup only. Payload bytes, excluding proofs. A full publication returns zeros.
+   selected_bytes = disk_bytes + memory_only_bytes. fits checks admitted work only. */
+typedef struct {
+    uint64_t requested_bytes, disk_bytes, memory_only_bytes, deferred_bytes, slot_conflicts;
+} kn_install_coverage;
+kn_result kn_install_coverage_get(const kn_install_plan *, kn_install_coverage *);
 kn_result kn_install_estimate_get(const kn_install_plan *, kn_install_estimate *);
 kn_result kn_install_execute(const kn_install_plan *, const kn_session *, const char *passport,
     const char *destination, kn_progress, void *);

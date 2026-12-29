@@ -111,6 +111,9 @@ static void adaptive(const char *url, const kn_blob& object, const kn_blob& a,
     auto session=client.session(object,0);
     auto warm=session.plan_install(opts,&profile,mib);
     auto e=warm.estimate();
+    auto coverage=warm.coverage();
+    assert(coverage.requested_bytes==mib && coverage.memory_only_bytes==mib);
+    assert(!coverage.disk_bytes && !coverage.deferred_bytes && !coverage.slot_conflicts);
     assert(e.strategy==KN_INSTALL_INDEXED && e.frames==1 && e.fits && e.transfer_bytes<mib);
     assert(!session.stats().data_bytes);
     warm.execute(session);

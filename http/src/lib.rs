@@ -18,9 +18,9 @@ mod snapshots;
 pub use batch::{BatchError, BatchItem, BatchResult};
 pub use download::{
     Access, Blob, BootstrapReport, DownloadBlock, ImportReport, IndexOptions, IndexReport,
-    InstallEstimate, InstallOptions, InstallPlan, LocalIndex, LocalSource, RangeStats,
-    ReadaheadStats, ReuseReport, Seed, Session, SessionStats, ShiftOptions, ShiftReport,
-    StartupProfile, StartupRange,
+    InstallCoverage, InstallEstimate, InstallOptions, InstallPlan, LocalIndex, LocalSource,
+    RangeStats, ReadaheadStats, ReuseReport, Seed, Session, SessionStats, ShiftOptions,
+    ShiftReport, StartupProfile, StartupRange,
 };
 pub use snapshots::{Branch, Page, Publication, Snapshot, Target};
 

@@ -342,9 +342,9 @@ impl Blob<'_> {
 mod session;
 pub use session::scan;
 pub use session::{
-    BootstrapReport, ImportReport, IndexOptions, IndexReport, InstallEstimate, InstallOptions,
-    InstallPlan, LocalIndex, LocalSource, RangeStats, ReadaheadStats, ReuseReport, Seed, Session,
-    SessionStats, ShiftOptions, ShiftReport, StartupProfile, StartupRange,
+    BootstrapReport, ImportReport, IndexOptions, IndexReport, InstallCoverage, InstallEstimate,
+    InstallOptions, InstallPlan, LocalIndex, LocalSource, RangeStats, ReadaheadStats, ReuseReport,
+    Seed, Session, SessionStats, ShiftOptions, ShiftReport, StartupProfile, StartupRange,
 };
 
 mod catalog;

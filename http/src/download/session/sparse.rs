@@ -6,7 +6,10 @@ const MAX: u64 = 4 * BLOCK;
 pub(super) enum Delivery<'a> {
     Normal,
     Bootstrap(&'a mut bootstrap::Transfer),
-    Probe(&'a mut Vec<(u64, u64)>),
+    Probe(
+        &'a mut Vec<(u64, u64)>,
+        Option<&'a bootstrap::planner::Placement>,
+    ),
     Planned(&'a bootstrap::planner::Step, &'a mut bootstrap::Transfer),
 }
 impl Session {
@@ -63,6 +66,18 @@ impl Session {
         while s.busy || s.paused || s.stats.active_reads != 0 {
             s = self.changed.wait(s).unwrap();
         }
+        let placement = match &delivery {
+            Delivery::Probe(_, keep) => *keep,
+            Delivery::Planned(step, _) => step.placement.as_deref(),
+            _ => None,
+        };
+        if let (Some(d), Some(layout)) = (&self.disk, placement) {
+            *d.relocated.lock().unwrap() = layout.relocated.clone();
+        }
+        let reserved = placement.map(|p| &p.hot);
+        // Planner keeps memory-only and durable extents in separate batches.
+        let memory_only = reserved.is_some_and(|keep| keep.contains(&ranges[0].offset));
+        s.reserved = reserved.cloned();
         s.busy = true;
         drop(s);
         let release = Lane(self);
@@ -70,9 +85,17 @@ impl Session {
         let mut runs: Vec<(u64, u64)> = Vec::new();
         let mut missing = Vec::new();
         for at in groups {
-            if !self.cached(at, &mut file)? {
+            let present = if reserved.is_some() && !memory_only {
+                self.cached_disk(at, &mut file, false)?
+            } else {
+                self.cached(at, &mut file)?
+            };
+            if !present {
                 missing.push(at);
             }
+        }
+        if memory_only {
+            file = None;
         }
         let groups = missing;
         let wanted: Vec<_> = if self.seed_budget.is_some() {
@@ -100,7 +123,7 @@ impl Session {
             }
             runs.push((at, end));
         }
-        if let Delivery::Probe(out) = delivery {
+        if let Delivery::Probe(out, _) = delivery {
             *out = runs;
             return Ok(());
         }
@@ -237,7 +260,10 @@ impl Session {
 pub(super) struct Lane<'a>(pub(super) &'a Session);
 impl Drop for Lane<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().busy = false;
+        let mut state = self.0.state.lock().unwrap();
+        state.reserved = None;
+        state.busy = false;
+        drop(state);
         self.0.changed.notify_all();
     }
 }

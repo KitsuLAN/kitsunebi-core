@@ -3,6 +3,7 @@ use super::*;
 use crate::update::Object;
 use scan::Extent;
 use sparse::Delivery;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
@@ -33,6 +34,18 @@ pub struct InstallEstimate {
     pub strategy: u32,
     pub fits: u32,
 }
+/// Startup payload capacity after ranking, before any network budget check.
+/// Full-file publication does not reserve cache space and returns zeros.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct InstallCoverage {
+    pub requested_bytes: u64,
+    pub disk_bytes: u64,
+    pub memory_only_bytes: u64,
+    pub deferred_bytes: u64,
+    pub slot_conflicts: u64,
+}
+
 impl InstallOptions {
     fn time(self, bytes: u64, requests: u64, decoded: u64) -> u64 {
         let duration = |n: u64, r: u64| (n as u128 * 1_000_000).div_ceil(r.max(1) as u128);
@@ -46,7 +59,55 @@ impl InstallOptions {
         us.min(u64::MAX as u128) as u64
     }
 }
+#[derive(Default)]
+pub(crate) struct Placement {
+    pub(crate) hot: Arc<HashSet<u64>>,
+    pub(crate) relocated: Arc<HashMap<u64, u64>>,
+}
+
+impl Placement {
+    fn ranked(
+        disk: Option<&Disk>,
+        rows: &[StartupRange],
+        coverage: &mut InstallCoverage,
+    ) -> (Self, Vec<Vec<Extent>>) {
+        let slots = disk.map_or(0, |d| d.slots as usize);
+        let (durable, rest) = rows.split_at(rows.len().min(slots));
+        let (hot, deferred) = rest.split_at(rest.len().min(HOT));
+        let bytes = |part: &[StartupRange]| part.iter().map(|r| r.len).sum::<u64>();
+        coverage.requested_bytes = bytes(rows);
+        coverage.disk_bytes = bytes(durable);
+        coverage.memory_only_bytes = bytes(hot);
+        coverage.deferred_bytes = bytes(deferred);
+
+        // Reserve primary slots before moving colliding groups. Only the ranked
+        // prefix occupies disk space. Placement is independent of hash iteration order.
+        let mut layout = Self::default();
+        if let Some(d) = disk {
+            let mut used = HashSet::new();
+            let spills: Vec<_> = durable
+                .iter()
+                .filter(|r| !used.insert(d.slot(r.offset)))
+                .map(|r| r.offset)
+                .collect();
+            let free = (0..d.slots).filter(|n| !used.contains(n));
+            layout.relocated = Arc::new(spills.into_iter().zip(free).collect());
+            used.extend(rest.iter().map(|r| d.slot(r.offset)));
+            coverage.slot_conflicts = (rows.len() - used.len()) as u64;
+        }
+        layout.hot = Arc::new(hot.iter().map(|r| r.offset).collect());
+        // Rescue any memory-only hits before the durable batches reuse their disk slots.
+        let batches = hot
+            .chunks(64)
+            .chain(durable.chunks(64))
+            .map(|part| part.iter().map(|r| extent(r.offset, r.len)).collect())
+            .collect();
+        (layout, batches)
+    }
+}
+
 pub(crate) struct Step {
+    pub(crate) placement: Option<Arc<Placement>>,
     ranges: Vec<Extent>,
     pub(crate) runs: Vec<(u64, u64)>,
     pub(crate) frame: Option<Range<u64>>,
@@ -76,6 +137,7 @@ pub struct InstallPlan {
     steps: Vec<Step>,
     transfer: Transfer,
     estimate: InstallEstimate,
+    coverage: InstallCoverage,
     alternative: Option<Alternative>,
 }
 fn transfer(budget: u64) -> Transfer {
@@ -136,14 +198,18 @@ impl Session {
         if base_memory > options.memory_budget {
             return Err(Error::Limit);
         }
+        let mut coverage = InstallCoverage::default();
+        let mut placement = None;
+        let mut memory_bytes = base_memory;
         let batches: Vec<Vec<Extent>> = if let Some((profile, budget)) = profile {
             let rows = profile.ranked(Some((self.root, self.size)), budget);
-            if base_memory + rows.len() as u64 * 256 > options.memory_budget {
+            memory_bytes += rows.len() as u64 * 256;
+            if memory_bytes > options.memory_budget {
                 return Err(Error::Limit);
             }
-            rows.chunks(64)
-                .map(|part| part.iter().map(|r| extent(r.offset, r.len)).collect())
-                .collect()
+            let (layout, batches) = Placement::ranked(self.disk.as_ref(), &rows, &mut coverage);
+            placement = Some(Arc::new(layout));
+            batches
         } else {
             (0..count)
                 .map(|i| vec![extent(i * BLOCK, BLOCK.min(self.size - i * BLOCK))])
@@ -152,12 +218,7 @@ impl Session {
         let mut e = InstallEstimate {
             selected_bytes: batches.iter().flatten().map(|r| r.len).sum(),
             temp_bytes: if full { self.size } else { 0 },
-            memory_bytes: base_memory
-                + if full {
-                    0
-                } else {
-                    batches.iter().flatten().count() as u64 * 256
-                },
+            memory_bytes,
             ..Default::default()
         };
         if !progress(0, e.selected_bytes) {
@@ -172,8 +233,14 @@ impl Session {
         let mut done = 0;
         for ranges in batches {
             let mut runs = Vec::new();
-            self.warm_ranges(&ranges, token, |_, _| true, Delivery::Probe(&mut runs))?;
+            self.warm_ranges(
+                &ranges,
+                token,
+                |_, _| true,
+                Delivery::Probe(&mut runs, placement.as_deref()),
+            )?;
             let step = Step {
+                placement: placement.clone(),
                 ranges,
                 runs,
                 frame: None,
@@ -379,6 +446,7 @@ impl Session {
             steps,
             transfer: stream,
             estimate: e,
+            coverage,
             alternative,
         })
     }
@@ -557,6 +625,9 @@ impl Session {
     }
 }
 impl InstallPlan {
+    pub fn coverage(&self) -> InstallCoverage {
+        self.coverage
+    }
     pub fn estimate(&self) -> InstallEstimate {
         self.estimate
     }

@@ -196,7 +196,7 @@ unsafe extern "C" fn kn_prefetch_bootstrap(
     })
 }
 
-use kitsunebi_http::{InstallEstimate, InstallOptions, InstallPlan};
+use kitsunebi_http::{InstallCoverage, InstallEstimate, InstallOptions, InstallPlan};
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kn_plan_install(
     s: Option<&Session>,
@@ -231,6 +231,13 @@ unsafe extern "C" fn kn_plan_install(
             |d, t| cb.is_none_or(|f| f(context, d, t) != 0),
         )
     })
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_install_coverage_get(
+    plan: Option<&InstallPlan>,
+    out: Out<'_, InstallCoverage>,
+) -> Status {
+    output(out, || Ok(plan.ok_or(Error::Invalid)?.coverage()))
 }
 #[unsafe(no_mangle)]
 extern "C" fn kn_install_estimate_get(

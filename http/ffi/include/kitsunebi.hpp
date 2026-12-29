@@ -318,6 +318,11 @@ public:
             std::unique_ptr<kn_install_plan, decltype(&kn_install_plan_free)> plan_;
             explicit InstallPlan(kn_install_plan* p) : plan_(p, kn_install_plan_free) {}
         public:
+            kn_install_coverage coverage() const {
+                kn_install_coverage out{};
+                detail::check(kn_install_coverage_get(plan_.get(), &out));
+                return out;
+            }
             kn_install_estimate estimate() const {
                 kn_install_estimate out{};
                 detail::check(kn_install_estimate_get(plan_.get(), &out));
