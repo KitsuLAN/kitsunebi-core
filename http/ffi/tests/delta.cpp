@@ -14,6 +14,29 @@ static kn_blob object(const std::string& hex, const char* size) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 7) {
+        kitsunebi::Client client(argv[1]);
+        auto previous = object(argv[2], "16384");
+        auto intermediate = object(argv[3], "16384");
+        auto session = client.session(object(argv[4], "16384"), 0);
+        kn_install_options opts{1<<20, 1<<20, 8<<20, 0, 1000000, 0, 100000000};
+        kn_hash key{};
+        key.bytes[0] = 17;
+        kn_delivery_target pinned{};
+        pinned.root = object(argv[4], "16384").root;
+        pinned.size = 16384;
+        const auto stage = std::string(argv[6]) + ".stage";
+        using Journal = kitsunebi::DeliveryJournal;
+        Journal sparse(Journal::Packed{64}, stage, 42, key);
+        Journal journal(Journal::Compact{}, stage, 42, key);
+        auto plan = journal.plan_chain(session, pinned, opts, previous, argv[5], {intermediate});
+        auto steps = plan.chain_steps();
+        assert(plan.estimate().strategy == KN_INSTALL_CHAIN && steps.size() == 2);
+        assert(steps[0].to.size == intermediate.size && steps[1].patch.size > 0);
+        plan.execute(session, argv[6]);
+        std::cout << "KND1 two-hop plan OK\n";
+        return 0;
+    }
     if (argc != 10) return 2;
     const auto previous = object(argv[1], argv[2]);
     const auto target = object(argv[3], argv[4]);

@@ -222,7 +222,7 @@ impl Offer {
     ) -> Result<Self> {
         let source = match e.strategy {
             1 if e.frames > 0 && e.temp_bytes >= target.size => Source::Kbi1,
-            2 => Source::Knd1,
+            2 | 5 => Source::Knd1,
             3 => Source::Knm1,
             4 => Source::Bootstrap,
             _ => return Err(Error::Invalid),

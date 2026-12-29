@@ -152,3 +152,55 @@ unsafe extern "C" fn kn_delivery_journal_stage(
         result
     })
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_delivery_journal_open_packed(
+    dir: *const c_char,
+    installation: u64,
+    key: Option<&Hash>,
+    capacity: u64,
+    out: Out<'_, *mut Journal>,
+) -> Status {
+    handle(out, || {
+        Journal::open_packed(
+            Path::new(unsafe { string(dir)? }),
+            installation,
+            key.ok_or(Error::Invalid)?.bytes,
+            capacity,
+        )
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_plan_chain_resumable(
+    s: Option<&Session>,
+    j: Option<&Journal>,
+    target: Object,
+    opts: Option<&kitsunebi_http::InstallOptions>,
+    old: Option<&Blob>,
+    source: *const c_char,
+    versions: *const Blob,
+    n: usize,
+    cb: Option<Progress>,
+    context: *mut c_void,
+    out: Out<'_, *mut InstallPlan>,
+) -> Status {
+    handle(out, || {
+        if n > 6 {
+            return Err(Error::Limit);
+        }
+        let old = old.ok_or(Error::Invalid)?;
+        let nodes: Vec<_> = unsafe { array(versions, n)? }
+            .iter()
+            .map(|b| (b.root.bytes, b.size))
+            .collect();
+        s.ok_or(Error::Invalid)?.plan_chain_resumable(
+            j.ok_or(Error::Invalid)?,
+            target.into(),
+            *opts.ok_or(Error::Invalid)?,
+            (old.root.bytes, old.size),
+            Path::new(unsafe { string(source)? }),
+            &nodes,
+            |d, t| cb.is_none_or(|f| f(context, d, t) != 0),
+        )
+    })
+}

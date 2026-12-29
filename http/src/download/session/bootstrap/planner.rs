@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
+mod chain;
 use crate::update::Object;
 use scan::Extent;
 use sparse::Delivery;
@@ -484,6 +485,7 @@ fn steps_cost(o: InstallOptions, bytes: u64, requests: u64, count: u64) -> bool 
 }
 
 enum Alternative {
+    Chain(chain::Chain),
     Patch(Option<(Object, PathBuf)>, Object, String),
     Map(
         crate::update::Update,
@@ -656,7 +658,10 @@ impl InstallPlan {
         token: Option<&str>,
         progress: impl FnMut(u64, u64) -> bool,
     ) -> Result<()> {
-        self.execute_timed(s, destination, token, progress, None)
+        let commit = self.chain_commit()?;
+        self.execute_timed(s, destination, token, progress, None)?;
+        commit();
+        Ok(())
     }
 
     pub(crate) fn execute_timed(
@@ -686,6 +691,7 @@ impl InstallPlan {
                 s.check_download_access(token)?
             }
             match route {
+                Alternative::Chain(c) => return c.execute(s, dest, token, progress),
                 Alternative::Patch(source, patch, route) => {
                     if let Some((old, path)) = source {
                         if !matches_source(path, *old)? {

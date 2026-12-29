@@ -1930,3 +1930,72 @@ mod peers {
         }
     }
 }
+
+#[test]
+fn global_chain_to_packed_journal() {
+    use super::chain::{edge, id, opts, versions};
+    let (a, b, c) = versions();
+    let t = target(&c);
+    let (ab, p) = edge(&a, &b);
+    let (bc, q) = edge(&b, &c);
+    let (base, log) = server(vec![
+        (200, ab),
+        (404, vec![]),
+        (200, bc),
+        (200, answer(&p, 0, p.len())),
+        (200, answer(&q, 0, q.len())),
+    ]);
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("live");
+    fs::write(&path, &a).unwrap();
+    let s = public_session(&base, dir.path(), &c);
+    let queue = InstallQueue::new(1, 32 << 20, 0).unwrap();
+    let ex = Executor::new(&queue, REV, [(t, &s)]).unwrap();
+    let compact =
+        Journal::open_compact(&dir.path().join("chain"), REV.installation, [3; 32]).unwrap();
+    let pack =
+        Journal::open_packed(&dir.path().join("packed"), REV.installation, [3; 32], 5).unwrap();
+    let install = s
+        .plan_chain_resumable(&compact, t, opts(), id(&a), &path, &[id(&b)], |_, _| true)
+        .unwrap();
+    let e = install.estimate();
+    let inputs = [RouteInput::Install {
+        plan: &install,
+        scratch: dir.path(),
+        disk_read: t.size,
+        seeks: 1,
+    }];
+    let mut route = settings(t, &inputs);
+    route.policy.paid_metadata = e.metadata_bytes;
+    route.policy.latency_us = 0;
+    let desired = pending(&[req(t, 0, c.len(), 1)]);
+    let work = pack.resume(&desired, None).unwrap();
+    let mut limits = shared(e.metadata_bytes + e.transfer_bytes);
+    limits.buffer = 32 << 20;
+    let preview = ex.preview_set(&work, &[route], limits).unwrap();
+    let quote = &preview.selected.as_ref().unwrap().routes[&t];
+    assert_eq!(quote.source, Some(Source::Knd1));
+    assert_eq!(quote.work.decode, t.size * 2);
+    let mut report = global::AdaptiveReport::default();
+    let options = global::Adaptive {
+        parallel: global::Parallel { limits, workers: 1 },
+        every_steps: 1,
+        max_updates: 1,
+    };
+    ex.stage_set(
+        &pack,
+        &work,
+        &[route],
+        options,
+        5 * (G as u64 + 64),
+        &Default::default(),
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(pack.resume(&desired, None).unwrap().estimate().pending, 0);
+    assert_eq!(pack.read_group(t, 4 * G as u64).unwrap(), c[4 * G..]);
+    assert_eq!(fs::read(&path).unwrap(), a);
+    pack.publish(&queue, REV, t, &path, None).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), c);
+    assert_eq!(log.join().unwrap().len(), 5);
+}

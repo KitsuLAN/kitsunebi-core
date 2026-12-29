@@ -383,3 +383,4 @@ pub use history::History;
 
 mod journal;
 pub use journal::Journal;
+pub(crate) use journal::checkpoints::Checkpoints;

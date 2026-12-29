@@ -372,7 +372,7 @@ typedef struct {
     uint64_t network_budget, disk_budget, memory_budget, tree_bytes;
     uint64_t bytes_per_second, latency_us, decode_bytes_per_second;
 } kn_install_options;
-enum { KN_INSTALL_DIRECT=0, KN_INSTALL_INDEXED=1, KN_INSTALL_DELTA=2, KN_INSTALL_MAP=3, KN_INSTALL_BOOTSTRAP=4 };
+enum { KN_INSTALL_DIRECT=0, KN_INSTALL_INDEXED=1, KN_INSTALL_DELTA=2, KN_INSTALL_MAP=3, KN_INSTALL_BOOTSTRAP=4, KN_INSTALL_CHAIN=5 };
 typedef struct {
     uint64_t selected_bytes, local_bytes, metadata_bytes, planning_requests;
     uint64_t transfer_bytes, transfer_requests, frames, temp_bytes, memory_bytes, estimated_us;
@@ -381,6 +381,16 @@ typedef struct {
 kn_result kn_plan_install(const kn_session *, const char *passport, const kn_install_options *,
     const kn_profile *, uint64_t selected, const kn_blob *previous, const char *source,
     kn_progress, void *, kn_install_plan **out);
+/* Optional complete-object planner. At most six pinned intermediate objects
+   in release order, excluding both endpoints. Use kn_install_execute/free.
+   Full download has no steps. A direct patch has one step. */
+#define KN_HAS_INSTALL_CHAIN 1
+typedef struct { kn_blob from, to, patch; } kn_chain_step;
+kn_result kn_plan_chain(const kn_session *, const char *passport, const kn_install_options *,
+    const kn_blob *previous, const char *source, const kn_blob *intermediates, size_t count,
+    kn_progress, void *, kn_install_plan **out);
+kn_result kn_install_chain_count(const kn_install_plan *, size_t *);
+kn_result kn_install_chain_step(const kn_install_plan *, size_t index, kn_chain_step *);
 /* Startup only. Payload bytes, excluding proofs. A full publication returns zeros.
    selected_bytes = disk_bytes + memory_only_bytes. fits checks admitted work only. */
 typedef struct {
@@ -713,6 +723,16 @@ kn_result kn_delivery_journal_open_compact(const char *directory, uint64_t insta
 kn_result kn_delivery_journal_migrate(const kn_delivery_journal *, const kn_queue *,
                                       kn_delivery_revision, kn_delivery_target,
                                       const kn_delivery_cancel *);
+/* Dense fixed-size slots shared across all public targets of an installation. */
+#define KN_HAS_PACKED_JOURNAL 1
+kn_result kn_delivery_journal_open_packed(const char *directory, uint64_t installation,
+    const kn_hash *secret, uint64_t capacity_groups, kn_delivery_journal **);
+/* KNJ2 only, public objects. Repeat planning after each interruption. */
+#define KN_HAS_RESUMABLE_CHAIN 1
+kn_result kn_plan_chain_resumable(const kn_session *, const kn_delivery_journal *,
+    kn_delivery_target, const kn_install_options *, const kn_blob *previous,
+    const char *source, const kn_blob *intermediates, size_t count,
+    kn_progress, void *, kn_install_plan **out);
 void kn_delivery_journal_free(kn_delivery_journal *);
 kn_result kn_delivery_journal_resume(const kn_delivery_journal *, const kn_delivery_plan *,
                                      const kn_delivery_cancel *, kn_delivery_plan **);

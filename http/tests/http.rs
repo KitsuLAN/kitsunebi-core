@@ -3803,3 +3803,6 @@ mod bittorrent;
 
 #[path = "http/routing.rs"]
 mod routing;
+
+#[path = "http/chain.rs"]
+mod chain;

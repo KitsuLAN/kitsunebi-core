@@ -166,7 +166,9 @@ struct ParallelReport {
 
 class DeliveryPlan;
 class InstallQueue;
+class DeliveryJournal;
 class Client {
+    friend class DeliveryJournal;
     explicit Client(kn_client* raw) { client_.reset(raw); }
 
 
@@ -239,6 +241,7 @@ public:
     class Wss;
 #endif
     class Session {
+        friend class DeliveryJournal;
 #ifdef KN_WSS
         friend class Wss;
 #endif
@@ -325,11 +328,20 @@ public:
         }
 
         class InstallPlan {
+            friend class DeliveryJournal;
             friend class DeliveryPlan;
             friend class Session;
             std::unique_ptr<kn_install_plan, decltype(&kn_install_plan_free)> plan_;
             explicit InstallPlan(kn_install_plan* p) : plan_(p, kn_install_plan_free) {}
         public:
+            std::vector<kn_chain_step> chain_steps() const {
+                size_t count = 0;
+                detail::check(kn_install_chain_count(plan_.get(), &count));
+                std::vector<kn_chain_step> steps(count);
+                for (size_t i = 0; i < count; ++i)
+                    detail::check(kn_install_chain_step(plan_.get(), i, &steps[i]));
+                return steps;
+            }
             kn_install_coverage coverage() const {
                 kn_install_coverage out{};
                 detail::check(kn_install_coverage_get(plan_.get(), &out));
@@ -351,6 +363,18 @@ public:
                 detail::check(status);
             }
         };
+        InstallPlan plan_chain(const kn_install_options& opts, const kn_blob& previous,
+                const std::string& source, const std::vector<kn_blob>& intermediates,
+                const Progress& progress = {}, const std::string& passport = {}) const {
+            kn_install_plan* out = nullptr;
+            Callback cb{progress, {}};
+            auto status = kn_plan_chain(handle_.get(), passport.empty()?nullptr:detail::text(passport),
+                &opts, &previous, detail::text(source), intermediates.data(), intermediates.size(),
+                progress?Callback::invoke:nullptr, &cb, &out);
+            if (cb.failure) std::rethrow_exception(cb.failure);
+            detail::check(status);
+            return InstallPlan(out);
+        }
         InstallPlan plan_install(const kn_install_options& opts,
                 const StartupProfile* profile = nullptr, uint64_t selected = 0,
                 const kn_blob* previous = nullptr, const std::string& source = {},
@@ -1284,6 +1308,25 @@ class DeliveryJournal {
     std::unique_ptr<kn_delivery_journal, decltype(&kn_delivery_journal_free)>
         journal_{nullptr, kn_delivery_journal_free};
 public:
+    struct Packed { uint64_t capacity_groups; };
+    DeliveryJournal(Packed packed, const std::string& directory, uint64_t installation, const kn_hash& secret) {
+        kn_delivery_journal* p = nullptr;
+        detail::check(kn_delivery_journal_open_packed(detail::text(directory), installation, &secret,
+            packed.capacity_groups, &p));
+        journal_.reset(p);
+    }
+    Client::Session::InstallPlan plan_chain(const Client::Session& session, kn_delivery_target target,
+            const kn_install_options& opts, const kn_blob& previous, const std::string& source,
+            const std::vector<kn_blob>& intermediates, const Progress& progress = {}) const {
+        kn_install_plan* out = nullptr;
+        Client::Callback cb{progress, {}};
+        auto status = kn_plan_chain_resumable(session.handle_.get(), journal_.get(), target,
+            &opts, &previous, detail::text(source), intermediates.data(), intermediates.size(),
+            progress?Client::Callback::invoke:nullptr, &cb, &out);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(status);
+        return Client::Session::InstallPlan(out);
+    }
     struct Compact {};
     DeliveryJournal(Compact, const std::string& directory, uint64_t installation, const kn_hash& secret) {
         kn_delivery_journal* p = nullptr;

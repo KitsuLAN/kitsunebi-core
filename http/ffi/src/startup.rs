@@ -379,3 +379,71 @@ unsafe extern "C" fn kn_session_from_index(
         Ok(s)
     })
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_plan_chain(
+    s: Option<&Session>,
+    token: *const c_char,
+    opts: Option<&InstallOptions>,
+    old: Option<&Blob>,
+    source: *const c_char,
+    versions: *const Blob,
+    n: usize,
+    cb: Option<Progress>,
+    context: *mut c_void,
+    out: Out<'_, *mut InstallPlan>,
+) -> Status {
+    handle(out, || {
+        if n > 6 {
+            return Err(Error::Limit);
+        }
+        let old = old.ok_or(Error::Invalid)?;
+        let nodes: Vec<_> = unsafe { install::array(versions, n)? }
+            .iter()
+            .map(|b| (b.root.bytes, b.size))
+            .collect();
+        s.ok_or(Error::Invalid)?.plan_chain(
+            *opts.ok_or(Error::Invalid)?,
+            (old.root.bytes, old.size),
+            Path::new(unsafe { string(source)? }),
+            &nodes,
+            if token.is_null() {
+                None
+            } else {
+                Some(unsafe { string(token)? })
+            },
+            |d, t| cb.is_none_or(|f| f(context, d, t) != 0),
+        )
+    })
+}
+
+#[repr(C)]
+struct ChainStep {
+    from: Blob,
+    to: Blob,
+    patch: Blob,
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_install_chain_count(plan: Option<&InstallPlan>, out: Out<'_, usize>) -> Status {
+    output(out, || Ok(plan.ok_or(Error::Invalid)?.chain_steps().len()))
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_install_chain_step(
+    plan: Option<&InstallPlan>,
+    i: usize,
+    out: Out<'_, ChainStep>,
+) -> Status {
+    output(out, || {
+        let steps = plan.ok_or(Error::Invalid)?.chain_steps();
+        let &(a, b, p) = steps.get(i).ok_or(Error::Invalid)?;
+        let blob = |(bytes, size)| Blob {
+            root: Hash { bytes },
+            size,
+        };
+        Ok(ChainStep {
+            from: blob(a),
+            to: blob(b),
+            patch: blob(p),
+        })
+    })
+}

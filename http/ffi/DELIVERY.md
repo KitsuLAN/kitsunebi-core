@@ -252,3 +252,12 @@ c++ -std=c++17 -Wall -Wextra -Werror -Iffi/include ffi/tests/peer.cpp -Ltarget/d
 KN_TEST_ROUTED=1 python3 ffi/tests/peer.py target/debug/peer-test
 python3 ffi/tests/peer.py target/debug/peer-test
 ```
+
+### Разреженный старт и цепочки обновлений
+
+Для ограниченного набора групп используйте
+[DeliveryJournal::Packed](../JOURNAL.md#knj3-для-разреженного-старта).
+Для [возобновления цепочки через KNJ2](../INSTALL_PLAN.md#этап-52-возобновление-цепочки-и-план-набора)
+передайте публичную сессию в DeliveryJournal::plan_chain. Результат с
+непустым chain_steps можно включить в набор через DeliveryPlan::install.
+Примеры приведены в [journal.cpp](examples/journal.cpp) и [delta.cpp](tests/delta.cpp).

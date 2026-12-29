@@ -11,6 +11,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub(crate) mod checkpoints;
+mod packed;
+
 const TAG: u64 = 32;
 const SLOT: u64 = G + TAG;
 
@@ -19,7 +22,9 @@ pub struct Journal {
     installation: u64,
     key: [u8; 32],
     busy: Mutex<()>,
+    chains: checkpoints::Locks,
     compact: bool,
+    pack: Option<packed::Pack>,
 }
 
 fn check(cancel: Option<&Cancellation>) -> Result<()> {
@@ -147,9 +152,29 @@ impl Journal {
             installation,
             key,
             busy: Mutex::new(()),
+            chains: Default::default(),
             compact: false,
+            pack: None,
         })
     }
+    /// One dense file per installation, independent of target offsets.
+    /// Capacity is measured in groups across all targets.
+    pub fn open_packed(
+        directory: &Path,
+        installation: u64,
+        key: [u8; 32],
+        capacity: u64,
+    ) -> Result<Self> {
+        let mut j = Self::open(directory, installation, key)?;
+        j.pack = Some(packed::Pack::open(
+            &j.directory,
+            installation,
+            &key,
+            capacity,
+        )?);
+        Ok(j)
+    }
+
     /// Stage directly in the future file. Publication consumes it by rename.
     pub fn open_compact(directory: &Path, installation: u64, key: [u8; 32]) -> Result<Self> {
         let mut journal = Self::open(directory, installation, key)?;
@@ -250,6 +275,7 @@ impl Journal {
         let revision = request.revision();
         self.revision(revision)?;
         active()?;
+        let mut free = self.pack.as_ref().map_or(0, packed::Pack::available);
         let mut runs = request.runs().to_vec();
         runs.sort_unstable_by_key(|r| (r.target, r.offset));
         let mut verified: Vec<Verified> = Vec::new();
@@ -258,23 +284,43 @@ impl Journal {
             active()?;
             let target = group[0].target;
             let (path, key) = self.object(target)?;
-            let Some(mut file) = Records::open(&path, self.compact, false)? else {
-                continue;
+            let mut file = if self.pack.is_none() {
+                Records::open(&path, self.compact, false)?
+            } else {
+                None
             };
-            let size = file.data.metadata()?.len();
+            if file.is_none() && self.pack.is_none() {
+                continue;
+            }
+            let size = file
+                .as_ref()
+                .map(|f| f.data.metadata().map(|m| m.len()))
+                .transpose()?
+                .unwrap_or(0);
             for run in group {
                 for at in (run.offset..run.offset + run.len).step_by(G as usize) {
                     active()?;
                     let len = G.min(target.size - at);
-                    let record_end = if self.compact {
-                        at + len
+                    let data = &mut buf[..len as usize];
+                    let valid = if let Some(pack) = &self.pack {
+                        if !pack.contains(&key, at) {
+                            free = free.checked_sub(1).ok_or(Error::Limit)?;
+                            false
+                        } else {
+                            pack.read(&key, at, data)?
+                        }
                     } else {
-                        position(at)? + len + TAG
+                        let end = if self.compact {
+                            at + len
+                        } else {
+                            position(at)? + len + TAG
+                        };
+                        if end > size {
+                            break;
+                        }
+                        file.as_mut().ok_or(Error::Invalid)?.read(&key, at, data)?
                     };
-                    if record_end > size {
-                        break;
-                    }
-                    if file.read(&key, at, &mut buf[..len as usize])? {
+                    if valid {
                         if let Some(last) = verified
                             .last_mut()
                             .filter(|v| v.target == target && v.offset + v.len == at)
@@ -299,8 +345,16 @@ impl Journal {
                 ranges: &verified,
             },
         )?;
-        let mut bytes = restored.estimate.pending;
+        let mut bytes = if self.pack.is_some() {
+            0
+        } else {
+            restored.estimate.pending
+        };
         for run in restored.runs().iter().filter(|r| !r.verified) {
+            if self.pack.is_some() {
+                add(&mut bytes, run.len.div_ceil(G) * packed::STRIDE)?;
+                continue;
+            }
             position(run.offset + run.len - 1)?;
             add(&mut bytes, run.len.div_ceil(G) * TAG)?;
         }
@@ -315,6 +369,9 @@ impl Journal {
             return Err(Error::Invalid);
         }
         let (path, key) = self.object(t)?;
+        if let Some(pack) = &self.pack {
+            return pack.write(&key, at, data);
+        }
         Records::open(&path, self.compact, true)?
             .ok_or(Error::Integrity)?
             .write(&key, at, data)
@@ -328,7 +385,11 @@ impl Journal {
         }
         let (path, key) = self.object(t)?;
         let mut data = vec![0; G.min(t.size - at) as usize];
-        if !Records::existing(&path, self.compact)?.read(&key, at, &mut data)? {
+        let valid = match &self.pack {
+            Some(pack) => pack.read(&key, at, &mut data)?,
+            None => Records::existing(&path, self.compact)?.read(&key, at, &mut data)?,
+        };
+        if !valid {
             return Err(Error::Integrity);
         }
         Ok(data)
@@ -367,15 +428,23 @@ impl Journal {
             Some(NamedTempFile::new_in(&parent)?)
         };
         if t.size > 0 {
-            let mut f = Records::existing(&path, self.compact)?;
-            if consume && f.data.metadata()?.len() != t.size {
+            let mut f = if self.pack.is_none() {
+                Some(Records::existing(&path, self.compact)?)
+            } else {
+                None
+            };
+            if consume && f.as_ref().ok_or(Error::Invalid)?.data.metadata()?.len() != t.size {
                 return Err(Error::Integrity);
             }
             let mut buf = vec![0; G as usize];
             for at in (0..t.size).step_by(G as usize) {
                 check(cancel)?;
                 let data = &mut buf[..G.min(t.size - at) as usize];
-                if !f.read(&key, at, data)? {
+                let valid = match &self.pack {
+                    Some(pack) => pack.read(&key, at, data)?,
+                    None => f.as_mut().ok_or(Error::Invalid)?.read(&key, at, data)?,
+                };
+                if !valid {
                     return Err(Error::Integrity);
                 }
                 hash.update(data);

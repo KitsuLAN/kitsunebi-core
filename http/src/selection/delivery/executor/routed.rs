@@ -368,6 +368,7 @@ impl<'a> Executor<'a> {
                     if !plan.routed_full(s) {
                         return Err(Error::Stale);
                     }
+                    plan.chain_binding(self.revision.installation, t)?;
                     let e = plan.estimate();
                     if e.strategy == 1
                         && !original
@@ -379,6 +380,13 @@ impl<'a> Executor<'a> {
                     }
                     super::super::add(&mut metadata, e.metadata_bytes)?;
                     let mut o = Offer::installation(self.revision, t, e, *disk_read, *seeks)?;
+                    for (_, to, patch) in plan.chain_steps() {
+                        if to.0 != t.root {
+                            super::super::add(&mut o.work.decode, to.1)?;
+                            super::super::add(&mut o.work.verify, to.1)?;
+                        }
+                        super::super::add(&mut o.work.verify, patch.1)?;
+                    }
                     o.work.buffer = o.work.buffer.max(G.min(t.size));
                     o
                 }
@@ -561,6 +569,7 @@ impl<'a> Executor<'a> {
                     let _permit = sink.permit(r, offer.work.buffer)?;
                     let dir = tempfile::tempdir_in(scratch)?;
                     let path = dir.path().join("object");
+                    let commit = plan.chain_commit()?;
                     let result = if plan.route_source_available()? {
                         sink.charge(offer.work.network()?, policy.network_budget)?;
                         plan.execute_timed(
@@ -597,6 +606,7 @@ impl<'a> Executor<'a> {
                             sink.send(at, dst)?;
                         }
                     }
+                    commit();
                     break;
                 }
             }
