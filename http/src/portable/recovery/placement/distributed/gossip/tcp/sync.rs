@@ -88,3 +88,48 @@ impl Node<'_> {
         Ok(())
     }
 }
+
+impl Node<'_> {
+    // The signed hellos bind the campaign and policy before any catalog bytes.
+    pub(super) fn sync_catalog(&self, link: &mut Link<'_>) -> Result<()> {
+        let route = &self.routes[0];
+        let local = route.catalog.export()?;
+        let digest = blake3::hash(&local);
+        link.send(digest.as_bytes())?;
+        let mut other = [0; 32];
+        link.recv(&mut other)?;
+        if digest.as_bytes() == &other {
+            return Ok(());
+        }
+        const MAX: usize = 16 * 1024;
+        if local.len() > MAX {
+            return Err(Error::Limit);
+        }
+        link.send(&(local.len() as u32).to_le_bytes())?;
+        link.send(&local)?;
+        let mut size = [0; 4];
+        link.recv(&mut size)?;
+        let size = u32::from_le_bytes(size) as usize;
+        if !(1..=MAX).contains(&size) {
+            return Err(Error::Limit);
+        }
+        let mut remote = vec![0; size];
+        link.recv(&mut remote)?;
+        if blake3::hash(&remote).as_bytes() != &other {
+            return Err(Error::Integrity);
+        }
+        link.wait()?;
+        let (_, seq, root) = &self.gossip.release;
+        route
+            .catalog
+            .reconcile(&remote, &route.policy, *seq, *root)?;
+        // Both sides must accept the same snapshot before inventory exchange.
+        let agreed = blake3::hash(&route.catalog.export()?);
+        link.send(agreed.as_bytes())?;
+        link.recv(&mut other)?;
+        if agreed.as_bytes() != &other {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+}

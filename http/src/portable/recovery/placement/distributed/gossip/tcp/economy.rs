@@ -5,10 +5,29 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Receipts {
     // Sender index within one policy head, keyed separately per destination.
+    cursor: BTreeMap<String, usize>,
     entries: BTreeMap<(String, usize), ([u8; 32], i64)>,
 }
 
 impl Receipts {
+    // Keep ordered contact streams intact. Rotate the remaining inventory
+    // budget even if the first publishers issue another heartbeat every round.
+    pub(super) fn select(&mut self, peer: &str, offers: &mut Vec<Offer>, now: i64, ttl: i64) {
+        offers.retain(|o| !self.known(peer, o, now, ttl));
+        if offers.len() <= MAX_ITEMS {
+            return;
+        }
+        let start = self.cursor.get(peer).copied().unwrap_or_default();
+        offers.sort_by_key(|o| match o.kind {
+            Kind::Inventory(i, _) => 1 + (i + MAX_MEMBERS - start) % MAX_MEMBERS,
+            _ => 0,
+        });
+        offers.truncate(MAX_ITEMS);
+        if let Some(Kind::Inventory(i, _)) = offers.last().map(|o| o.kind) {
+            self.cursor.insert(peer.to_owned(), (i + 1) % MAX_MEMBERS);
+        }
+    }
+
     pub(super) fn known(&self, peer: &str, offer: &Offer, now: i64, ttl: i64) -> bool {
         let Kind::Inventory(i, _) = offer.kind else {
             return false;
@@ -114,6 +133,47 @@ pub(super) fn trim(site: &mut Keeper, cancel: &mut impl FnMut() -> bool) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hundred_changing_reports_share_bounded_offers_with_contacts() {
+        let mut history = Receipts::default();
+        let mut seen = BTreeSet::new();
+        for round in 1..=3 {
+            let mut list: Vec<_> = (0..100)
+                .map(|i| Offer {
+                    kind: Kind::Inventory(i, round),
+                    len: LIMIT,
+                    digest: [255; 32],
+                })
+                .collect();
+            for k in 0..OBJECTS {
+                list.push(Offer {
+                    kind: Kind::Card(k),
+                    len: CARD,
+                    digest: [255; 32],
+                });
+                for serial in 1..=5 {
+                    list.push(Offer {
+                        kind: Kind::Contact(k, serial),
+                        len: MAX_FILE,
+                        digest: [255; 32],
+                    });
+                }
+            }
+            history.select("peer", &mut list, 42, 12);
+            assert_eq!(list.len(), MAX_ITEMS);
+            assert!(serde_json::to_vec(&list).unwrap().len() <= 16384);
+            for (idx, o) in list.iter().enumerate() {
+                match o.kind {
+                    Kind::Inventory(i, _) => {
+                        seen.insert(i);
+                    }
+                    Kind::Card(k) => assert_eq!(idx, k * 6),
+                    Kind::Contact(k, s) => assert_eq!(idx, k * 6 + s as usize),
+                }
+            }
+        }
+        assert_eq!(seen.len(), 100);
+    }
     #[test]
     fn receipts_expire_and_do_not_hide_changes() {
         let mut a = Receipts::default();

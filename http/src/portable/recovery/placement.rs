@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 type Identity = ([u8; 32], u64);
+// One bit per participant or distinct failure domain. Ballots use seven bits.
+const MAX_MEMBERS: usize = 100;
+const _: () = assert!(MAX_MEMBERS <= u128::BITS as usize && MAX_MEMBERS <= 127);
 const OBJECTS: usize = PARITY + 1;
 
 /// Slot zero is the original object. Slots 1..=4 are KNE1 lanes 0..=3.
@@ -273,8 +276,8 @@ pub struct Placement {
 // A stripe is lost when five of its real symbols disappear. Absent symbols
 // start with mask zero. Shortened data positions are known constants, so
 // never include them in the five. Find the smallest union of five masks.
-fn cut(masks: &[u64]) -> u64 {
-    fn visit(rest: &[u64], need: usize, union: u64, best: &mut u64) {
+fn cut(masks: &[u128]) -> u128 {
+    fn visit(rest: &[u128], need: usize, union: u128, best: &mut u128) {
         if union.count_ones() >= best.count_ones() {
             return;
         }
@@ -286,7 +289,7 @@ fn cut(masks: &[u64]) -> u64 {
             visit(&rest[i + 1..], need - 1, union | rest[i], best);
         }
     }
-    let mut sorted = [0u64; DATA + PARITY];
+    let mut sorted = [0u128; DATA + PARITY];
     let row = &mut sorted[..masks.len()];
     row.copy_from_slice(masks);
     row.sort_unstable_by_key(|m| m.count_ones());
@@ -306,12 +309,12 @@ fn cut(masks: &[u64]) -> u64 {
 
 struct Stripe {
     pieces: Vec<(usize, Vec<u64>)>,
-    owners: Vec<u64>,
-    domains: Vec<u64>,
+    owners: Vec<u128>,
+    domains: Vec<u128>,
 }
 
 impl Stripe {
-    fn new(index: u64, members: &[Volunteer], domain_bits: &[u64]) -> Self {
+    fn new(index: u64, members: &[Volunteer], domain_bits: &[u128]) -> Self {
         let size = members[0].archive.0[0].1;
         let first = index * DATA as u64;
         let end = (first + DATA as u64).min(size.div_ceil(G));
@@ -348,9 +351,9 @@ impl Stripe {
 }
 
 #[derive(Default)]
-struct Weakest(Option<(u64, u64)>);
+struct Weakest(Option<(u64, u128)>);
 impl Weakest {
-    fn update(&mut self, stripe: u64, failed: u64) {
+    fn update(&mut self, stripe: u64, failed: u128) {
         if self
             .0
             .is_none_or(|(_, old)| old.count_ones() > failed.count_ones())
@@ -388,7 +391,11 @@ fn plan_inner(
     copies_only: bool,
     mut cancel: impl FnMut() -> bool,
 ) -> Result<Placement> {
-    if members.is_empty() || members.len() > 33 || goal.participants > 32 || goal.domains > 32 {
+    if members.is_empty()
+        || members.len() > MAX_MEMBERS
+        || goal.participants as usize >= MAX_MEMBERS
+        || goal.domains as usize >= MAX_MEMBERS
+    {
         return Err(Error::Invalid);
     }
     members.sort_by(|x, y| x.id.cmp(&y.id));
@@ -407,7 +414,7 @@ fn plan_inner(
         .collect();
     let bits: Vec<_> = members
         .iter()
-        .map(|m| 1u64 << domains.binary_search(&m.domain).unwrap())
+        .map(|m| 1u128 << domains.binary_search(&m.domain).unwrap())
         .collect();
     let original = members.clone();
     let mut before = Weakest::default();
@@ -443,7 +450,7 @@ fn plan_inner(
                     continue;
                 }
                 for (p, v) in members.iter().enumerate() {
-                    let owner = 1u64 << p;
+                    let owner = 1u128 << p;
                     let bit = if domain_failure { bits[p] } else { owner };
                     if loss & bit != 0 {
                         continue;
@@ -530,6 +537,31 @@ mod tests {
         Archive::new([1; 32], n, &lanes).unwrap()
     }
     #[test]
+    fn wide_placement_cuts_include_high_participants_and_domains() {
+        let archive = set(G);
+        let mut members = Vec::new();
+        for i in 0..=100 {
+            let id = format!("k{i:03}");
+            let mut member = archive.volunteer(&id, &id, 1 << 20).unwrap();
+            member.coverage[0].mark(0);
+            members.push(member);
+        }
+        let goal = Goal {
+            participants: 99,
+            domains: 99,
+        };
+        assert!(matches!(
+            plan(members.clone(), goal, || false),
+            Err(Error::Invalid)
+        ));
+        members.pop();
+        let p = plan(members, goal, || false).unwrap();
+        assert!(p.observed.meets(goal));
+        assert_eq!(p.observed.participants.lost.len(), 100);
+        assert_eq!(p.observed.domains.lost[99], "k099");
+    }
+
+    #[test]
     fn placement_cuts_match_exhaustive_loss_sets() {
         let mut seed = 69u64;
         for count in 5..=14 {
@@ -537,17 +569,17 @@ mod tests {
                 let masks: Vec<_> = (0..count)
                     .map(|_| {
                         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                        (seed >> 32) & 127
+                        u128::from((seed >> 32) & 127)
                     })
                     .collect();
                 let witness = cut(&masks);
-                let fatal = |loss: u64| masks.iter().filter(|&&m| m & !loss == 0).count() >= 5;
+                let fatal = |loss: u128| masks.iter().filter(|&&m| m & !loss == 0).count() >= 5;
                 assert!(fatal(witness));
                 assert_eq!(
                     witness.count_ones(),
-                    (0u64..128)
+                    (0u128..128)
                         .filter(|&loss| fatal(loss))
-                        .map(u64::count_ones)
+                        .map(u128::count_ones)
                         .min()
                         .unwrap()
                 );

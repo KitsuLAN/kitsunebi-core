@@ -142,7 +142,7 @@ impl Gossip<'_> {
         let domains: BTreeSet<_> = keepers.iter().map(|m| &m.domain).collect();
         let masks: Vec<_> = keepers
             .iter()
-            .map(|m| 1u64 << domains.iter().position(|d| **d == m.domain).unwrap())
+            .map(|m| 1u128 << domains.iter().position(|d| **d == m.domain).unwrap())
             .collect();
         let goal = self.campaign.goal;
         for i in 0..keepers[0].archive.0[0].1.div_ceil(STRIPE) {
@@ -168,7 +168,7 @@ impl Gossip<'_> {
         link: &mut Link<'_>,
     ) -> Result<bool> {
         let mut keepers = Vec::new();
-        let mut until = self.campaign.expires;
+        let mut until = self.term[1];
         for p in &self.peers {
             if !self.stores(p) {
                 continue;
@@ -650,7 +650,7 @@ impl Node<'_> {
                 // A receipt can cross a second boundary after the connection starts.
                 // Re-read the local clock, never widen the accepted remote timestamp.
                 let received = clock();
-                if received < now || received >= g.campaign.expires {
+                if received < now || received >= g.term[1] {
                     return Err(Error::Stale);
                 }
                 now = received;

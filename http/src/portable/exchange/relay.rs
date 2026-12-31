@@ -263,7 +263,7 @@ impl Relay<'_> {
 
     fn resolve(&self, h: Hash, n: u64) -> Result<(Journal, u32)> {
         self.validate(self.routing.peers.first().ok_or(Error::Invalid)?)?;
-        let (p, _) = self.catalog.inspect(&self.policy)?;
+        let p = self.catalog.relay_pointer(&self.policy)?;
         let j = self.journal(&p)?;
         let objects = graph(
             p.manifest.ok_or(Error::Stale)?,

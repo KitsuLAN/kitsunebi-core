@@ -81,13 +81,72 @@ impl Assembly {
     pub fn deliver(
         &mut self,
         plan: Plan<'_>,
+        progress: impl FnMut(Report) -> bool,
+    ) -> Result<Outcome> {
+        self.pass(plan, progress, false, |_, _, _| Ok(()))
+    }
+
+    /// Public objects only. Cache and local inputs, HTTP (including mirrors),
+    /// LAN, peers, KNE1, then KNT1. Newly mounted media can unlock another stripe.
+    /// Returns partial coverage under the same budgets as deliver.
+    #[cfg(feature = "recovery")]
+    pub fn deliver_resilient(
+        &mut self,
+        plan: Plan<'_>,
+        lanes: &[recovery::Source<'_>],
+        progress: impl FnMut(Report) -> bool,
+    ) -> Result<(Outcome, recovery::Recovery)> {
+        if lanes.len() > 4 {
+            return Err(Error::Limit);
+        }
+        let dirs = plan.media;
+        let mut repair = recovery::Recovery::default();
+        let out = self.pass(plan, progress, true, |assembly, out, progress| {
+            if !lanes.is_empty() && assembly.report.missing_bytes != 0 {
+                repair = assembly.recover(lanes, &mut *progress)?;
+            }
+            let before = assembly.report.media_bytes;
+            for dir in dirs {
+                if assembly.report.missing_bytes == 0 {
+                    break;
+                }
+                match assembly.scan(dir, &mut *progress) {
+                    Ok(_) => (),
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        out.failed_routes += 1;
+                        out.last_error = Some(Error::Io(e));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            out.media_bytes = assembly.report.media_bytes - before;
+            if out.media_bytes > 0 && !lanes.is_empty() && assembly.report.missing_bytes != 0 {
+                let mut next = assembly.recover(lanes, progress)?;
+                next.restored_bytes += repair.restored_bytes;
+                next.restored_groups += repair.restored_groups;
+                next.rejected_candidates += repair.rejected_candidates;
+                repair = next;
+            }
+            repair.missing_bytes = assembly.report.missing_bytes;
+            Ok(())
+        })?;
+        Ok((out, repair))
+    }
+
+    fn pass(
+        &mut self,
+        plan: Plan<'_>,
         mut progress: impl FnMut(Report) -> bool,
+        resilient: bool,
+        finish: impl FnOnce(&mut Self, &mut Outcome, &mut dyn FnMut(Report) -> bool) -> Result<()>,
     ) -> Result<Outcome> {
         if plan.routes.len() > 64 || plan.media.len() > 64 {
             return Err(Error::Limit);
         }
         for &r in plan.routes {
-            if !r.session().matches_public(self.root, self.size) {
+            if !r.session().matches_public(self.root, self.size)
+                || (resilient && matches!(r, Route::Local(s) if !s.external_backend()))
+            {
                 return Err(Error::Invalid);
             }
             #[cfg(feature = "bittorrent")]
@@ -144,7 +203,7 @@ impl Assembly {
             }
         }
         let before = self.report.media_bytes;
-        for dir in plan.media {
+        for dir in if resilient { &[][..] } else { plan.media } {
             if self.report.missing_bytes == 0 {
                 break;
             }
@@ -152,7 +211,17 @@ impl Assembly {
         }
         out.media_bytes = self.report.media_bytes - before;
         let mut routes = plan.routes.to_vec();
-        routes.sort_by_key(|r| r.rank(plan.priority));
+        if resilient {
+            routes.sort_by_key(|r| match r {
+                Route::Local(_) => 0,
+                Route::Http(_) => 1,
+                Route::Lan(_) => 2,
+                #[cfg(feature = "bittorrent")]
+                Route::Peer(..) => 3,
+            });
+        } else {
+            routes.sort_by_key(|r| r.rank(plan.priority));
+        }
         for (i, r) in routes.iter().enumerate() {
             if self.report.missing_bytes == 0 {
                 break;
@@ -247,10 +316,28 @@ impl Assembly {
                     out.reads += 1;
                     out.charged_bytes += len;
                 }
+                let counter = match r {
+                    Route::Local(_) => &mut out.local_bytes,
+                    Route::Lan(_) => &mut out.lan_bytes,
+                    Route::Http(_) => &mut out.http_bytes,
+                    #[cfg(feature = "bittorrent")]
+                    Route::Peer(..) => unreachable!(),
+                };
                 let bytes = match session.read_checked(at..end, None, false, None) {
                     Ok(bytes) if bytes.len() as u64 == len => bytes,
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(e @ (Error::Withdrawn(_) | Error::Status(401 | 403))) if resilient => {
+                        return Err(e);
+                    }
                     failure => {
+                        if resilient {
+                            for (pos, data) in session.verified_hot(at..end) {
+                                check(self.report)?;
+                                self.store(pos, &data)?;
+                                *counter += data.len() as u64;
+                                self.report.session_bytes += data.len() as u64;
+                            }
+                        }
                         out.last_error = Some(failure.err().unwrap_or(Error::Integrity));
                         out.failed_routes += 1;
                         break;
@@ -258,16 +345,11 @@ impl Assembly {
                 };
                 self.store(at, &bytes)?;
                 self.report.session_bytes += len;
-                match r {
-                    Route::Local(_) => out.local_bytes += len,
-                    Route::Lan(_) => out.lan_bytes += len,
-                    Route::Http(_) => out.http_bytes += len,
-                    #[cfg(feature = "bittorrent")]
-                    Route::Peer(..) => unreachable!(),
-                }
+                *counter += len;
                 at = end;
             }
         }
+        finish(self, &mut out, &mut |report| check(report).is_ok())?;
         check(self.report)?;
         out.missing_bytes = self.report.missing_bytes;
         if let Some(relay) = plan.relay {

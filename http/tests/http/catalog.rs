@@ -287,3 +287,60 @@ fn discovery_catalog_intersects_policy_and_accepts_explicit_local_event() {
 
 #[path = "exchange.rs"]
 mod exchange;
+
+#[cfg(feature = "recovery")]
+#[test]
+fn archive_permit_is_scoped_and_offline_only() {
+    let dir = tempdir().unwrap();
+    let cat = catalog(&dir);
+    let root = *blake3::hash(b"one").as_bytes();
+    let grant = Catalog::sign_archive_permit(&key(), "demo", 1, root, 300).unwrap();
+    let list = contacts(1, &["https://example.org"]);
+    let old = package(&pointer(1, Some("one")), &list);
+    cat.import(&old).unwrap();
+    let view = cat.archive_view(&grant).unwrap();
+    let mut rules = policy(&[]);
+    rules.now = 299;
+    assert_eq!(view.preserved_release(&rules).unwrap(), (root, 1, 300));
+    assert!(matches!(view.inspect(&rules), Err(Error::Stale)));
+    assert!(matches!(cat.inspect(&rules), Err(Error::Stale)));
+    for (name, seq, hash) in [("other", 1, root), ("demo", 2, root), ("demo", 1, [0; 32])] {
+        let bad = Catalog::sign_archive_permit(&key(), name, seq, hash, 300).unwrap();
+        assert!(matches!(cat.archive_view(&bad), Err(Error::Stale)));
+    }
+    let wrong =
+        Catalog::sign_archive_permit(&SigningKey::from_bytes(&[1; 32]), "demo", 1, root, 300)
+            .unwrap();
+    assert!(matches!(cat.archive_view(&wrong), Err(Error::Integrity)));
+    assert!(matches!(
+        cat.archive_view(&grant[..107]),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        Catalog::new(dir.path(), &issuer(), "private", "demo")
+            .unwrap()
+            .archive_view(&grant),
+        Err(Error::Invalid)
+    ));
+    for (now, release, sources) in [(99, 1, 1), (300, 1, 1), (150, 2, 1), (150, 1, 2)] {
+        let p = Policy {
+            now,
+            minimum_release: release,
+            minimum_sources: sources,
+            ..rules.clone()
+        };
+        assert!(matches!(view.preserved_release(&p), Err(Error::Stale)));
+    }
+    cat.import(&package(&pointer(2, Some("one")), &list))
+        .unwrap();
+    assert!(matches!(view.preserved_release(&rules), Err(Error::Stale)));
+    assert!(matches!(cat.import(&old), Err(Error::Stale)));
+    assert!(matches!(
+        cat.import(&package(&pointer(3, None), "")),
+        Err(Error::Withdrawn(3))
+    ));
+    assert!(matches!(
+        view.preserved_release(&rules),
+        Err(Error::Withdrawn(3))
+    ));
+}

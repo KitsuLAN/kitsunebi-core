@@ -35,6 +35,14 @@ int main(int argc, char **argv) {
     secret.bytes[0]=1;
     kn_assembly *a=NULL;
     assert(kn_assembly_resume(argv[1],target,argv[2],1,&secret,4,NULL,NULL,&a).code==KN_OK);
+    kn_sdk_info sdk={0};
+    assert(kn_sdk_query(&sdk).code==KN_OK && (sdk.features & KN_FEATURE_RESILIENT));
+    kn_portable_plan plan={0};
+    kn_resilient_outcome result={0};
+    assert(kn_assembly_deliver_resilient(a,&plan,NULL,1,NULL,NULL,&result).code==KN_INVALID);
+    assert(kn_assembly_deliver_resilient(a,&plan,NULL,0,NULL,NULL,&result).code==KN_OK);
+    assert(result.delivery.missing_bytes==13 && result.recovery.missing_bytes==13);
+    assert(!result.delivery.queued && !result.delivery.reads);
     size_t slot=99;
     assert(kn_keeper_attach(sites,0,a,&slot).code==KN_INVALID);
     assert(kn_assembly_retain_proofs(a,4096).code==KN_OK);

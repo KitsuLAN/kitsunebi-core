@@ -100,7 +100,7 @@ unsafe extern "C" fn kn_placement_plan(
     out: Out<'_, *mut Placement>,
 ) -> Status {
     handle(out, || {
-        if members.is_null() || !(1..=33).contains(&n) {
+        if members.is_null() || !(1..=100).contains(&n) {
             return Err(Error::Invalid);
         }
         let mut list = Vec::with_capacity(n);
@@ -136,10 +136,10 @@ extern "C" fn kn_placement_summary(p: Option<&Placement>, out: Out<'_, Summary>)
     })
 }
 #[repr(C)]
-pub(super) struct Loss {
+pub(super) struct Loss<const N: usize = 33> {
     stripe: u64,
     n: usize,
-    names: [[u8; 129]; 33],
+    names: [[u8; 129]; N],
 }
 #[unsafe(no_mangle)]
 extern "C" fn kn_placement_loss(
@@ -148,26 +148,43 @@ extern "C" fn kn_placement_loss(
     domains: u32,
     out: Out<'_, Loss>,
 ) -> Status {
-    output(out, || {
-        let p = p.ok_or(Error::Invalid)?;
-        let r = match projected {
-            0 => &p.observed,
-            1 => &p.projected,
-            _ => return Err(Error::Invalid),
-        };
-        let f: &Failure = match domains {
-            0 => &r.participants,
-            1 => &r.domains,
-            _ => return Err(Error::Invalid),
-        };
-        Ok(loss(f))
-    })
+    output(out, || risk(p, projected, domains))
 }
-pub(super) fn loss(f: &Failure) -> Loss {
+#[unsafe(no_mangle)]
+extern "C" fn kn_placement_loss_wide(
+    p: Option<&Placement>,
+    projected: u32,
+    domains: u32,
+    out: Out<'_, Loss<100>>,
+) -> Status {
+    output(out, || risk(p, projected, domains))
+}
+fn risk<const N: usize>(
+    p: Option<&Placement>,
+    projected: u32,
+    domains: u32,
+) -> Result<Loss<N>, Error> {
+    let p = p.ok_or(Error::Invalid)?;
+    let r = match projected {
+        0 => &p.observed,
+        1 => &p.projected,
+        _ => return Err(Error::Invalid),
+    };
+    let f: &Failure = match domains {
+        0 => &r.participants,
+        1 => &r.domains,
+        _ => return Err(Error::Invalid),
+    };
+    if f.lost.len() > N {
+        return Err(Error::Limit);
+    }
+    Ok(loss(f))
+}
+pub(super) fn loss<const N: usize>(f: &Failure) -> Loss<N> {
     let mut loss = Loss {
         stripe: f.stripe,
         n: f.lost.len(),
-        names: [[0; 129]; 33],
+        names: [[0; 129]; N],
     };
     for (dst, s) in loss.names.iter_mut().zip(&f.lost) {
         dst[..s.len()].copy_from_slice(s.as_bytes());

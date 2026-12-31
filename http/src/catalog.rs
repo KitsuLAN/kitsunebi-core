@@ -11,6 +11,9 @@ use std::{
     sync::Mutex,
 };
 
+#[cfg(feature = "recovery")]
+mod archive;
+
 const TOKEN: usize = 4096;
 const LIST: u64 = 1024 * 1024;
 static STATE: Mutex<()> = Mutex::new(());
@@ -40,6 +43,8 @@ pub struct Catalog {
     name: String,
     pointer: PathBuf,
     sources: PathBuf,
+    #[cfg(feature = "recovery")]
+    grant: Option<archive::Grant>,
 }
 
 /// Local policy, never deserialized from a contact file. Unix seconds.
@@ -127,6 +132,8 @@ impl Catalog {
             name: name.into(),
             pointer: key(&[issuer, namespace, name]),
             sources: key(&[issuer, namespace]),
+            #[cfg(feature = "recovery")]
+            grant: None,
         })
     }
 
@@ -340,6 +347,21 @@ impl Catalog {
             .into_owned()
     }
 
+    #[cfg(feature = "recovery")]
+    pub(crate) fn has_grant(&self) -> bool {
+        self.grant.is_some()
+    }
+
+    pub(crate) fn relay_pointer(&self, policy: &Policy<'_>) -> Result<Pointer> {
+        #[cfg(feature = "recovery")]
+        if self.has_grant() {
+            let p = self.offline(None, policy)?.pointer;
+            p.manifest.ok_or(Error::Withdrawn(p.seq))?;
+            return Ok(p);
+        }
+        Ok(self.inspect(policy)?.0)
+    }
+
     pub(crate) fn offline(
         &self,
         remote: Option<(&str, &str)>,
@@ -379,12 +401,21 @@ impl Catalog {
         }
         let (s, sources) = self.select::<Sources>(lists)?;
         self.advances(&self.sources, &s)?;
+        #[cfg(feature = "recovery")]
+        let autonomous = self
+            .grant
+            .as_ref()
+            .map(|g| g.check(&pointer))
+            .transpose()?
+            .is_some_and(|until| policy.now < until);
+        #[cfg(not(feature = "recovery"))]
+        let autonomous = false;
         if pointer.seq < policy.minimum_release
             || s.seq < policy.minimum_sources
             || pointer.issued_at > policy.now
             || s.issued_at < 0
             || s.issued_at > policy.now
-            || policy.now.abs_diff(s.issued_at) > policy.max_age
+            || (!autonomous && policy.now.abs_diff(s.issued_at) > policy.max_age)
         {
             return Err(Error::Stale);
         }
@@ -394,6 +425,31 @@ impl Catalog {
             sources,
             incoming,
         })
+    }
+
+    // A neighbor may refresh the signed source list but cannot switch
+    // this running campaign to another release. offline persists withdrawals.
+    #[cfg(feature = "swarm-tcp")]
+    pub(crate) fn reconcile(
+        &self,
+        raw: &[u8],
+        policy: &Policy<'_>,
+        seq: u64,
+        root: [u8; 32],
+    ) -> Result<()> {
+        let e: Envelope = serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
+        if e.format != "kitsunebi-contacts/1" || e.pointer.len() > TOKEN || e.sources.len() > TOKEN
+        {
+            return Err(Error::Invalid);
+        }
+        let doc = self.offline(Some((&e.pointer, &e.sources)), policy)?;
+        if doc.pointer.manifest.is_none() {
+            return Err(Error::Withdrawn(doc.pointer.seq));
+        }
+        if !doc.incoming || doc.pointer.seq != seq || doc.pointer.manifest != Some(root) {
+            return Err(Error::Stale);
+        }
+        self.accept_offline(&doc)
     }
 
     pub(crate) fn accept_offline(&self, doc: &Offline) -> Result<()> {

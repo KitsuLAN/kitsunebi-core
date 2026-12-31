@@ -40,6 +40,8 @@ struct Peer {
 
 struct Record {
     #[cfg(feature = "swarm-tcp")]
+    at: i64,
+    #[cfg(feature = "swarm-tcp")]
     current_handoff: bool,
     #[cfg(feature = "swarm-tcp")]
     ballot: Option<quorum::Ballot>,
@@ -98,6 +100,8 @@ pub struct Gossip<'a> {
     publisher: Option<[u8; 32]>,
     permissions: Option<Permissions>,
     campaign: &'a Campaign,
+    community: bool,
+    term: [i64; 2],
     owner: String,
     state: PathBuf,
     peers: Vec<Peer>,
@@ -114,7 +118,7 @@ impl<'a> Gossip<'a> {
         keys: &BTreeMap<String, [u8; 32]>,
         ttl: u32,
     ) -> Result<Self> {
-        Self::open_inner(campaign, relay, state, keys, ttl, None)
+        Self::open_inner(campaign, relay, state, keys, ttl, None, false)
     }
 
     /// Pin the complete ACL in the signed inventory and TLS exchange scope.
@@ -126,7 +130,21 @@ impl<'a> Gossip<'a> {
         ttl: u32,
         permissions: Permissions,
     ) -> Result<Self> {
-        Self::open_inner(campaign, relay, state, keys, ttl, Some(permissions))
+        Self::open_inner(campaign, relay, state, keys, ttl, Some(permissions), false)
+    }
+
+    /// Locally opt in to a pinned public archive with majority governance.
+    /// Only a trusted initial roster is accepted. Keep a separate state directory.
+    pub fn open_archive(
+        campaign: &'a Campaign,
+        relay: &Relay<'_>,
+        state: &Path,
+        keys: &BTreeMap<String, [u8; 32]>,
+        ttl: u32,
+        permissions: Permissions,
+    ) -> Result<Self> {
+        permissions.council()?;
+        Self::open_inner(campaign, relay, state, keys, ttl, Some(permissions), true)
     }
 
     fn open_inner(
@@ -136,11 +154,13 @@ impl<'a> Gossip<'a> {
         keys: &BTreeMap<String, [u8; 32]>,
         ttl: u32,
         permissions: Option<Permissions>,
+        community: bool,
     ) -> Result<Self> {
         let (release, members, key) = campaign.base_roster(
             relay,
             state,
             permissions.is_some() && state.join("policy-1").try_exists()?,
+            community,
         )?;
         if ttl == 0 || ttl > 2592000 || keys.len() != members.len() {
             return Err(Error::Invalid);
@@ -152,7 +172,13 @@ impl<'a> Gossip<'a> {
         let mut publisher = None;
         if let Some(acl) = &permissions {
             acl.validate()?;
-            let (pointer, _) = relay.catalog.inspect(&relay.policy)?;
+            let pointer = relay.catalog.relay_pointer(&relay.policy)?;
+            if community {
+                if pointer.namespace != "public" {
+                    return Err(Error::Invalid);
+                }
+                hash.update(b"Kitsunebi/community-archive/1\0");
+            }
             let issuer = pointer
                 .issuer
                 .strip_prefix("kitsulan:")
@@ -199,6 +225,8 @@ impl<'a> Gossip<'a> {
             publisher,
             permissions,
             campaign,
+            community,
+            term: [campaign.opens, campaign.expires],
             owner: relay.routing.id.clone(),
             state,
             peers,
@@ -233,7 +261,7 @@ impl<'a> Gossip<'a> {
     fn now(&self, relay: &Relay<'_>) -> Result<i64> {
         let now = relay.policy.now;
         if relay.routing.id != self.owner
-            || !(self.campaign.opens..self.campaign.expires).contains(&now)
+            || !(self.term[0]..self.term[1]).contains(&now)
             || relay.repair_release(&self.campaign.keepers[0].archive)? != self.release
         {
             return Err(Error::Stale);
@@ -264,7 +292,12 @@ impl<'a> Gossip<'a> {
         if counter == 0 || at < self.campaign.opens || at > now {
             return Err(Error::Stale);
         }
-        let until = at.saturating_add(self.ttl).min(self.campaign.expires);
+        // Retain the sequence floor across terms, never resurrect old coverage.
+        let until = if at < self.term[0] {
+            self.term[0]
+        } else {
+            at.saturating_add(self.ttl).min(self.term[1])
+        };
         let mut member = peer.member.clone();
         let mut snapshot = &b[16..];
         #[cfg(feature = "swarm-tcp")]
@@ -297,6 +330,8 @@ impl<'a> Gossip<'a> {
         let rank = (counter, *blake3::hash(msg).as_bytes());
         Ok(Record {
             #[cfg(feature = "swarm-tcp")]
+            at,
+            #[cfg(feature = "swarm-tcp")]
             current_handoff,
             #[cfg(feature = "swarm-tcp")]
             ballot,
@@ -319,8 +354,19 @@ impl<'a> Gossip<'a> {
         relay: &Relay<'_>,
         site: &Keeper,
         key: &SigningKey,
-        mut cancel: impl FnMut() -> bool,
+        cancel: impl FnMut() -> bool,
     ) -> Result<u64> {
+        self.announce_observed(relay, site, key, cancel)
+            .map(|(seq, _)| seq)
+    }
+
+    fn announce_observed(
+        &self,
+        relay: &Relay<'_>,
+        site: &Keeper,
+        key: &SigningKey,
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<(u64, Volunteer)> {
         let now = self.now(relay)?;
         let peer = self
             .peers
@@ -377,7 +423,7 @@ impl<'a> Gossip<'a> {
         save(&self.state, &peer.file, &msg)?;
         #[cfg(feature = "swarm-tcp")]
         self.prune_ballot(previous.as_ref(), now)?;
-        Ok(next)
+        Ok((next, m))
     }
 
     /// Reconcile with one carrier, forwarding third-party records unchanged.
@@ -446,7 +492,7 @@ impl<'a> Gossip<'a> {
         let mut keepers = Vec::new();
         let mut helpers = Vec::new();
         let mut files = Vec::new();
-        let mut expires = self.campaign.expires;
+        let mut expires = self.term[1];
         let mut view = blake3::Hasher::new();
         view.update(&self.head);
         if self.permissions.is_some() {

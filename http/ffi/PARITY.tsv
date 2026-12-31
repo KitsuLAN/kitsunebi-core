@@ -104,6 +104,9 @@ Subscription::ack	api	kn_subscription_ack
 Subscription::cursor	api	kn_subscription_cursor
 Subscription::poll	api	kn_subscription_poll
 Subscription::renew	api	kn_subscription_renew
+catalog::Catalog::archive_view	api	kn_archive_view
+catalog::Catalog::preserved_release	api	kn_archive_preserved_release
+catalog::Catalog::sign_archive_permit	api	kn_archive_sign_permit
 catalog::Catalog::export	api	kn_catalog_export
 catalog::Catalog::import	api	kn_catalog_import
 catalog::Catalog::inspect	api	kn_catalog_inspect
@@ -176,6 +179,7 @@ lan::ScopedIp::is_loopback	external	-
 lan::ScopedIp::to_ip_addr	external	-
 portable::Assembly::checkpoint	api	kn_assembly_checkpoint
 portable::Assembly::deliver	api	kn_assembly_deliver
+portable::Assembly::deliver_resilient	api	kn_assembly_deliver_resilient
 portable::Assembly::fill	api	kn_assembly_fill
 portable::Assembly::new	api	kn_assembly_new
 portable::Assembly::publish	api	kn_assembly_publish
@@ -216,12 +220,12 @@ portable::recovery::placement::Volunteer::observe	api	kn_volunteer_observe
 portable::recovery::placement::Volunteer::snapshot	api	kn_volunteer_snapshot
 portable::recovery::placement::distributed::Campaign::announce	api	kn_campaign_announce
 portable::recovery::placement::distributed::Campaign::seal	api	kn_campaign_seal
-portable::recovery::placement::distributed::Work::absent	composed	kn_work_info
+portable::recovery::placement::distributed::Work::absent	composed	kn_work_info kn_work_info_wide
 portable::recovery::placement::distributed::Work::assignment	composed	kn_work_placement
-portable::recovery::placement::distributed::Work::copies_only	composed	kn_work_info
-portable::recovery::placement::distributed::Work::expires	composed	kn_work_info
-portable::recovery::placement::distributed::Work::fingerprint	composed	kn_work_info
-portable::recovery::placement::distributed::Work::helper	composed	kn_work_info
+portable::recovery::placement::distributed::Work::copies_only	composed	kn_work_info kn_work_info_wide
+portable::recovery::placement::distributed::Work::expires	composed	kn_work_info kn_work_info_wide
+portable::recovery::placement::distributed::Work::fingerprint	composed	kn_work_info kn_work_info_wide
+portable::recovery::placement::distributed::Work::helper	composed	kn_work_info kn_work_info_wide
 portable::recovery::placement::distributed::Work::meet	api	kn_work_meet
 portable::recovery::placement::distributed::Work::placement	api	kn_work_placement
 portable::recovery::placement::distributed::Work::rebuild	api	kn_work_rebuild
@@ -243,18 +247,24 @@ portable::recovery::placement::distributed::gossip::Gossip::lease	api	kn_gossip_
 portable::recovery::placement::distributed::gossip::Gossip::member	composed	kn_gossip_inspect
 portable::recovery::placement::distributed::gossip::Gossip::members	composed	kn_gossip_inspect
 portable::recovery::placement::distributed::gossip::Gossip::open	api	kn_gossip_open
+portable::recovery::placement::distributed::gossip::Gossip::open_archive	api	kn_gossip_open
 portable::recovery::placement::distributed::gossip::Gossip::open_restricted	composed	kn_gossip_open
 portable::recovery::placement::distributed::gossip::Gossip::permissions	composed	kn_gossip_inspect
 portable::recovery::placement::distributed::gossip::Gossip::policy_head	composed	kn_gossip_tip
 portable::recovery::placement::distributed::gossip::Gossip::quorum_status	composed	kn_gossip_state
 portable::recovery::placement::distributed::gossip::Gossip::refresh_permissions	api	kn_gossip_refresh
 portable::recovery::placement::distributed::gossip::Gossip::require_checkpoint	api	kn_gossip_require_checkpoint
+portable::recovery::placement::distributed::gossip::Gossip::renew	api	kn_gossip_renew
 portable::recovery::placement::distributed::gossip::Gossip::revision	composed	kn_gossip_tip
 portable::recovery::placement::distributed::gossip::Gossip::seal_for_readers	api	kn_gossip_seal_readers kn_gossip_seal_stream
 portable::recovery::placement::distributed::gossip::Handoff::quorum	composed	kn_gossip_inspect
+portable::recovery::placement::distributed::gossip::Gossip::term	api	kn_gossip_inspect
 portable::recovery::placement::distributed::gossip::Permissions::allows	composed	kn_gossip_rights
+portable::recovery::placement::distributed::gossip::Permissions::archive_decision	api	kn_swarm_archive_decision
 portable::recovery::placement::distributed::gossip::Permissions::check_manager	composed	kn_swarm_check_acl
 portable::recovery::placement::distributed::gossip::Permissions::sign_change	api	kn_swarm_sign_change
+portable::recovery::placement::distributed::gossip::Permissions::sign_renewal	api	kn_swarm_sign_renewal
+portable::recovery::placement::distributed::gossip::Permissions::sign_archive_renewal	api	kn_swarm_sign_archive_renewal
 portable::recovery::placement::distributed::gossip::Permissions::sign_update	composed	kn_swarm_sign_change
 portable::recovery::placement::distributed::gossip::Permissions::validate	api	kn_swarm_check_acl
 portable::recovery::placement::distributed::gossip::SigningKey::as_bytes	external	-
@@ -268,6 +278,7 @@ portable::recovery::placement::distributed::gossip::SigningKey::verify	external	
 portable::recovery::placement::distributed::gossip::SigningKey::verify_strict	external	-
 portable::recovery::placement::distributed::gossip::SigningKey::verifying_key	api	kn_swarm_public
 portable::recovery::placement::distributed::gossip::tcp::Node::advance	api	kn_node_advance
+portable::recovery::placement::distributed::gossip::tcp::Node::enable_lan_discovery	api	kn_node_enable_lan_discovery
 portable::recovery::placement::distributed::gossip::tcp::Node::exchange	api	kn_node_exchange
 portable::recovery::placement::distributed::gossip::tcp::Node::new	api	kn_gossip_tcp
 portable::recovery::placement::distributed::gossip::tcp::Node::require_tls	composed	kn_gossip_tcp
@@ -285,7 +296,7 @@ portable::recovery::placement::maintenance::Keeper::into_assemblies	composed	kn_
 portable::recovery::placement::maintenance::Keeper::new	api	kn_keepers_new
 portable::recovery::placement::maintenance::Keeper::packed_bytes	composed	kn_keeper_info
 portable::recovery::placement::maintenance::Keeper::seed_file	api	kn_keeper_seed
-portable::recovery::placement::maintenance::maintain	api	kn_keepers_maintain
+portable::recovery::placement::maintenance::maintain	api	kn_keepers_maintain kn_keepers_maintain_wide
 portable::recovery::placement::plan	api	kn_placement_plan
 queue::InstallQueue::adaptive_stats	api	kn_queue_adaptive_stats
 queue::InstallQueue::balance_stats	api	kn_queue_balance_stats

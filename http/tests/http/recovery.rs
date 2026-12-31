@@ -152,8 +152,33 @@ fn kne1_packed_partial_lanes_no_full_copy() {
     }
     let mut a = mk(4, root, size);
     a.scan(usb.path(), |_| true).unwrap();
+    let mut independent = mk(5, root, size);
+    independent.scan(usb.path(), |_| true).unwrap();
     usb.close().unwrap();
     let sources: Vec<_> = shares.iter().map(Source::Packed).collect();
+    // No original, media, complete lanes or reachable network. Only
+    // independently authenticated records in three packed journals remain.
+    use kitsunebi_http::portable::delivery::{Plan, Priority};
+    let (out, repaired) = independent
+        .deliver_resilient(
+            Plan {
+                media: &[],
+                routes: &[],
+                priority: Priority::Urgent,
+                remote_reads: 0,
+                remote_bytes: 0,
+                relay: None,
+            },
+            &sources,
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(
+        (out.missing_bytes, out.reads, repaired.restored_groups),
+        (0, 0, 2)
+    );
+    independent.publish(|_, _| true).unwrap();
+    assert_eq!(fs::read(dir.join("out-5")).unwrap(), data);
     let result = a.recover(&sources, |_| true).unwrap();
     assert_eq!((result.restored_groups, result.missing_bytes), (2, 0));
     drop(a);
@@ -314,4 +339,64 @@ fn maintenance_streams_multiple_stripes_and_resumes_after_cancellation() {
         "maintenance multi-stripe copied {} rebuilt {} stripes {}",
         r.copied_bytes, r.rebuilt_bytes, r.stripes
     );
+}
+
+#[test]
+fn resilient_delivery_rejects_private_wrong_identity_and_denial() {
+    use kitsunebi_http::portable::delivery::{Plan, Priority, Route};
+    let d = tempdir().unwrap();
+    let (_, mut export) = fixture(d.path());
+    let (root, size) = export.identity();
+    let dest = d.path().join("installed");
+    fs::write(&dest, b"old").unwrap();
+    export
+        .write(&d.path().join("all.knt"), 0..size, |_, _| true)
+        .unwrap();
+    let (base, log) = server(vec![(403, vec![])]);
+    let client = Client::new(&base).unwrap();
+    let open = |root, access| client.blob(root, size, access).unwrap().session(0).unwrap();
+    let public = open(root, Access::Public);
+    let private = open(
+        root,
+        Access::Private {
+            issuer: "fixture",
+            owner: "alice",
+            namespace: "demo",
+            scope: "basic",
+            passport: "fixture",
+        },
+    );
+    let other = open([19; 32], Access::Public);
+    let mut job = Assembly::new(&dest, root, size).unwrap();
+    let mut run = |routes: &[Route<'_>]| {
+        job.deliver_resilient(
+            Plan {
+                media: &[d.path()],
+                routes,
+                priority: Priority::Urgent,
+                remote_bytes: size,
+                remote_reads: 3,
+                relay: None,
+            },
+            &[],
+            |_| true,
+        )
+    };
+    for route in [
+        Route::Http(&private),
+        Route::Lan(&other),
+        Route::Local(&public),
+    ] {
+        assert!(matches!(
+            run(&[Route::Http(&public), route]),
+            Err(Error::Invalid)
+        ));
+    }
+    assert!(matches!(
+        run(&[Route::Http(&public)]),
+        Err(Error::Status(403))
+    ));
+    assert_eq!(job.report().missing_bytes, size);
+    assert_eq!(fs::read(dest).unwrap(), b"old");
+    assert_eq!(log.join().unwrap().len(), 1);
 }

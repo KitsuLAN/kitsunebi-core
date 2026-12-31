@@ -67,7 +67,9 @@ impl Gossip<'_> {
         self.now(relay)?;
         self.check_tip()?;
         let acl = self.permissions.as_ref().ok_or(Error::Invalid)?;
-        if !acl.allows(actor.verifying_key().as_bytes(), right) {
+        if (self.community && right == Right::Manage)
+            || !acl.allows(actor.verifying_key().as_bytes(), right)
+        {
             return Err(Error::Invalid);
         }
         Ok(())

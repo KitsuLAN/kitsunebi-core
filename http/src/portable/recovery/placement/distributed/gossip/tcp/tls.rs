@@ -25,6 +25,7 @@ use std::{
     time::Duration,
 };
 
+const REJOIN: &[u8] = b"kitsunebi-kns1-catalog1";
 const ALPN: &[u8] = b"kitsunebi-kns1";
 fn spki(key: &VerifyingKey) -> SubjectPublicKeyInfoDer<'static> {
     public_key_to_spki(&alg_id::ED25519, key.as_bytes())
@@ -129,7 +130,13 @@ pub(super) fn connection<'a>(
     local: Arc<CertifiedKey>,
     allowed: impl Iterator<Item = &'a VerifyingKey>,
     outbound: bool,
+    reconcile: bool,
 ) -> Result<Connection> {
+    let protocols = if reconcile {
+        vec![REJOIN.to_vec(), ALPN.to_vec()]
+    } else {
+        vec![ALPN.to_vec()]
+    };
     let pins = Arc::new(Pins(allowed.map(spki).collect()));
     if pins.0.is_empty() || (outbound && pins.0.len() != 1) {
         return Err(Error::Invalid);
@@ -143,7 +150,7 @@ pub(super) fn connection<'a>(
             .with_custom_certificate_verifier(pins)
             .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(local)));
         cfg.enable_sni = false;
-        cfg.alpn_protocols = vec![ALPN.to_vec()];
+        cfg.alpn_protocols = protocols;
         cfg.resumption = Resumption::disabled();
         let name = ServerName::try_from("swarm.invalid").map_err(|_| Error::Invalid)?;
         ClientConnection::new(Arc::new(cfg), name)
@@ -155,7 +162,7 @@ pub(super) fn connection<'a>(
             .map_err(|_| Error::Invalid)?
             .with_client_cert_verifier(pins)
             .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(local)));
-        cfg.alpn_protocols = vec![ALPN.to_vec()];
+        cfg.alpn_protocols = protocols;
         cfg.send_tls13_tickets = 0;
         cfg.session_storage = Arc::new(NoServerSessionStorage {});
         ServerConnection::new(Arc::new(cfg))
@@ -206,6 +213,11 @@ impl Link<'_> {
             return self.flush_tls();
         }
     }
+    pub(super) fn reconciles(&self) -> bool {
+        self.tls
+            .as_ref()
+            .is_some_and(|conn| conn.alpn_protocol() == Some(REJOIN))
+    }
     pub(super) fn handshake(&mut self) -> Result<Vec<u8>> {
         if self.tls.is_none() {
             return Ok(vec![]);
@@ -215,7 +227,9 @@ impl Link<'_> {
             self.packet()?;
         }
         let conn = self.tls.as_ref().unwrap();
-        if conn.alpn_protocol() != Some(ALPN) || conn.peer_certificates().is_none() {
+        if !matches!(conn.alpn_protocol(), Some(ALPN | REJOIN))
+            || conn.peer_certificates().is_none()
+        {
             return Err(Error::Integrity);
         }
         let binding = conn
@@ -288,9 +302,19 @@ mod tests {
         (a, listener.accept().unwrap().0)
     }
     fn talk(socket: TcpStream, outbound: bool, own: u8, expected: u8) -> Result<Vec<u8>> {
+        talk_version(socket, outbound, own, expected, true, true)
+    }
+    fn talk_version(
+        socket: TcpStream,
+        outbound: bool,
+        own: u8,
+        expected: u8,
+        offer: bool,
+        negotiated: bool,
+    ) -> Result<Vec<u8>> {
         let secret = SigningKey::from_bytes(&[own; 32]);
         let key = SigningKey::from_bytes(&[expected; 32]).verifying_key();
-        let tls = connection(identity(&secret)?, [&key].into_iter(), outbound)?;
+        let tls = connection(identity(&secret)?, [&key].into_iter(), outbound, offer)?;
         let start = Instant::now();
         let mut stats = Stats::default();
         let mut link = Link {
@@ -304,6 +328,7 @@ mod tests {
             cancel: &mut || false,
         };
         let binding = link.handshake()?;
+        assert_eq!(link.reconciles(), negotiated);
         assert!(link.matches_identity(&key));
         assert!(!link.matches_identity(&secret.verifying_key()));
         let mut remote = [0; 4];
@@ -327,6 +352,17 @@ mod tests {
         for (client_pin, server_pin) in [(3, 1), (2, 3)] {
             let (a, b) = pair(client_pin, server_pin);
             assert!(a.is_err() && b.is_err());
+        }
+    }
+    #[test]
+    fn catalog_falls_back_to_original_tls_in_either_direction() {
+        for upgraded in [true, false] {
+            let (a, b) = endpoints();
+            let server = thread::spawn(move || talk_version(b, false, 2, 1, upgraded, false));
+            assert_eq!(
+                talk_version(a, true, 1, 2, !upgraded, false).unwrap(),
+                server.join().unwrap().unwrap()
+            );
         }
     }
     #[test]

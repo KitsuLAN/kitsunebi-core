@@ -446,57 +446,99 @@ unsafe extern "C" fn kn_assembly_deliver(
 ) -> Status {
     output(out, || {
         let a = a.ok_or(Error::Invalid)?.active()?;
-        let p = plan.ok_or(Error::Invalid)?;
-        if p.route_count > 64 || p.media_count > 64 {
-            return Err(Error::Limit);
-        }
-        let priority = match p.urgent {
-            0 => Priority::Background,
-            1 => Priority::Urgent,
-            _ => return Err(Error::Invalid),
-        };
-        let media: Vec<_> = unsafe { array(p.media, p.media_count)? }
-            .iter()
-            .map(|v| unsafe { path(*v) })
-            .collect::<Result<_, _>>()?;
-        let mut routes = Vec::new();
-        for r in unsafe { array(p.routes, p.route_count)? } {
-            let s = unsafe { r.session.as_ref() }.ok_or(Error::Invalid)?;
-            if r.kind != 3 && !r.peer.is_null() {
-                return Err(Error::Invalid);
-            }
-            routes.push(match r.kind {
-                0 => Route::Local(s),
-                1 => Route::Lan(s),
-                2 => Route::Http(s),
-                #[cfg(feature = "bittorrent")]
-                3 => Route::Peer(
-                    s,
-                    unsafe { r.peer.cast::<kitsunebi_http::PeerRoute>().as_ref() }
-                        .ok_or(Error::Invalid)?,
-                ),
-                _ => return Err(Error::Invalid),
-            });
-        }
-        let mut deliver = |r: Option<&Relay<'_>>| {
-            a.deliver(
-                Plan {
-                    media: &media,
-                    routes: &routes,
-                    priority,
-                    remote_bytes: p.bytes,
-                    remote_reads: p.reads,
-                    relay: r,
-                },
-                notify(cb, ctx),
-            )
-        };
-        let r = if p.relay.is_null() {
-            deliver(None)
-        } else {
-            unsafe { relay(p.relay.as_ref(), |r| deliver(Some(r))) }
+        unsafe { with_plan(plan, |plan| a.deliver(plan, notify(cb, ctx))) }.map(Into::into)
+    })
+}
+
+#[cfg(feature = "recovery")]
+#[repr(C)]
+struct Resilient {
+    delivery: Outcome,
+    recovery: super::recovery::Repair,
+}
+
+#[cfg(feature = "recovery")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_assembly_deliver_resilient(
+    a: *mut Job,
+    plan: Option<&Pass>,
+    inputs: *const super::recovery::Input,
+    count: usize,
+    cb: Option<Notify>,
+    ctx: *mut c_void,
+    out: Out<'_, Resilient>,
+) -> Status {
+    output(out, || {
+        let lanes = unsafe { super::recovery::sources(a, inputs, count)? };
+        let assembly = unsafe { a.as_mut() }.ok_or(Error::Invalid)?.active()?;
+        let (delivery, recovery) = unsafe {
+            with_plan(plan, |p| {
+                assembly.deliver_resilient(p, &lanes, notify(cb, ctx))
+            })
         }?;
-        Ok(Outcome {
+        Ok(Resilient {
+            delivery: delivery.into(),
+            recovery: (&recovery).into(),
+        })
+    })
+}
+
+unsafe fn with_plan<T>(
+    plan: Option<&Pass>,
+    apply: impl FnOnce(Plan<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let p = plan.ok_or(Error::Invalid)?;
+    if p.route_count > 64 || p.media_count > 64 {
+        return Err(Error::Limit);
+    }
+    let priority = match p.urgent {
+        0 => Priority::Background,
+        1 => Priority::Urgent,
+        _ => return Err(Error::Invalid),
+    };
+    let media: Vec<_> = unsafe { array(p.media, p.media_count)? }
+        .iter()
+        .map(|v| unsafe { path(*v) })
+        .collect::<Result<_, _>>()?;
+    let mut routes = Vec::new();
+    for r in unsafe { array(p.routes, p.route_count)? } {
+        let s = unsafe { r.session.as_ref() }.ok_or(Error::Invalid)?;
+        if r.kind != 3 && !r.peer.is_null() {
+            return Err(Error::Invalid);
+        }
+        routes.push(match r.kind {
+            0 => Route::Local(s),
+            1 => Route::Lan(s),
+            2 => Route::Http(s),
+            #[cfg(feature = "bittorrent")]
+            3 => Route::Peer(
+                s,
+                unsafe { r.peer.cast::<kitsunebi_http::PeerRoute>().as_ref() }
+                    .ok_or(Error::Invalid)?,
+            ),
+            _ => return Err(Error::Invalid),
+        });
+    }
+    let deliver = |relay: Option<&Relay<'_>>| {
+        apply(Plan {
+            media: &media,
+            routes: &routes,
+            priority,
+            remote_bytes: p.bytes,
+            remote_reads: p.reads,
+            relay,
+        })
+    };
+    if p.relay.is_null() {
+        deliver(None)
+    } else {
+        unsafe { relay(p.relay.as_ref(), |r| deliver(Some(r))) }
+    }
+}
+
+impl From<kitsunebi_http::portable::delivery::Outcome> for Outcome {
+    fn from(r: kitsunebi_http::portable::delivery::Outcome) -> Self {
+        Self {
             cache: r.cache_bytes,
             media: r.media_bytes,
             local: r.local_bytes,
@@ -510,8 +552,8 @@ unsafe extern "C" fn kn_assembly_deliver(
             last: status_of(r.last_error.as_ref()),
             missing: r.missing_bytes,
             queued: r.queued.into(),
-        })
-    })
+        }
+    }
 }
 
 #[cfg(feature = "recovery")]

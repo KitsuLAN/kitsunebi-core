@@ -7,7 +7,7 @@ class KeeperSet {
     friend class Work;
     std::unique_ptr<kn_keepers,decltype(&kn_keepers_free)> sites_{nullptr,kn_keepers_free};
     static auto roster(const std::vector<const Volunteer*>& members) {
-        if(members.size()>33) throw Error({KN_INVALID,0,0});
+        if(members.size()>100) throw Error({KN_INVALID,0,0});
         std::vector<const kn_volunteer*> items;
         for(auto v:members) items.push_back(v?v->handle_.get():nullptr);
         return items;
@@ -72,6 +72,14 @@ public:
                                     &f,stop?stop->bind(0).cancel:nullptr,&out));
         return out;
     }
+    kn_repair_round_wide maintain_wide(uint8_t participants,uint8_t domains,kn_repair_budget budget,
+                             const Open& open={},const DeliveryCancel* stop=nullptr) {
+        Factory f{open,{}};
+        kn_repair_round_wide out{};
+        f.check(kn_keepers_maintain_wide(sites_.get(),participants,domains,budget,open?Factory::invoke:nullptr,
+                                    &f,stop?stop->bind(0).cancel:nullptr,&out));
+        return out;
+    }
 };
 
 class Work {
@@ -83,6 +91,11 @@ public:
     kn_work_stats info() const {
         kn_work_stats out{};
         detail::check(kn_work_info(handle_.get(),&out));
+        return out;
+    }
+    kn_work_stats_wide info_wide() const {
+        kn_work_stats_wide out{};
+        detail::check(kn_work_info_wide(handle_.get(),&out));
         return out;
     }
     Placement placement(bool include_helper=false) const {
@@ -115,6 +128,16 @@ class Campaign {
     friend class Gossip;
     std::shared_ptr<kn_campaign> handle_;
 public:
+#ifdef KN_SWARM_TCP
+    struct CommunityArchive {};
+    Campaign(CommunityArchive,const kn_campaign_schedule& times,const std::vector<const Volunteer*>& keepers,
+             const std::vector<const Volunteer*>& helpers={}) {
+        auto k=KeeperSet::roster(keepers),h=KeeperSet::roster(helpers);
+        kn_campaign* p=nullptr;
+        detail::check(kn_archive_campaign_new(&times,k.data(),k.size(),h.data(),h.size(),&p));
+        handle_.reset(p,kn_campaign_free);
+    }
+#endif
     Campaign(const kn_campaign_schedule& times,const std::vector<const Volunteer*>& keepers,
              const std::vector<const Volunteer*>& helpers={}) {
         auto k=KeeperSet::roster(keepers),h=KeeperSet::roster(helpers);

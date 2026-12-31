@@ -202,6 +202,9 @@ fn validate(inv: &Invitation, signer: &VerifyingKey) -> Result<u64> {
     for item in &inv.items {
         let l = &item.local;
         let c = &item.campaign;
+        if c.community_archive || l.community_archive {
+            return Err("community archives require explicit local subscription".into());
+        }
         if let Some(acl) = &c.permissions {
             acl.check_manager(signer)?;
             if !l.tls_required {
@@ -215,6 +218,8 @@ fn validate(inv: &Invitation, signer: &VerifyingKey) -> Result<u64> {
             return Err("mixed recipients or duplicate campaign".into());
         }
         if l.listen != SocketAddr::from(([127, 0, 0, 1], 0))
+            || l.lan_group.is_some()
+            || !l.lan_peers.is_empty()
             || l.peers.is_empty()
             || l.peers.keys().any(|id| id <= &l.id)
         {

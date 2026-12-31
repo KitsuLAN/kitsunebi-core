@@ -27,6 +27,19 @@ typedef struct {
     size_t required, reports, owned;
 } kn_handoff_state;
 enum { KN_HANDOFF_CANCEL=0, KN_HANDOFF_ALLOW=1, KN_HANDOFF_RETAIN=2, KN_BALANCE_ALLOW=3 };
+/* Explicit opt-in via kn_gossip_options.restricted. */
+enum { KN_COMMUNITY_ARCHIVE=2 };
+kn_result kn_archive_campaign_new(const kn_campaign_schedule *, const kn_volunteer *const *, size_t,
+                                  const kn_volunteer *const *, size_t, kn_campaign **);
+kn_result kn_swarm_archive_decision(const kn_bytes *votes, size_t count, uint8_t *dst,
+                                     size_t cap, size_t *len, kn_hash *head);
+/* KAH1 applies only to offline preservation. The new view shares the catalog
+   directory. Release it via kn_catalog_free. No endpoint freshness override. */
+typedef struct { kn_hash manifest; uint64_t seq; int64_t until; } kn_preserved_release;
+kn_result kn_archive_sign_permit(const kn_swarm_key *, const char *name, uint64_t seq,
+    const kn_hash *manifest, int64_t until, uint8_t *dst, size_t cap, size_t *len);
+kn_result kn_archive_view(const kn_catalog *, const uint8_t *permit, size_t len, kn_catalog **out);
+kn_result kn_archive_preserved_release(const kn_catalog *, const kn_catalog_policy *, kn_preserved_release *out);
 /* Import an Ed25519 seed. Caller owns and wipes its original bytes. */
 kn_result kn_swarm_key_new(const uint8_t seed[32], kn_swarm_key **);
 void kn_swarm_key_free(kn_swarm_key *);
@@ -45,6 +58,13 @@ kn_result kn_gossip_rights(const kn_gossip *, const kn_hash *public_key, uint32_
 kn_result kn_gossip_inspect(const kn_gossip *, uint8_t *json, size_t cap, size_t *len);
 kn_result kn_swarm_sign_change(const kn_hash *parent, const kn_swarm_key *, const kn_authority *,
     size_t count, const uint8_t *delta, size_t size, uint8_t *dst, size_t cap, size_t *len);
+/* Renewal is explicit, offline and bound to the trusted final digest.
+   Supply missing records in order with the renewal last. Stop the worker first. */
+kn_result kn_swarm_sign_renewal(const kn_hash *parent, const kn_swarm_key *, const kn_authority *,
+    size_t count, int64_t opens, int64_t expires, uint8_t *dst, size_t cap, size_t *len, kn_hash *head);
+kn_result kn_swarm_sign_archive_renewal(const kn_hash *parent, const kn_swarm_key *, const kn_authority *,
+    size_t count, int64_t opens, int64_t expires, uint8_t *dst, size_t cap, size_t *len, kn_hash *head);
+kn_result kn_gossip_renew(kn_gossip *, const kn_relay *, const kn_bytes *, size_t count, const kn_hash *head);
 kn_result kn_gossip_apply(kn_gossip *, const kn_relay *, const uint8_t *, size_t);
 kn_result kn_gossip_announce(const kn_gossip *, const kn_relay *, const kn_keepers *, size_t site,
     const kn_swarm_key *, const kn_delivery_cancel *, uint64_t *sequence);
@@ -81,6 +101,8 @@ kn_result kn_gossip_tcp(kn_gossip *, const kn_relay *, const kn_swarm_key *,
 kn_result kn_tcp_listen(const char *numeric_socket, kn_tcp_listener **);
 void kn_tcp_listener_free(kn_tcp_listener *);
 kn_result kn_tcp_address(const kn_tcp_listener *, kn_tcp_addr *);
+/* Opt in before run. TLS only, 239.255.x.y:port, approved routes only. */
+kn_result kn_node_enable_lan_discovery(kn_node *, const char *group);
 kn_result kn_node_set_time(kn_node *, int64_t unix_seconds);
 kn_result kn_node_stats(const kn_node *, kn_node_counters *);
 kn_result kn_node_peers(const kn_node *, uint8_t *json, size_t cap, size_t *len);

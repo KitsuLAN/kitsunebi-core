@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Voluntary storage of pinned public objects. See HOME.md.
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use kitsunebi_core::release::Manifest;
 use kitsunebi_http::{
     Error,
@@ -44,7 +45,12 @@ mod invite;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "kn-home HOME init | identity | list | summary
 kn-home HOME trust ORGANIZER_PUBLIC_KEY
+kn-home HOME sign-archive-permit NAME SEQ MANIFEST_HEX UNTIL
+kn-home HOME archive-assemble OUT VOTE VOTE [VOTE ...]
 kn-home HOME sign-rights HEAD RIGHTS.json OUT.knrights
+kn-home HOME sign-archive-renewal HEAD RIGHTS.json OPENS EXPIRES OUT.vote
+kn-home HOME sign-renewal HEAD RIGHTS.json OPENS EXPIRES OUT.knrights
+kn-home HOME renew LABEL TRUSTED_HEAD RECORD [RECORD ...]
 kn-home HOME balance LABEL HEAD
 kn-home HOME drain LABEL HEAD [RETAIN]
 kn-home HOME cancel-drain LABEL
@@ -170,6 +176,8 @@ fn parse_permissions<'de, D: serde::Deserializer<'de>>(
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Collection {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    community_archive: bool,
     #[serde(
         default,
         deserialize_with = "parse_permissions",
@@ -190,6 +198,10 @@ struct Collection {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Local {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_permit: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    community_archive: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     tls_required: bool,
     id: String,
@@ -199,6 +211,10 @@ struct Local {
     max_age: u64,
     listen: SocketAddr,
     peers: BTreeMap<String, SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan_group: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    lan_peers: BTreeSet<String>,
     storage_bytes: u64,
     staging_bytes: u64,
     bytes_per_second: u64,
@@ -210,6 +226,14 @@ struct Local {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Totals {
+    inventory_offers: u64,
+    inventory_known: u64,
+    inventory_bytes: u64,
+    inventory_age_secs: u64,
+    reports: u64,
+
+    archive_scans: u64,
+    archive_bad_bytes: u64,
     released_bytes: u64,
     handoff_bytes: u64,
     handoff_sent: u64,
@@ -227,6 +251,8 @@ struct Totals {
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Status {
+    #[serde(default)]
+    archive_unproven_bytes: u64,
     #[serde(default)]
     packed_bytes: u64,
     #[serde(default)]
@@ -267,6 +293,10 @@ fn display(home: &Path, base: &Path) -> Result<()> {
     let settings = Settings::load(base)?;
     let tls_required = settings.local.tls_required;
     let mut report = json!({"state":state,"last":s,"tls_required":tls_required,"rights":null});
+    if let Ok((pointer, sources)) = settings.catalog(base)?.inspect(&settings.policy()) {
+        report["release_seq"] = json!(pointer.seq);
+        report["sources_seq"] = json!(sources.seq);
+    }
     if settings.collection.permissions.is_some()
         && state != "left"
         && execute_config(home, base, Action::Inspect(&mut report), settings).is_err()
@@ -295,6 +325,30 @@ impl Settings {
             "public",
             &self.collection.name,
         )?)
+    }
+    fn preservation(&self, cat: Catalog) -> Result<Catalog> {
+        if let Some(raw) = &self.local.archive_permit {
+            if !self.collection.community_archive
+                || !self.local.community_archive
+                || !self.local.tls_required
+                || self.collection.permissions.is_none()
+                || raw.len() != 144
+            {
+                return Err(Error::Invalid.into());
+            }
+            return Ok(cat.archive_view(&B64.decode(raw)?)?);
+        }
+        Ok(cat)
+    }
+    fn manifest(&self, cat: &Catalog) -> Result<[u8; 32]> {
+        if self.local.archive_permit.is_some() {
+            return Ok(cat.preserved_release(&self.policy())?.0);
+        }
+        Ok(cat
+            .inspect(&self.policy())?
+            .0
+            .manifest
+            .ok_or(Error::Stale)?)
     }
     fn policy(&self) -> Policy<'static> {
         Policy {
@@ -348,8 +402,8 @@ fn install_at(
     }
     let cat = cfg.catalog(d)?;
     cat.import(&read(&bundle.join("contacts.json"), 16384)?)?;
-    let (ptr, _) = cat.inspect(&cfg.policy())?;
-    copy_manifests(bundle, d, ptr.manifest.ok_or(Error::Stale)?)?;
+    let cat = cfg.preservation(cat)?;
+    copy_manifests(bundle, d, cfg.manifest(&cat)?)?;
     if head.is_none() && bundle.join("policy-1").try_exists()? {
         return Err("updated bundle requires a trusted HEAD".into());
     }
@@ -410,6 +464,7 @@ enum Action<'a> {
     Export(&'a Path),
     Inspect(&'a mut serde_json::Value),
     Apply(&'a Path),
+    Renew([u8; 32], &'a [String]),
     Validate,
     Seed(usize, &'a Path),
     Run,
@@ -422,11 +477,22 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
     let (secret, journal_key) = identity(home)?;
     let c = &cfg.collection;
     let l = &cfg.local;
-    let cat = cfg.catalog(base)?;
+    let cat = cfg.preservation(cfg.catalog(base)?)?;
+    if c.community_archive != l.community_archive
+        || (c.community_archive && c.permissions.is_none())
+    {
+        return Err("community archive requires local opt-in and permissions".into());
+    }
     if l.storage_bytes == 0
-        || l.peers.is_empty()
+        || (l.peers.is_empty() && l.lan_peers.is_empty())
+        || (l.lan_group.is_none() && !l.lan_peers.is_empty())
+        || (l.lan_group.is_some()
+            && !matches!(l.listen.ip(), std::net::IpAddr::V4(ip) if ip.is_private()||ip.is_link_local()||ip.is_loopback()))
+        || l.lan_peers
+            .iter()
+            .any(|id| id == &l.id || l.peers.contains_key(id))
         || l.peers.contains_key(&l.id)
-        || (l.listen.port() == 0 && !l.listen.ip().is_loopback())
+        || (l.listen.port() == 0 && l.lan_group.is_none() && !l.listen.ip().is_loopback())
         || l.peers
             .values()
             .any(|p| p.port() == 0 || p.ip().is_unspecified() || p.ip().is_multicast())
@@ -471,7 +537,7 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
     let objects = base.join("objects");
     let routes: [Routing; 5] = std::array::from_fn(|k| Routing {
         id: l.id.clone(),
-        peers: l.peers.keys().cloned().collect(),
+        peers: l.peers.keys().chain(&l.lan_peers).cloned().collect(),
         spool: base.join(format!("spool{k}")),
         cache_bytes: 0,
         lifetime: c.ttl,
@@ -490,7 +556,12 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
         if !l.tls_required {
             return Err("permissions require TLS".into());
         }
-        Gossip::open_restricted(
+        let open = if c.community_archive {
+            Gossip::open_archive
+        } else {
+            Gossip::open_restricted
+        };
+        open(
             &campaign,
             &relays[0],
             &base.join("state"),
@@ -506,12 +577,12 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
             if gossip.revision() == 0 || gossip.member(&l.id).is_none() {
                 return Err(Error::Invalid.into());
             }
-            let (pointer, _) = cat.inspect(&cfg.policy())?;
+            let root = cfg.manifest(&cat)?;
             fs::create_dir(out)?;
             fs::create_dir(out.join("objects"))?;
             save(out, "campaign.json", &serde_json::to_vec(c)?)?;
             save(out, "contacts.json", &cat.export()?)?;
-            copy_manifests(base, out, pointer.manifest.ok_or(Error::Stale)?)?;
+            copy_manifests(base, out, root)?;
             for i in 1..=gossip.revision() {
                 let name = format!("policy-{i}");
                 let raw = read(&base.join("state").join(&name), 65536)?;
@@ -543,6 +614,25 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
             return Ok(());
         }
         Action::Inspect(report) => {
+            if l.archive_permit.is_some() {
+                let (root, seq, until) = cat.preserved_release(&cfg.policy())?;
+                report["release_seq"] = json!(seq);
+                report["preservation"] = json!({"manifest":hex(root),"until":until,"using_permit":matches!(cat.inspect(&cfg.policy()),Err(Error::Stale))});
+            }
+            if c.community_archive {
+                let council = gossip
+                    .permissions()
+                    .ok_or(Error::Invalid)?
+                    .0
+                    .iter()
+                    .filter(|(_, r)| r.contains(&Right::Manage))
+                    .map(|(k, _)| k)
+                    .collect::<Vec<_>>();
+                report["archive"] = json!({"required":council.len()/2+1,"council":council});
+            }
+            let [start, end] = gossip.term();
+            report["term"] = json!([start, end]);
+            report["term_active"] = json!((start..end).contains(&now()));
             report["balancing"] = json!(gossip.balancing()?);
             report["handoff"] = json!(gossip.handoff());
             if let Some(q) = gossip.quorum_status(now())? {
@@ -557,6 +647,22 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
             report["members"] = json!(gossip.members().collect::<Vec<_>>());
             report["storage_bytes"] =
                 json!(gossip.member(&l.id).map(|m| m.bytes.min(l.storage_bytes)));
+            return Ok(());
+        }
+        Action::Renew(expected, paths) => {
+            if !(1..=256).contains(&paths.len()) {
+                return Err(Error::Limit.into());
+            }
+            let records = paths
+                .iter()
+                .map(|path| read(Path::new(path), 65536))
+                .collect::<Result<Vec<_>>>()?;
+            let slices = records.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            gossip.renew(&relays[0], &slices, expected)?;
+            println!(
+                "{}",
+                json!({"revision":gossip.revision(),"policy_head":hex(gossip.policy_head()),"term":gossip.term()})
+            );
             return Ok(());
         }
         Action::Apply(path) => {
@@ -575,8 +681,14 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
         || (c.permissions.is_none() && me.bytes > l.storage_bytes)
         || l.peers
             .keys()
+            .chain(&l.lan_peers)
             .any(|id| !c.members.contains_key(id) && gossip.member(id).is_none())
-        || (!me.via.is_empty() && !l.peers.keys().all(|id| me.via.contains(id)))
+        || (!me.via.is_empty()
+            && !l
+                .peers
+                .keys()
+                .chain(&l.lan_peers)
+                .all(|id| me.via.contains(id)))
         || (me.via.is_empty() && l.listen.port() == 0 && l.peers.keys().any(|id| id <= &l.id))
     {
         return Err("invalid peer list, identity or quota".into());
@@ -631,6 +743,9 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
     if l.tls_required && c.permissions.is_none() {
         node = node.require_tls()?;
     }
+    if let Some(group) = l.lan_group {
+        node.enable_lan_discovery(group)?;
+    }
     if matches!(action, Action::Validate) {
         return Ok(());
     }
@@ -681,12 +796,21 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
         at: now(),
         ready,
         online: s.online.keys().cloned().collect(),
+        archive_unproven_bytes: s.archive_unproven_bytes,
         packed_bytes: s.packed_bytes,
         handoff_blocked: s.handoff_blocked,
         copies_only: s.copies_only,
         released_by_peer: s.released_by_peer.clone(),
         handoff_rates: s.handoff_rates.clone(),
         totals: Totals {
+            inventory_offers: old.inventory_offers + s.inventory_offers,
+            inventory_known: old.inventory_known + s.inventory_known,
+            inventory_bytes: old.inventory_bytes + s.inventory_bytes,
+            inventory_age_secs: old.inventory_age_secs + s.inventory_age_secs,
+            reports: old.reports + s.reports,
+
+            archive_scans: old.archive_scans + s.archive_scans,
+            archive_bad_bytes: old.archive_bad_bytes + s.archive_bad_bytes,
             released_bytes: old.released_bytes + s.released_bytes,
             handoff_bytes: old.handoff_bytes + s.handoff_bytes,
             handoff_sent: old.handoff_sent + s.handoff_sent,
@@ -712,13 +836,26 @@ fn execute_config(home: &Path, base: &Path, action: Action<'_>, cfg: Settings) -
     );
     io::stdout().flush()?;
     let mut last = Instant::now();
+    // A transfer can check cancellation many times per frame. Bound the
+    // cost of reopening the CLI control file on busy shared filesystems.
+    let mut checked = None::<Instant>;
+    let mut stopping = false;
     let result = node.run_observed(
         &listener,
         &l.peers,
         &mut site,
         |_, k| open(k),
         now,
-        || mode(base).as_deref().ok() != Some("running"),
+        || {
+            if !stopping
+                && (c.members.len() <= 33
+                    || checked.is_none_or(|t| t.elapsed() >= Duration::from_millis(10)))
+            {
+                stopping = mode(base).as_deref().ok() != Some("running");
+                checked = Some(Instant::now());
+            }
+            stopping
+        },
         |s, healthy| {
             if healthy != ready || last.elapsed() >= Duration::from_secs(1) {
                 report(base, &snapshot(s, healthy))?;
@@ -762,7 +899,41 @@ fn run() -> Result<()> {
     }
     let subscriptions = home.join("subscriptions");
     match (cmd.as_str(), rest) {
-        ("sign-rights", [parent, path, out]) | ("sign-members", [parent, path, _, out]) => {
+        ("sign-archive-permit", [name, seq, manifest, until]) => {
+            let permit = Catalog::sign_archive_permit(
+                &secret,
+                name,
+                seq.parse()?,
+                bytes(manifest)?,
+                until.parse()?,
+            )?;
+            println!("{}", json!({"archive_permit":B64.encode(permit)}));
+            return Ok(());
+        }
+        ("archive-assemble", [out, paths @ ..]) => {
+            if !(2..=16).contains(&paths.len()) {
+                return Err(Error::Invalid.into());
+            }
+            let votes = paths
+                .iter()
+                .map(|p| read(Path::new(p), 65536))
+                .collect::<Result<Vec<_>>>()?;
+            let signed = Permissions::archive_decision(
+                &votes.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )?;
+            let mut f = OpenOptions::new().write(true).create_new(true).open(out)?;
+            f.write_all(&signed)?;
+            f.sync_all()?;
+            println!(
+                "{}",
+                json!({"policy_head":blake3::hash(&signed).to_string(),"votes":votes.len()})
+            );
+            return Ok(());
+        }
+        ("sign-rights", [parent, path, out])
+        | ("sign-members", [parent, path, _, out])
+        | ("sign-archive-renewal", [parent, path, _, _, out])
+        | ("sign-renewal", [parent, path, _, _, out]) => {
             let acl: Permissions = serde_json::from_slice(&read(Path::new(path), 65536)?)?;
             let change = if cmd == "sign-members" {
                 Some(serde_json::from_slice::<Membership>(&read(
@@ -772,7 +943,18 @@ fn run() -> Result<()> {
             } else {
                 None
             };
-            let signed = acl.sign_change(bytes(parent)?, &secret, change)?;
+            let signed = if cmd == "sign-archive-renewal" {
+                acl.sign_archive_renewal(
+                    bytes(parent)?,
+                    &secret,
+                    rest[2].parse()?,
+                    rest[3].parse()?,
+                )?
+            } else if cmd == "sign-renewal" {
+                acl.sign_renewal(bytes(parent)?, &secret, rest[2].parse()?, rest[3].parse()?)?
+            } else {
+                acl.sign_change(bytes(parent)?, &secret, change)?
+            };
             let mut file = OpenOptions::new().write(true).create_new(true).open(out)?;
             file.write_all(&signed)?;
             file.sync_all()?;
@@ -882,6 +1064,12 @@ fn run() -> Result<()> {
     }
     let held = lock(&base, "worker.lock")?.ok_or("already running, pause first")?;
     match (cmd.as_str(), extra) {
+        ("renew", [head, paths @ ..]) => {
+            if mode(&base)? != "paused" {
+                return Err("pause before renewal".into());
+            }
+            execute(home, &base, Action::Renew(bytes(head)?, paths))
+        }
         ("seed", [k, file]) => execute(home, &base, Action::Seed(k.parse()?, Path::new(file))),
         ("configure", [path]) => {
             let mut cfg = Settings::load(&base)?;

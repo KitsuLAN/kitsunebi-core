@@ -8,7 +8,7 @@ Session adaptive_stats announce_udp apply_bootstrap apply_delta apply_range_patc
 SnapshotEvent revision
 StartupProfile begin_run dropped end_run load new plan save
 Subscription ack cursor poll renew
-catalog::Catalog export import inspect new refresh refresh_sources resolve
+catalog::Catalog archive_view export import inspect new preserved_release refresh refresh_sources resolve sign_archive_permit
 confidential::Attachment backup ciphertext_size recover restore root seal session size wrap
 confidential::Backup load save_new
 confidential::Method code
@@ -32,7 +32,7 @@ lan::Advertisement bound start
 lan::Browser attach candidates detach download_nearby poll start
 lan::PairedNode direct_session load pair session url
 lan::ScopedIp is_ipv4 is_ipv6 is_loopback to_ip_addr
-portable::Assembly checkpoint deliver fill new publish recover recovery_needs report restore_proofs resume retain_proofs scan
+portable::Assembly checkpoint deliver deliver_resilient fill new publish recover recovery_needs report restore_proofs resume retain_proofs scan
 portable::Exporter identity open write write_recovery
 portable::exchange::Exchange sync
 portable::exchange::relay::Relay heal_groups meet meet_groups place_groups preserve_groups receive request send share_groups swarm_groups
@@ -43,11 +43,11 @@ portable::recovery::placement::Risk meets
 portable::recovery::placement::Volunteer import_snapshot observe snapshot
 portable::recovery::placement::distributed::Campaign announce seal
 portable::recovery::placement::distributed::Work absent assignment copies_only expires fingerprint helper meet placement rebuild
-portable::recovery::placement::distributed::gossip::Gossip allow_balance allow_handoff allow_handoff_to announce apply_update authorize balancing can_leave cancel_handoff exchange grant_read handoff handoff_allowed handoff_target lease member members open open_restricted permissions policy_head quorum_status refresh_permissions require_checkpoint revision seal_for_readers
+portable::recovery::placement::distributed::gossip::Gossip allow_balance allow_handoff allow_handoff_to announce apply_update authorize balancing can_leave cancel_handoff exchange grant_read handoff handoff_allowed handoff_target lease member members open open_archive open_restricted permissions policy_head quorum_status refresh_permissions renew require_checkpoint revision seal_for_readers term
 portable::recovery::placement::distributed::gossip::Handoff quorum
-portable::recovery::placement::distributed::gossip::Permissions allows check_manager sign_change sign_update validate
+portable::recovery::placement::distributed::gossip::Permissions allows archive_decision check_manager sign_archive_renewal sign_change sign_renewal sign_update validate
 portable::recovery::placement::distributed::gossip::SigningKey as_bytes from_bytes from_keypair_bytes to_bytes to_keypair_bytes to_scalar to_scalar_bytes verify verify_strict verifying_key
-portable::recovery::placement::distributed::gossip::tcp::Node advance exchange new require_tls run run_observed set_time temporary_helper
+portable::recovery::placement::distributed::gossip::tcp::Node advance enable_lan_discovery exchange new require_tls run run_observed set_time temporary_helper
 portable::recovery::placement::maintenance::Keeper assembly assembly_mut attach attach_from detach id into_assemblies new packed_bytes seed_file
 portable::recovery::placement::maintenance::maintain()
 portable::recovery::placement::plan()

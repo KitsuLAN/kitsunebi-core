@@ -41,6 +41,26 @@ int main(int argc,char** argv) {
     expect(KN_LIMIT,[&]{exporter.write_recovery(dir,budget-1);});
     auto lanes=exporter.write_recovery(dir,budget);
     assert(lanes.lanes[0].size*4==budget);
+    {
+        assert(sdk_info().supports(KN_FEATURE_RESILIENT));
+        PortablePlan plan;
+        plan.media={dir+"/unmounted",media};
+        Assembly test(dir+"/resilient",blob);
+        expect(KN_INVALID,[&]{plan.deliver_resilient(test,{},{&test});});
+        expect(KN_LIMIT,[&]{plan.deliver_resilient(test,std::vector<std::string>(5,"lane"));});
+        expect(KN_CANCELLED,[&]{plan.deliver_resilient(test,{},{},[](auto){return false;});});
+        auto partial=plan.deliver_resilient(test,{dir+"/0.kne1"});
+        assert(partial.delivery.reads==0 && partial.delivery.charged_bytes==0);
+        assert(partial.delivery.failed_routes==1 && partial.delivery.last_error.code==KN_IO);
+        assert(partial.delivery.media_bytes==6*g && partial.recovery.restored_bytes==731);
+        assert(partial.delivery.missing_bytes==4*g && partial.recovery.missing_bytes==4*g);
+        expect(KN_STALE,[&]{test.publish();});
+        auto done=plan.deliver_resilient(test,{dir+"/0.kne1",dir+"/1.kne1",dir+"/2.kne1",dir+"/3.kne1"});
+        assert(done.delivery.missing_bytes==0 && done.recovery.restored_groups==4);
+        assert(done.delivery.failed_routes==0 && done.delivery.media_bytes==0);
+        test.publish();
+        assert(read_file(dir+"/resilient")==data);
+    }
     Volunteer a(blob,lanes,"a","west",1<<20),b(blob,lanes,"b","east",1<<20);
     a.import_snapshot(7,a.snapshot(7));
     expect(KN_STALE,[&]{a.import_snapshot(8,a.snapshot(7));});

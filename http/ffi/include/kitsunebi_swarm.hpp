@@ -51,6 +51,9 @@ class SwarmNode {
 public:
     SwarmNode(const SwarmNode&)=delete;
     SwarmNode& operator=(const SwarmNode&)=delete;
+    void enable_lan_discovery(const std::string& group) {
+        detail::check(kn_node_enable_lan_discovery(node_,detail::text(group)));
+    }
     void set_time(int64_t now) { detail::check(kn_node_set_time(node_,now)); }
     kn_node_counters stats() const {
         kn_node_counters s{};
@@ -116,15 +119,49 @@ class Gossip {
 public:
     using Acl=std::vector<kn_authority>;
     using Update=std::vector<uint8_t>;
+    static Update sign_archive_permit(const SwarmKey& issuer,const std::string& name,
+                                      uint64_t seq,kn_hash manifest,int64_t until) {
+        Update data(108);
+        size_t n=0;
+        detail::check(kn_archive_sign_permit(issuer.handle_.get(),detail::text(name),seq,
+                                            &manifest,until,data.data(),data.size(),&n));
+        data.resize(n);
+        return data;
+    }
+    static Catalog archive_view(const Catalog& source,const Update& permit) {
+        kn_catalog* raw=nullptr;
+        detail::check(kn_archive_view(source.handle_.get(),permit.data(),permit.size(),&raw));
+        return Catalog(raw);
+    }
+    static kn_preserved_release preserved_release(const Catalog& view,const CatalogPolicy& policy) {
+        const Catalog::Rules rules(policy);
+        kn_preserved_release result{};
+        detail::check(kn_archive_preserved_release(view.handle_.get(),&rules.policy,&result));
+        return result;
+    }
+    static std::pair<Update,kn_hash> archive_decision(const std::vector<Update>& votes) {
+        if(votes.size()>16) throw Error({KN_LIMIT,0,0});
+        std::vector<kn_bytes> views;
+        for(const auto& item:votes) views.push_back({item.data(),item.size()});
+        Update data(65536);
+        size_t n=0;
+        kn_hash head{};
+        detail::check(kn_swarm_archive_decision(views.data(),views.size(),data.data(),data.size(),&n,&head));
+        data.resize(n);
+        return {std::move(data),head};
+    }
+    enum class Governance { Standard, CommunityArchive };
     // nullopt selects public inventory. An explicitly empty ACL is invalid.
     Gossip(const Campaign& c,const PublicExchange& e,const RelaySettings& r,const std::string& state,
-           uint32_t ttl,const std::vector<SwarmPeer>& keys,const std::optional<Acl>& acl)
+           uint32_t ttl,const std::vector<SwarmPeer>& keys,const std::optional<Acl>& acl,
+           Governance mode=Governance::Standard)
         :handle_(nullptr,Close{c.handle_}) {
         View v(e,&r);
-        if(keys.size()>33) throw Error({KN_INVALID,0,0});
+        if(keys.size()>100) throw Error({KN_INVALID,0,0});
         std::vector<kn_swarm_peer> peers;
         for(const auto& k:keys) peers.push_back({detail::text(k.id),k.public_key});
-        kn_gossip_options opts{detail::text(state),ttl,peers.data(),peers.size(),acl?1u:0u,
+        kn_gossip_options opts{detail::text(state),ttl,peers.data(),peers.size(),
+                               mode==Governance::CommunityArchive?2u:(acl?1u:0u),
                                acl?acl->data():nullptr,acl?acl->size():0};
         kn_gossip* raw=nullptr;
         detail::check(kn_gossip_open(c.handle_.get(),&v.raw,&opts,&raw));
@@ -141,6 +178,33 @@ public:
             reinterpret_cast<const uint8_t*>(membership.data()),membership.size(),data.data(),data.size(),&n));
         data.resize(n);
         return data;
+    }
+    static std::pair<Update,kn_hash> sign_renewal(kn_hash parent,const SwarmKey& manager,
+              const Acl& acl,int64_t opens,int64_t expires) {
+        Update data(65536);
+        size_t n=0;
+        kn_hash head{};
+        detail::check(kn_swarm_sign_renewal(&parent,manager.handle_.get(),acl.data(),acl.size(),
+            opens,expires,data.data(),data.size(),&n,&head));
+        data.resize(n);
+        return {std::move(data),head};
+    }
+    static std::pair<Update,kn_hash> sign_archive_renewal(kn_hash parent,const SwarmKey& manager,
+              const Acl& acl,int64_t opens,int64_t expires) {
+        Update data(65536);
+        size_t n=0;
+        kn_hash head{};
+        detail::check(kn_swarm_sign_archive_renewal(&parent,manager.handle_.get(),acl.data(),acl.size(),
+            opens,expires,data.data(),data.size(),&n,&head));
+        data.resize(n);
+        return {std::move(data),head};
+    }
+    void renew(const PublicExchange& e,const RelaySettings& r,const std::vector<Update>& records,kn_hash expected) {
+        if(records.size()>256) throw Error({KN_LIMIT,0,0});
+        View v(e,&r);
+        std::vector<kn_bytes> views;
+        for(const auto& item:records) views.push_back({item.data(),item.size()});
+        detail::check(kn_gossip_renew(handle_.get(),&v.raw,views.data(),views.size(),&expected));
     }
     kn_policy_tip tip() const {
         kn_policy_tip out{};

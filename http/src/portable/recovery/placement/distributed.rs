@@ -53,17 +53,24 @@ type Roster = (Release, Vec<(bool, Volunteer)>, [u8; 32]);
 
 impl Campaign {
     fn roster(&self, relay: &Relay<'_>, dir: &Path) -> Result<Roster> {
-        self.base_roster(relay, dir, false)
+        self.base_roster(relay, dir, false, false)
     }
-    fn base_roster(&self, relay: &Relay<'_>, dir: &Path, replay: bool) -> Result<Roster> {
-        if self.opens < 0
+    fn base_roster(
+        &self,
+        relay: &Relay<'_>,
+        dir: &Path,
+        replay: bool,
+        community: bool,
+    ) -> Result<Roster> {
+        if (!community && relay.catalog.has_grant())
+            || self.opens < 0
             || self.opens >= self.closes
             || self.closes >= self.expires
-            || self.expires - self.opens > 2592000
+            || self.expires - self.opens > if community { 3660 * 86400 } else { 30 * 86400 }
             || self.keepers.is_empty()
-            || self.keepers.len() + self.helpers.len() > 33
-            || self.goal.domains > 32
-            || self.goal.participants > 32
+            || self.keepers.len() + self.helpers.len() > MAX_MEMBERS
+            || self.goal.domains as usize >= MAX_MEMBERS
+            || self.goal.participants as usize >= MAX_MEMBERS
             || !fs::symlink_metadata(dir)?.is_dir()
         {
             return Err(Error::Invalid);
@@ -317,7 +324,7 @@ impl Work {
         if stripes.is_empty() {
             return Ok(());
         }
-        let bits: Vec<_> = (0..keepers.len()).map(|i| 1u64 << i).collect();
+        let bits: Vec<_> = (0..keepers.len()).map(|i| 1u128 << i).collect();
         for index in stripes {
             if cancel() {
                 return Err(Error::Cancelled);

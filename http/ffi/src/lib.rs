@@ -220,6 +220,12 @@ extern "C" fn kn_sdk_query(out: Out<'_, SdkInfo>) -> Status {
             cfg!(feature = "confidential"),
             cfg!(feature = "vault"),
             cfg!(all(feature = "vault", target_os = "macos")),
+            cfg!(feature = "recovery"),  // resilient delivery
+            cfg!(feature = "swarm-tcp"), // signed LAN discovery
+            cfg!(feature = "swarm-tcp"), // explicit renewal
+            cfg!(feature = "swarm-tcp"), // community archives
+            cfg!(feature = "swarm-tcp"), // KAH1 preservation
+            cfg!(feature = "recovery"),  // 100-member campaigns
         ];
         Ok(SdkInfo {
             abi_version: kn_abi_version(),

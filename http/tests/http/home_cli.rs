@@ -43,13 +43,18 @@ impl Drop for Client {
 
 #[test]
 fn home_cli_three_process_repair_pause_and_leave() {
-    run_home(false)
+    run_home(false, false)
 }
 #[test]
 fn home_cli_tls_repair_pause_and_leave() {
-    run_home(true)
+    run_home(true, false)
 }
-fn run_home(tls: bool) {
+#[test]
+#[ignore = "requires IPv4 multicast on loopback"]
+fn home_lan_helper() {
+    run_home(true, true)
+}
+fn run_home(tls: bool, discover: bool) {
     let ids = ["a", "b", "c"];
     let sites = ids.map(|_| Client(tempdir().unwrap()));
     let keys = sites
@@ -59,6 +64,10 @@ fn run_home(tls: bool) {
     assert!(!sites[0].exec(&["init"]).status.success());
     assert_eq!(sites[0].ok(&["identity"])["public_key"], keys[0]);
     let listeners = ids.map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let group = discover.then(|| {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        format!("239.255.42.93:{}", udp.local_addr().unwrap().port())
+    });
     let addr = listeners.each_ref().map(|l| l.local_addr().unwrap());
     let bundle = tempdir().unwrap();
     let dir = bundle.path();
@@ -73,6 +82,12 @@ fn run_home(tls: bool) {
             json!({"c":addr[2]})
         };
         let mut policy = json!({"id":ids[i],"issuer":issuer(),"listen":addr[i],"peers":peers,"storage_bytes":1,"staging_bytes":8388608,"bytes_per_second":500000,"active_percent":100,"interval_ms":40,"repair_stripes":2,"minimum_release":1,"minimum_sources":1,"max_age":4000000000u64});
+        if let Some(group) = &group {
+            policy["lan_group"] = json!(group);
+            policy["lan_peers"] = json!(peers.as_object().unwrap().keys().collect::<Vec<_>>());
+            policy["peers"] = json!({});
+            policy["listen"] = json!("127.0.0.1:0");
+        }
         if tls {
             policy["tls_required"] = json!(true);
         }

@@ -2089,28 +2089,44 @@ fn placement_fixture(automatic: bool, distributed: bool) {
 #[cfg(feature = "recovery")]
 #[test]
 fn gossip_rejoins_signed_partitions_and_rejects_stale_repair() {
-    gossip_fixture(false, false, false)
+    gossip_fixture(false, false, false, None)
 }
 #[cfg(feature = "swarm-tcp")]
 #[test]
 fn swarm_tcp_repair() {
-    gossip_fixture(true, false, false)
+    gossip_fixture(true, false, false, None)
 }
 
 #[cfg(feature = "swarm-tcp")]
 #[test]
 fn swarm_tcp_tls_repair() {
-    gossip_fixture(true, true, false)
+    gossip_fixture(true, true, false, None)
 }
 
 #[cfg(all(feature = "swarm-tcp", feature = "vault"))]
 #[test]
 fn permissions_encrypted_repair_and_read_grant() {
-    gossip_fixture(true, false, true)
+    gossip_fixture(true, false, true, None)
 }
 
 #[cfg(feature = "recovery")]
-fn gossip_fixture(_tcp: bool, _tls: bool, restricted: bool) {
+#[test]
+fn isolation_30_days() {
+    gossip_fixture(true, true, true, Some(30))
+}
+#[cfg(feature = "recovery")]
+#[test]
+fn isolation_90_days() {
+    gossip_fixture(true, true, true, Some(90))
+}
+#[cfg(feature = "recovery")]
+#[test]
+fn isolation_365_days() {
+    gossip_fixture(true, true, true, Some(365))
+}
+
+#[cfg(feature = "recovery")]
+fn gossip_fixture(_tcp: bool, _tls: bool, restricted: bool, isolation: Option<i64>) {
     use kitsunebi_http::{
         portable::{
             Assembly, Exporter,
@@ -2187,7 +2203,11 @@ fn gossip_fixture(_tcp: bool, _tls: bool, restricted: bool) {
         round: 72,
         opens: 110,
         closes: 111,
-        expires: 170,
+        expires: if isolation.is_some() {
+            110 + 30 * 86400
+        } else {
+            170
+        },
         goal: Goal {
             participants: 1,
             domains: 1,
@@ -2251,6 +2271,175 @@ fn gossip_fixture(_tcp: bool, _tls: bool, restricted: bool) {
         }
     };
     let nodes: Vec<_> = (0..4).map(|i| connect(i, 110)).collect();
+    if let Some(days) = isolation {
+        let at = 110 + days * 86400;
+        let end = at + 86400;
+        let hash = |v: &[u8]| *blake3::hash(v).as_bytes();
+        let initial = nodes[0].policy_head();
+        let mut next = acl.clone();
+        next.0.get_mut(&hex(&secret[3])).unwrap().remove(&Read);
+        let revoke = next.clone().sign_update(initial, &secret[0]).unwrap();
+        let parent = hash(&revoke);
+        let sign_term = |start, until| next.clone().sign_renewal(parent, &secret[0], start, until);
+        let renewal = sign_term(at, end).unwrap();
+        assert!(sign_term(at, at + 30 * 86400 + 1).is_err());
+        assert!(sign_term(at, at).is_err());
+        let tip = hash(&renewal);
+        let records = [revoke.as_slice(), renewal.as_slice()];
+        let fresh = sign(
+            "kitsunebi-sources",
+            json!({"iss":issuer(),"namespace":"public","seq":2,"iat":at,"sources":["https://new.example.org"]}),
+        );
+        let release = pointer(1, Some(&manifest));
+        let mut workers = vec![];
+        for i in 0..2 {
+            let mut g = nodes[i].clone();
+            let start = relay(i, 112);
+            assert_eq!(
+                g.announce(&start, &local[i], &secret[i], || false).unwrap(),
+                1
+            );
+            let mut boundary = relay(i, campaign.expires - 1);
+            boundary.policy.max_age = u64::MAX;
+            g.authorize(&boundary, &secret[3], Read).unwrap();
+            boundary.policy.now += 1;
+            assert!(matches!(
+                g.authorize(&boundary, &secret[3], Read),
+                Err(Error::Stale)
+            ));
+            let r = relay(i, at);
+            assert!(matches!(g.renew(&r, &records, tip), Err(Error::Stale)));
+            catalogs[i].import(&package(&release, &fresh)).unwrap();
+            assert!(matches!(
+                catalogs[i].import(&package(&release, &contacts(1, &["https://example.org"]))),
+                Err(Error::Stale)
+            ));
+            assert!(g.renew(&r, &records, [0; 32]).is_err());
+            assert!(g.renew(&r, &records[1..], tip).is_err());
+            let mut damaged = renewal.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            assert!(g.renew(&r, &[&revoke, &damaged], hash(&damaged)).is_err());
+            let rollback = acl
+                .clone()
+                .sign_renewal(parent, &secret[0], at, end)
+                .unwrap();
+            assert!(g.renew(&r, &[&revoke, &rollback], hash(&rollback)).is_err());
+            assert_eq!(g.revision(), 0);
+            assert!(!state[i].path().join("policy-1").exists());
+            g.renew(&r, &records, tip).unwrap();
+            assert!(g.renew(&r, &records, tip).is_err());
+            let restored = connect(i, at);
+            restored.require_checkpoint(2, tip).unwrap();
+            assert_eq!(restored.term(), [at, end]);
+            assert!(restored.authorize(&r, &secret[3], Read).is_err());
+            assert!(
+                restored
+                    .authorize(&relay(i, at - 1), &secret[0], Manage)
+                    .is_err()
+            );
+            assert!(restored.lease(&r, || false).is_err());
+            if i == 0 {
+                drop(local[0].detach(0));
+                let resumed = open(0, 0).unwrap();
+                assert_eq!(resumed.report().missing_bytes, 0);
+                local[0].attach(resumed).unwrap();
+            }
+            assert_eq!(
+                restored
+                    .announce(&r, &local[i], &secret[i], || false)
+                    .unwrap(),
+                2
+            );
+            assert_eq!(restored.lease(&r, || false).unwrap().expires(), at + 20);
+            workers.push(restored);
+        }
+        #[cfg(feature = "swarm-tcp")]
+        {
+            use kitsunebi_http::portable::{
+                exchange::relay::Routing,
+                recovery::placement::distributed::gossip::tcp::{Limits, Node},
+            };
+            use std::{
+                net::{TcpListener, TcpStream},
+                time::Duration,
+            };
+            let dirs = [0, 1].map(|_| tempdir().unwrap());
+            let routes: [[_; 5]; 2] = [0usize, 1].map(|i| {
+                std::array::from_fn(|k| Routing {
+                    peers: vec![ids[1 - i].into()],
+                    spool: sites[i].path().join(format!("tcp{k}")),
+                    ..config(&sites[i], ids[i])
+                })
+            });
+            let make = |i: usize| {
+                let rs = std::array::from_fn(|k| {
+                    let mut v = relay(i, at);
+                    v.routing = &routes[i][k];
+                    v
+                });
+                Node::new(
+                    &workers[i],
+                    &secret[i],
+                    rs,
+                    dirs[i].path(),
+                    Limits {
+                        staging_bytes: 4 << 20,
+                        bytes_per_second: 500000,
+                        active_percent: 100,
+                        interval: Duration::from_millis(25),
+                        timeout: Duration::from_secs(5),
+                        preservation: Preservation {
+                            replicas: 1,
+                            storage_bytes: 20000,
+                            upload_bytes: 20000,
+                            download_bytes: 20000,
+                        },
+                        repair: Budget {
+                            write_bytes: 20000,
+                            stripes: 2,
+                        },
+                    },
+                )
+                .unwrap()
+                .require_tls()
+                .unwrap()
+            };
+            let (mut a, mut b) = (make(0), make(1));
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = socket.local_addr().unwrap();
+            std::thread::scope(|scope| {
+                let recv = scope.spawn(|| b.exchange(socket.accept().unwrap().0, None, || false));
+                assert_eq!(
+                    a.exchange(TcpStream::connect(addr).unwrap(), Some("b"), || false)
+                        .unwrap(),
+                    "b"
+                );
+                assert_eq!(recv.join().unwrap().unwrap(), "a");
+            });
+            assert_eq!(
+                workers[0]
+                    .lease(&relay(0, at), || false)
+                    .unwrap()
+                    .absent()
+                    .len(),
+                2
+            );
+            assert_eq!(a.stats.imported + b.stats.imported, 0);
+        }
+        local[0].detach(0).unwrap().publish(|_, _| true).unwrap();
+        assert_eq!(fs::read(sites[0].path().join("out")).unwrap(), data);
+        assert!(matches!(
+            catalogs[0].import(&package(&pointer(2, None), "")),
+            Err(Error::Withdrawn(2))
+        ));
+        assert!(matches!(
+            workers[0].announce(&relay(0, at), &local[0], &secret[0], || false),
+            Err(Error::Withdrawn(2))
+        ));
+        assert!(catalogs[0].import(&package(&release, &fresh)).is_err());
+        println!("days={days} revision=2 release=1 journal_bytes={size} withdrawn=2");
+        return;
+    }
     if restricted {
         let r = relay(0, 112);
         let mut changed = acl.clone();
@@ -2476,6 +2665,42 @@ fn gossip_fixture(_tcp: bool, _tls: bool, restricted: bool) {
                 .iter()
                 .all(|n| n.stats.online.is_empty() && n.stats.reports == 0)
         );
+        if _tls && !restricted {
+            // Different publisher-signed lists at one sequence are a conflict.
+            // Neither side may count the other as online or accept inventories.
+            for (i, url) in [
+                (0, "https://west.example.org"),
+                (2, "https://east.example.org"),
+            ] {
+                catalogs[i]
+                    .import(&package(&pointer(1, Some(&manifest)), &contacts(2, &[url])))
+                    .unwrap();
+            }
+            let before = catalogs.each_ref().map(|cat| cat.export().unwrap());
+            thread::scope(|s| {
+                let (a, c) = group.split_at_mut(2);
+                let other = s.spawn(|| c[0].exchange(probe.accept().unwrap().0, None, || false));
+                let local = a[0].exchange(TcpStream::connect(addr).unwrap(), Some("c"), || false);
+                let remote = other.join().unwrap();
+                assert!(local.is_err() && remote.is_err());
+                assert!(
+                    matches!(local, Err(Error::Conflict(2)))
+                        || matches!(remote, Err(Error::Conflict(2)))
+                );
+            });
+            assert_eq!(before, catalogs.each_ref().map(|cat| cat.export().unwrap()));
+            assert!(
+                group
+                    .iter()
+                    .all(|n| n.stats.online.is_empty() && n.stats.reports == 0)
+            );
+            catalogs[0]
+                .import(&package(
+                    &pointer(1, Some(&manifest)),
+                    &contacts(3, &["https://example.org"]),
+                ))
+                .unwrap();
+        }
         let idle = TcpStream::connect(addr).unwrap();
         let (_blocked, _) = probe.accept().unwrap();
         assert!(matches!(

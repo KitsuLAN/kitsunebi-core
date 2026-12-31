@@ -12,6 +12,8 @@ security-framework = { version = "3.5.1", optional = true }
 core-foundation = { version = "0.10", optional = true }
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
+socket2 = { version = "0.6", optional = true, features = ["all"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"], optional = true }
 scrypt = { version = "0.11", default-features = false, optional = true }
 ring = { version = "0.17.14", optional = true }
@@ -43,7 +45,7 @@ resolver = "3"
 [features]
 vault = ["confidential", "dep:scrypt", "dep:security-framework", "dep:core-foundation"]
 confidential = ["dep:ring", "dep:zeroize"]
-swarm-tcp = ["recovery", "dep:getrandom", "dep:rustls", "ed25519-dalek/pkcs8", "ed25519-dalek/alloc"]
+swarm-tcp = ["dep:base64", "dep:socket2", "recovery", "dep:getrandom", "dep:rustls", "ed25519-dalek/pkcs8", "ed25519-dalek/alloc"]
 recovery = ["dep:reed-solomon-erasure", "dep:ed25519-dalek"]
 lan-pair = ["mdns", "http2", "dep:sha2"]
 mdns = ["dep:mdns-sd", "dep:getrandom"]
@@ -71,3 +73,7 @@ required-features = ["swarm-tcp"]
 [[example]]
 name = "ffi-contacts"
 path = "ffi/tests/fixtures/contacts.rs"
+
+[[example]]
+name = "ffi-stress"
+path = "ffi/tests/fixtures/stress.rs"

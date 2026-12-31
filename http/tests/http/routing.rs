@@ -1680,6 +1680,127 @@ mod peers {
     use kitsunebi_http::scan::MetadataCost;
     use std::{sync::mpsc, time::Duration};
 
+    #[cfg(feature = "recovery")]
+    #[test]
+    fn resilient_delivery_keeps_verified_prefix_across_transports() {
+        use kitsunebi_http::portable::{
+            Assembly, Exporter,
+            delivery::{Plan, Priority, Route},
+            recovery::Source as Lane,
+        };
+        let data = sample_bytes();
+        let t = target(&data);
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("installed");
+        let input = dir.path().join("source");
+        fs::write(&dest, b"old").unwrap();
+        fs::write(&input, &data).unwrap();
+        let mut export = Exporter::open(&input, 8192, |_, _| true).unwrap();
+        export
+            .write_recovery(dir.path(), 1 << 20, |_, _| true)
+            .unwrap();
+        export
+            .write(
+                &dir.path().join("middle.knt"),
+                4 * G as u64..2 * M as u64,
+                |_, _| true,
+            )
+            .unwrap();
+        drop(export);
+        fs::remove_file(input).unwrap();
+
+        // Warm group 0. Origin stops after group 1. Its mirror is unavailable.
+        let mut cut = answer(&data, G, M + G);
+        cut.truncate(cut.len() - 63 * G);
+        let (origin, primary) = server(vec![(200, answer(&data, 0, G)), (0, cut)]);
+        let (mirror, backup) = server(vec![(503, vec![])]);
+        let origin_client = Client::new(&origin).unwrap();
+        let warm = origin_client
+            .with_cache(dir.path())
+            .blob(t.root, t.size, Access::Public)
+            .unwrap()
+            .session(3 * M as u64)
+            .unwrap();
+        warm.read(0..1, None).unwrap();
+        drop(warm);
+        let http = Client::new(&origin)
+            .unwrap()
+            .with_cache(dir.path())
+            .with_mirrors(&[&mirror])
+            .unwrap()
+            .blob(t.root, t.size, Access::Public)
+            .unwrap()
+            .session(3 * M as u64)
+            .unwrap();
+
+        // LAN returns group 2 but corrupts the next one. Only group 3 may go to TCP.
+        let mut bad = answer(&data, 2 * G, M + 2 * G);
+        let pos = bad.len() - 63 * G + 100;
+        bad[pos] ^= 1;
+        // Don't keep writing a megabyte after the decoder rejects group 3.
+        bad.truncate(bad.len() - 62 * G);
+        let (near, lan_log) = server(vec![(200, bad)]);
+        let lan = Client::new(&near)
+            .unwrap()
+            .blob(t.root, t.size, Access::Public)
+            .unwrap()
+            .session(0)
+            .unwrap();
+        let (addr, seeder) = seed(Mode::Good, 1);
+        let (meta, meta_log) = server(vec![(200, outboard(&data))]);
+        let peer_session = public_session(&meta, &dir.path().join("peer"), &data);
+        peer_session.prepare_import(M as u64, None).unwrap();
+        let peer = peer_session
+            .prepare_peer_route(
+                t,
+                options(),
+                addr,
+                &[range(3 * G, 1)],
+                1,
+                1,
+                &mut MetadataCost::default(),
+            )
+            .unwrap();
+        let mut job = Assembly::new(&dest, t.root, t.size).unwrap();
+        let plan = Plan {
+            routes: &[
+                Route::Peer(&peer_session, &peer),
+                Route::Lan(&lan),
+                Route::Http(&http),
+            ],
+            media: &[dir.path()],
+            priority: Priority::Background,
+            remote_reads: 3,
+            remote_bytes: (2 * M + G) as u64,
+            relay: None,
+        };
+        let (r, repair) = job
+            .deliver_resilient(plan, &[Lane::File(&dir.path().join("0.kne1"))], |_| true)
+            .unwrap();
+        assert_eq!(
+            (r.cache_bytes, r.http_bytes, r.lan_bytes, r.peer_bytes),
+            (G as u64, G as u64, G as u64, G as u64)
+        );
+        assert_eq!(
+            (r.reads, r.failed_routes, r.charged_bytes),
+            (3, 2, (2 * M + G) as u64)
+        );
+        assert!(matches!(r.last_error, Some(Error::Integrity)));
+        assert_eq!(r.media_bytes, (2 * M - 4 * G) as u64);
+        assert_eq!(
+            (r.missing_bytes, repair.restored_bytes, repair.missing_bytes),
+            (0, 731, 0)
+        );
+        assert_eq!(requested(primary.join().unwrap()), [(0, G), (G, M + G)]);
+        assert_eq!(requested(backup.join().unwrap()), [(2 * G, M + G)]);
+        assert_eq!(requested(lan_log.join().unwrap()), [(2 * G, M + 2 * G)]);
+        assert_eq!(meta_log.join().unwrap().len(), 1);
+        assert_eq!(seeder.join().unwrap(), [3 * G]);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        job.publish(|_, _| true).unwrap();
+        assert_eq!(fs::read(dest).unwrap(), data);
+    }
+
     #[test]
     fn unified_delivery_peer_only_requested_group() {
         use kitsunebi_http::portable::{

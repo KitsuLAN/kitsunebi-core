@@ -116,7 +116,7 @@ unsafe extern "C" fn kn_gossip_open<'a>(
     handle(out, || unsafe {
         let s = setup.ok_or(Error::Invalid)?;
         let campaign = campaign.ok_or(Error::Invalid)?;
-        if !(1..=33).contains(&s.count) {
+        if !(1..=100).contains(&s.count) {
             return Err(Error::Invalid);
         }
         let mut keys = BTreeMap::new();
@@ -128,6 +128,7 @@ unsafe extern "C" fn kn_gossip_open<'a>(
         let state = path(s.state)?;
         relay(config, |r| match s.restricted {
             0 if s.n == 0 => Gossip::open(campaign, r, state, &keys, s.ttl),
+            2 => Gossip::open_archive(campaign, r, state, &keys, s.ttl, acl(s.entries, s.n)?),
             1 => Gossip::open_restricted(campaign, r, state, &keys, s.ttl, acl(s.entries, s.n)?),
             _ => Err(Error::Invalid),
         })
@@ -228,7 +229,7 @@ unsafe extern "C" fn kn_gossip_inspect(
             .members()
             .map(|id| (id, g.member(id)))
             .collect::<BTreeMap<_, _>>();
-        let data=json!({"members":members,"permissions":g.permissions(),"handoff":g.handoff(),"revision":g.revision()}).to_string();
+        let data=json!({"members":members,"permissions":g.permissions(),"handoff":g.handoff(),"revision":g.revision(),"term":g.term()}).to_string();
         unsafe { copy(data.as_bytes(), dst, cap, len) }
     })
 }
@@ -259,6 +260,121 @@ unsafe extern "C" fn kn_swarm_sign_change(
             changes,
         )?;
         copy(&bytes, dst, cap, len)
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_swarm_sign_renewal(
+    parent: Option<&Hash>,
+    manager: Option<&SigningKey>,
+    entries: *const Entry,
+    n: usize,
+    opens: i64,
+    expires: i64,
+    dst: *mut u8,
+    cap: usize,
+    len: Out<'_, usize>,
+    head: Out<'_, Hash>,
+) -> Status {
+    run(|| unsafe {
+        let head = head.ok_or(Error::Invalid)?;
+        let bytes = acl(entries, n)?.sign_renewal(
+            parent.ok_or(Error::Invalid)?.bytes,
+            manager.ok_or(Error::Invalid)?,
+            opens,
+            expires,
+        )?;
+        copy(&bytes, dst, cap, len)?;
+        head.write(Hash {
+            bytes: *blake3::hash(&bytes).as_bytes(),
+        });
+        Ok(())
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_swarm_sign_archive_renewal(
+    parent: Option<&Hash>,
+    manager: Option<&SigningKey>,
+    entries: *const Entry,
+    n: usize,
+    opens: i64,
+    expires: i64,
+    dst: *mut u8,
+    cap: usize,
+    len: Out<'_, usize>,
+    head: Out<'_, Hash>,
+) -> Status {
+    run(|| unsafe {
+        let head = head.ok_or(Error::Invalid)?;
+        let bytes = acl(entries, n)?.sign_archive_renewal(
+            parent.ok_or(Error::Invalid)?.bytes,
+            manager.ok_or(Error::Invalid)?,
+            opens,
+            expires,
+        )?;
+        copy(&bytes, dst, cap, len)?;
+        head.write(Hash {
+            bytes: *blake3::hash(&bytes).as_bytes(),
+        });
+        Ok(())
+    })
+}
+#[repr(C)]
+struct RecordBytes {
+    data: *const u8,
+    len: usize,
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_swarm_archive_decision(
+    records: *const RecordBytes,
+    n: usize,
+    dst: *mut u8,
+    cap: usize,
+    len: Out<'_, usize>,
+    head: Out<'_, Hash>,
+) -> Status {
+    run(|| unsafe {
+        if n > 16 {
+            return Err(Error::Limit);
+        }
+        let head = head.ok_or(Error::Invalid)?;
+        let mut list = Vec::with_capacity(n);
+        for r in array(records, n)? {
+            if r.len > 65536 {
+                return Err(Error::Limit);
+            }
+            list.push(array(r.data, r.len)?);
+        }
+        let bytes = Permissions::archive_decision(&list)?;
+        copy(&bytes, dst, cap, len)?;
+        head.write(Hash {
+            bytes: *blake3::hash(&bytes).as_bytes(),
+        });
+        Ok(())
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_gossip_renew(
+    g: Option<&mut Gossip<'_>>,
+    c: Option<&Config>,
+    records: *const RecordBytes,
+    n: usize,
+    expected: Option<&Hash>,
+) -> Status {
+    run(|| unsafe {
+        if n > 256 {
+            return Err(Error::Limit);
+        }
+        let mut list = Vec::with_capacity(n);
+        for r in array(records, n)? {
+            if r.len > 65536 {
+                return Err(Error::Limit);
+            }
+            list.push(array(r.data, r.len)?);
+        }
+        relay(c, |r| {
+            g.ok_or(Error::Invalid)?
+                .renew(r, &list, expected.ok_or(Error::Invalid)?.bytes)
+        })
     })
 }
 #[unsafe(no_mangle)]
@@ -532,4 +648,63 @@ mod grants {
             Ok(())
         })
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_archive_sign_permit(
+    issuer: Option<&SigningKey>,
+    name: *const c_char,
+    seq: u64,
+    manifest: Option<&Hash>,
+    until: i64,
+    dst: *mut u8,
+    cap: usize,
+    len: Out<'_, usize>,
+) -> Status {
+    run(|| unsafe {
+        let data = Catalog::sign_archive_permit(
+            issuer.ok_or(Error::Invalid)?,
+            string(name)?,
+            seq,
+            manifest.ok_or(Error::Invalid)?.bytes,
+            until,
+        )?;
+        copy(&data, dst, cap, len)
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_archive_view(
+    cat: Option<&Catalog>,
+    permit: *const u8,
+    n: usize,
+    out: Out<'_, *mut Catalog>,
+) -> Status {
+    handle(out, || unsafe {
+        if n != 108 {
+            return Err(Error::Invalid);
+        }
+        cat.ok_or(Error::Invalid)?.archive_view(array(permit, n)?)
+    })
+}
+#[repr(C)]
+struct Preserved {
+    manifest: Hash,
+    seq: u64,
+    until: i64,
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_archive_preserved_release(
+    cat: Option<&Catalog>,
+    policy: Option<&Rules>,
+    out: Out<'_, Preserved>,
+) -> Status {
+    output(out, || unsafe {
+        let cat = cat.ok_or(Error::Invalid)?;
+        let (bytes, seq, until) = with_policy(policy, |r| cat.preserved_release(r))?;
+        Ok(Preserved {
+            manifest: Hash { bytes },
+            seq,
+            until,
+        })
+    })
 }

@@ -553,6 +553,23 @@ impl Session {
         self.changed.notify_all();
     }
 
+    pub(crate) fn external_backend(&self) -> bool {
+        matches!(self.backend, Backend::External(_))
+    }
+
+    // Snapshot verified groups only. A failed read can leave a valid prefix
+    // in the hot cache. Never issue another request to salvage that prefix.
+    pub(crate) fn verified_hot(&self, range: Range<u64>) -> Vec<(u64, Arc<[u8]>)> {
+        self.state
+            .lock()
+            .unwrap()
+            .hot
+            .iter()
+            .filter(|(at, _)| range.contains(at))
+            .cloned()
+            .collect()
+    }
+
     // Never fall through to the backend on a concurrent eviction.
     pub(crate) fn visit_public_cache(
         &self,
@@ -1010,3 +1027,53 @@ impl Session {
 }
 
 mod routed;
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn storage_full_during_assembly_preserves_previous_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = vec![37; BLOCK as usize + 731];
+        let mut builder = tree::TreeBuilder::new();
+        let mut outboard = builder.update(&data);
+        let (root, tail) = builder.finish();
+        outboard.extend(tail);
+        let source = dir.path().join("source");
+        let tree = dir.path().join("tree");
+        let dest = dir.path().join("installed");
+        fs::write(&source, &data).unwrap();
+        fs::write(&tree, outboard).unwrap();
+        fs::write(&dest, b"previous").unwrap();
+        let session =
+            Session::from_files(root, data.len() as u64, &source, Some(&tree), None).unwrap();
+
+        // Simulate running out of staging space while preparing the last block.
+        let mut written = 0;
+        let result = session.assemble(
+            &dest,
+            None,
+            |done, _| {
+                written = done;
+                true
+            },
+            false,
+            |start, _| {
+                if start == BLOCK {
+                    return Err(Error::Io(ErrorKind::StorageFull.into()));
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == ErrorKind::StorageFull));
+        assert_eq!(written, BLOCK);
+        assert_eq!(fs::read(&dest).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        assert_eq!(session.stats().published_bytes, 0);
+        session.download(&dest, None, |_, _| true).unwrap();
+        assert_eq!(fs::read(dest).unwrap(), data);
+        assert_eq!(session.stats().published_bytes, data.len() as u64);
+    }
+}

@@ -56,7 +56,7 @@ fn won(ballots: &[Ballot], row: usize, candidate: u8, required: usize) -> bool {
 fn commit_votes(dir: &Path, name: &str, choices: &mut [u8]) -> Result<()> {
     let votes: Vec<_> = choices.iter().map(|b| b & VOTE).collect();
     if let Some(first) = load(&dir.join(name))? {
-        if first.len() != choices.len() || first.iter().any(|&v| v > 33) {
+        if first.len() != choices.len() || first.iter().any(|&v| v as usize > MAX_MEMBERS) {
             return Err(Error::Integrity);
         }
         for (byte, v) in choices.iter_mut().zip(first) {
@@ -287,7 +287,9 @@ impl Gossip<'_> {
             return Ok(None);
         }
         let e = self.election(&self.owner, now)?;
-        let active = self.balancing()? && self.check_tip().is_ok() && now < self.campaign.expires;
+        let active = self.balancing()?
+            && self.check_tip().is_ok()
+            && (self.term[0]..self.term[1]).contains(&now);
         Ok(Some(QuorumStatus {
             end: e.end,
             required: e.required,

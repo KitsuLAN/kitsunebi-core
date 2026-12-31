@@ -17,7 +17,7 @@ impl Sites {
     }
 }
 unsafe fn roster(p: *const *const Volunteer, n: usize) -> Result<Vec<Volunteer>, Error> {
-    if n > 33 {
+    if n > 100 {
         return Err(Error::Limit);
     }
     unsafe { array(p, n)? }
@@ -168,13 +168,13 @@ fn opener(
     }
 }
 #[repr(C)]
-struct Round {
+struct Round<const N: usize = 33> {
     copied: u64,
     rebuilt: u64,
     stripes: u64,
     limited: u32,
-    before: [Loss; 2],
-    after: [Loss; 2],
+    before: [Loss<N>; 2],
+    after: [Loss<N>; 2],
 }
 #[unsafe(no_mangle)]
 extern "C" fn kn_keepers_maintain(
@@ -187,17 +187,59 @@ extern "C" fn kn_keepers_maintain(
     stop: Option<&Cancellation>,
     out: Out<'_, Round>,
 ) -> Status {
+    maintain_round(
+        s,
+        Goal {
+            participants,
+            domains,
+        },
+        budget,
+        cb,
+        ctx,
+        stop,
+        out,
+    )
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_keepers_maintain_wide(
+    s: Option<&mut Sites>,
+    participants: u8,
+    domains: u8,
+    budget: Limits,
+    cb: Option<Open>,
+    ctx: *mut c_void,
+    stop: Option<&Cancellation>,
+    out: Out<'_, Round<100>>,
+) -> Status {
+    maintain_round(
+        s,
+        Goal {
+            participants,
+            domains,
+        },
+        budget,
+        cb,
+        ctx,
+        stop,
+        out,
+    )
+}
+fn maintain_round<const N: usize>(
+    s: Option<&mut Sites>,
+    goal: Goal,
+    budget: Limits,
+    cb: Option<Open>,
+    ctx: *mut c_void,
+    stop: Option<&Cancellation>,
+    out: Out<'_, Round<N>>,
+) -> Status {
     output(out, || {
-        let r = maintenance::maintain(
-            &mut s.ok_or(Error::Invalid)?.0,
-            Goal {
-                participants,
-                domains,
-            },
-            budget.into(),
-            opener(cb, ctx),
-            cancelled(stop),
-        )?;
+        let sites = &mut s.ok_or(Error::Invalid)?.0;
+        if sites.len() > N {
+            return Err(Error::Limit);
+        }
+        let r =
+            maintenance::maintain(sites, goal, budget.into(), opener(cb, ctx), cancelled(stop))?;
         Ok(Round {
             copied: r.copied_bytes,
             rebuilt: r.rebuilt_bytes,
@@ -226,17 +268,40 @@ unsafe extern "C" fn kn_campaign_new(
     m: usize,
     out: Out<'_, *mut Campaign>,
 ) -> Status {
+    unsafe { make_campaign(t, keepers, n, helpers, m, out, 30) }
+}
+#[cfg(feature = "swarm-tcp")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_archive_campaign_new(
+    t: Option<&Schedule>,
+    keepers: *const *const Volunteer,
+    n: usize,
+    helpers: *const *const Volunteer,
+    m: usize,
+    out: Out<'_, *mut Campaign>,
+) -> Status {
+    unsafe { make_campaign(t, keepers, n, helpers, m, out, 3660) }
+}
+unsafe fn make_campaign(
+    t: Option<&Schedule>,
+    keepers: *const *const Volunteer,
+    n: usize,
+    helpers: *const *const Volunteer,
+    m: usize,
+    out: Out<'_, *mut Campaign>,
+    days: i64,
+) -> Status {
     handle(out, || {
         let t = t.ok_or(Error::Invalid)?;
         if n == 0
-            || n > 33
-            || m > 33 - n
+            || n > 100
+            || m > 100 - n
             || t.opens < 0
             || t.closes <= t.opens
             || t.expires <= t.closes
-            || t.expires - t.opens > 2592000
-            || t.participants > 32
-            || t.domains > 32
+            || t.expires - t.opens > days * 86400
+            || t.participants > 99
+            || t.domains > 99
         {
             return Err(Error::Invalid);
         }
@@ -292,32 +357,40 @@ unsafe extern "C" fn kn_campaign_seal(
 }
 release!(kn_work_free, Work);
 #[repr(C)]
-struct Details {
+struct Details<const N: usize = 33> {
     fingerprint: Hash,
     expires: i64,
     copies_only: u32,
     helper: [u8; 33],
     count: usize,
-    absent: [[u8; 33]; 33],
+    absent: [[u8; 33]; N],
 }
 #[unsafe(no_mangle)]
 extern "C" fn kn_work_info(w: Option<&Work>, out: Out<'_, Details>) -> Status {
-    output(out, || {
-        let w = w.ok_or(Error::Invalid)?;
-        let mut absent = [[0; 33]; 33];
-        for (dst, id) in absent.iter_mut().zip(w.absent()) {
-            *dst = name(id);
-        }
-        Ok(Details {
-            fingerprint: Hash {
-                bytes: w.fingerprint(),
-            },
-            expires: w.expires(),
-            copies_only: w.copies_only().into(),
-            helper: w.helper().map_or([0; 33], |a| name(a.participant())),
-            count: w.absent().len(),
-            absent,
-        })
+    output(out, || details(w))
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_work_info_wide(w: Option<&Work>, out: Out<'_, Details<100>>) -> Status {
+    output(out, || details(w))
+}
+fn details<const N: usize>(w: Option<&Work>) -> Result<Details<N>, Error> {
+    let w = w.ok_or(Error::Invalid)?;
+    if w.absent().len() > N {
+        return Err(Error::Limit);
+    }
+    let mut absent = [[0; 33]; N];
+    for (dst, id) in absent.iter_mut().zip(w.absent()) {
+        *dst = name(id);
+    }
+    Ok(Details {
+        fingerprint: Hash {
+            bytes: w.fingerprint(),
+        },
+        expires: w.expires(),
+        copies_only: w.copies_only().into(),
+        helper: w.helper().map_or([0; 33], |a| name(a.participant())),
+        count: w.absent().len(),
+        absent,
     })
 }
 #[unsafe(no_mangle)]

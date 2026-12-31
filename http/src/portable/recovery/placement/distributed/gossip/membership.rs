@@ -85,7 +85,7 @@ impl Gossip<'_> {
                     .retired
                     .insert(id, blake3::Hash::from(p.key.to_bytes()).to_string());
             }
-            if peers.len() + delta.add.len() > 33 || changes.retired.len() > 256 {
+            if peers.len() + delta.add.len() > MAX_MEMBERS || changes.retired.len() > 256 {
                 return Err(Error::Limit);
             }
             for (id, bytes) in delta.quotas {

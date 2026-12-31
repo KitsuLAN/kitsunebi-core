@@ -43,6 +43,12 @@ typedef struct { const char *data; size_t len; } kn_text;
 #define KN_FEATURE_CONFIDENTIAL (UINT64_C(1) << 6)
 #define KN_FEATURE_VAULT        (UINT64_C(1) << 7)
 #define KN_FEATURE_KEYCHAIN     (UINT64_C(1) << 8)
+#define KN_FEATURE_WIDE_CAMPAIGN (UINT64_C(1) << 14)
+#define KN_FEATURE_ARCHIVE_PERMIT (UINT64_C(1) << 13)
+#define KN_FEATURE_COMMUNITY_ARCHIVE (UINT64_C(1) << 12)
+#define KN_FEATURE_RENEWAL      (UINT64_C(1) << 11)
+#define KN_FEATURE_LAN_DISCOVERY (UINT64_C(1) << 10)
+#define KN_FEATURE_RESILIENT    (UINT64_C(1) << 9)
 typedef struct {
     uint32_t abi_version, api_revision;
     uint64_t features;
@@ -977,10 +983,13 @@ kn_result kn_volunteer_observe(kn_volunteer *, const kn_assembly *, const kn_del
 kn_result kn_volunteer_snapshot(const kn_volunteer *, uint64_t round, uint8_t *, size_t capacity, size_t *len);
 kn_result kn_volunteer_import(kn_volunteer *, uint64_t round, const uint8_t *, size_t len);
 void kn_volunteer_free(kn_volunteer *);
-/* Plan copies 1..33 volunteers. Goals are tolerated simultaneous losses. */
+/* Plan copies 1..100 volunteers. Goals are tolerated simultaneous losses. */
 kn_result kn_placement_plan(const kn_volunteer *const *, size_t count, uint8_t participants,
                             uint8_t domains, const kn_delivery_cancel *, kn_placement **);
 kn_result kn_placement_summary(const kn_placement *, kn_placement_stats *);
+/* Legacy queries return KN_LIMIT for more than 33 names. */
+typedef struct { uint64_t stripe; size_t count; char lost[100][129]; } kn_loss_wide;
+kn_result kn_placement_loss_wide(const kn_placement *, uint32_t projected, uint32_t domains, kn_loss_wide *);
 kn_result kn_placement_loss(const kn_placement *, uint32_t projected, uint32_t domains, kn_loss *);
 kn_result kn_placement_object(const kn_placement *, size_t index, size_t slot, kn_blob *);
 kn_result kn_placement_meets(const kn_placement *, uint32_t projected, uint8_t participants, uint8_t domains, uint32_t *);
@@ -1093,6 +1102,16 @@ typedef struct {
 /* KN_OK may still mean partial coverage. Inspect missing_bytes and last_error. */
 kn_result kn_assembly_deliver(kn_assembly *, const kn_portable_plan *, kn_assembly_progress,
                               void *, kn_portable_outcome *);
+#ifdef KN_RECOVERY
+/* Public only. Borrow up to four lanes for this call. Destination must not
+   alias a lane. Inspect delivery.missing_bytes even on KN_OK. */
+typedef struct {
+    kn_portable_outcome delivery;
+    kn_recovery_report recovery;
+} kn_resilient_outcome;
+kn_result kn_assembly_deliver_resilient(kn_assembly *, const kn_portable_plan *,
+    const kn_recovery_input *, size_t count, kn_assembly_progress, void *, kn_resilient_outcome *);
+#endif
 
 #ifdef KN_VAULT
 /* Optional --features vault. IDs and account versions are stable nonzero 32-byte

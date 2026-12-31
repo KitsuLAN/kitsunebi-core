@@ -1245,6 +1245,10 @@ struct Resolution {
 };
 class Catalog {
     friend class PublicExchange;
+#ifdef KN_SWARM_TCP
+    friend class Gossip;
+    explicit Catalog(kn_catalog* raw):handle_(raw,kn_catalog_free){}
+#endif
     std::unique_ptr<kn_catalog,decltype(&kn_catalog_free)> handle_{nullptr,kn_catalog_free};
     struct Rules {
         std::vector<const char*> urls;
@@ -1569,7 +1573,7 @@ class Placement {
 public:
     Placement(const std::vector<const Volunteer*>& members,uint8_t participants,uint8_t domains,
               const DeliveryCancel* stop=nullptr) {
-        if(members.size()>33) throw Error({KN_INVALID,0,0});
+        if(members.size()>100) throw Error({KN_INVALID,0,0});
         std::vector<const kn_volunteer*> items;
         for(auto v:members) items.push_back(v?v->handle_.get():nullptr);
         kn_placement* p=nullptr;
@@ -1585,6 +1589,11 @@ public:
     kn_loss loss(bool projected,bool domains) const {
         kn_loss out{};
         detail::check(kn_placement_loss(handle_.get(),projected,domains,&out));
+        return out;
+    }
+    kn_loss_wide loss_wide(bool projected,bool domains) const {
+        kn_loss_wide out{};
+        detail::check(kn_placement_loss_wide(handle_.get(),projected,domains,&out));
         return out;
     }
     kn_blob object(size_t index, size_t slot) const {
@@ -2156,6 +2165,31 @@ public:
 #endif
     kn_portable_outcome deliver(Assembly& a,const Assembly::Notify& cb={},
                                 const PublicExchange* exchange=nullptr,const RelaySettings* relay=nullptr) const {
+        return with_plan(exchange,relay,[&](const kn_portable_plan& input){
+            kn_portable_outcome out{};
+            Assembly::Watch w{cb,{}};
+            w.check(kn_assembly_deliver(a.handle_.get(),&input,cb ? Assembly::Watch::invoke : nullptr,&w,&out));
+            return out;
+        });
+    }
+#ifdef KN_RECOVERY
+    kn_resilient_outcome deliver_resilient(Assembly& a,const std::vector<std::string>& files={},
+            const std::vector<const Assembly*>& packed={},const Assembly::Notify& cb={},
+            const PublicExchange* exchange=nullptr,const RelaySettings* relay=nullptr) const {
+        auto lanes=Assembly::recovery_inputs(files,packed);
+        return with_plan(exchange,relay,[&](const kn_portable_plan& input){
+            kn_resilient_outcome out{};
+            Assembly::Watch w{cb,{}};
+            w.check(kn_assembly_deliver_resilient(a.handle_.get(),&input,lanes.data(),lanes.size(),
+                cb ? Assembly::Watch::invoke : nullptr,&w,&out));
+            return out;
+        });
+    }
+#endif
+private:
+    template<class F>
+    auto with_plan(const PublicExchange* exchange,const RelaySettings* relay,F f) const
+        -> decltype(f(std::declval<const kn_portable_plan&>())) {
         if(bool(exchange)!=bool(relay)) throw Error({KN_INVALID,0,0});
         std::optional<PublicExchange::View> view;
         if(exchange) view.emplace(*exchange,relay);
@@ -2163,10 +2197,7 @@ public:
         for(const auto& dir:media) dirs.push_back(detail::text(dir));
         kn_portable_plan input{dirs.data(),dirs.size(),routes_.data(),routes_.size(),urgent?1u:0u,
                                remote_bytes,remote_reads,view ? &view->raw : nullptr};
-        kn_portable_outcome out{};
-        Assembly::Watch w{cb,{}};
-        w.check(kn_assembly_deliver(a.handle_.get(),&input,cb ? Assembly::Watch::invoke : nullptr,&w,&out));
-        return out;
+        return f(input);
     }
 };
 

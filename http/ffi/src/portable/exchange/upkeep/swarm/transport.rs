@@ -157,6 +157,20 @@ extern "C" fn kn_tcp_address(l: Option<&TcpListener>, out: Out<'_, [u8; 80]>) ->
     })
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn kn_node_enable_lan_discovery(
+    w: Option<&mut Worker<'_>>,
+    group: *const c_char,
+) -> Status {
+    run(|| {
+        let w = w.ok_or(Error::Invalid)?;
+        w.node.enable_lan_discovery(
+            unsafe { string(group)? }
+                .parse()
+                .map_err(|_| Error::Invalid)?,
+        )
+    })
+}
+#[unsafe(no_mangle)]
 extern "C" fn kn_node_set_time(w: Option<&mut Worker<'_>>, now: i64) -> Status {
     run(|| {
         w.ok_or(Error::Invalid)?.node.set_time(now);
@@ -176,7 +190,7 @@ unsafe extern "C" fn kn_node_peers(
 ) -> Status {
     run(|| {
         let s = &w.ok_or(Error::Invalid)?.node.stats;
-        let data=json!({"online":s.online,"handoff_rates":s.handoff_rates,"released_by_peer":s.released_by_peer}).to_string();
+        let data=json!({"online":s.online,"inventory_offers":s.inventory_offers,"inventory_known":s.inventory_known,"inventory_bytes":s.inventory_bytes,"inventory_age_secs":s.inventory_age_secs,"archive_scans":s.archive_scans,"archive_bad_bytes":s.archive_bad_bytes,"archive_unproven_bytes":s.archive_unproven_bytes,"handoff_rates":s.handoff_rates,"released_by_peer":s.released_by_peer}).to_string();
         unsafe { copy(data.as_bytes(), dst, cap, len) }
     })
 }

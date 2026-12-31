@@ -8,10 +8,10 @@ trap 'rm -rf "$work"' EXIT
 cache=${CARGO_TARGET_DIR:-"$work/cargo"}
 for mode in all base swarm; do
     case "$mode" in
-        all) features=all; require='vault;http2;wss;swarm-tcp;bittorrent;lan-pair;confidential;recovery'; mask=ff
-             if [ "$(uname -s)" = Darwin ]; then mask=1ff; fi ;;
+        all) features=all; require='vault;http2;wss;swarm-tcp;bittorrent;lan-pair;confidential;recovery'; mask=7eff
+             if [ "$(uname -s)" = Darwin ]; then mask=7fff; fi ;;
         base) features=; require=; mask=0 ;;
-        swarm) features=swarm-tcp; require='swarm-tcp;recovery'; mask=28 ;;
+        swarm) features=swarm-tcp; require='swarm-tcp;recovery'; mask=7e28 ;;
     esac
     build="$work/build-$mode"
     prefix="$work/relocated sdk $mode"

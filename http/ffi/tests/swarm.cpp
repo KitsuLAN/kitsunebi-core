@@ -67,6 +67,33 @@ int main(int argc,char** argv) {
     Gossip::Acl acl{{issuer.public_key(),KN_RIGHT_PUBLISH|KN_RIGHT_MANAGE},
                     {ka.public_key(),KN_RIGHT_STORE|KN_RIGHT_RELAY|KN_RIGHT_MANAGE},
                     {kb.public_key(),KN_RIGHT_STORE|KN_RIGHT_READ}};
+    {
+        std::vector<Volunteer> nodes;
+        nodes.reserve(98);
+        std::vector<const Volunteer*> members{&a,&b};
+        auto roster=keys;
+        for(int i=2;i<100;++i){
+            auto id="node"+std::to_string(i);
+            nodes.emplace_back(blob,lanes,id,id,1<<20);
+            members.push_back(&nodes.back());
+            roster.push_back({id,SwarmKey(seed(static_cast<uint8_t>(i+1))).public_key()});
+        }
+        Campaign large({72,109,111,200,99,99},members);
+        RelaySettings route{"A",{"B"},folder("wide/spool"),1<<20,60,3,{}};
+        Gossip swarm(large,e,route,folder("wide/state"),20,roster,std::nullopt);
+        swarm.announce(e,route,alice,0,ka);
+        auto single=swarm.lease(e,route);
+        assert(single.info_wide().absent_count==99);
+        expect(KN_LIMIT,[&]{single.info();});
+        KeeperSet all(members);
+        expect(KN_LIMIT,[&]{all.maintain(0,0,{1<<20,1});});
+        assert(all.maintain_wide(0,0,{1<<20,1}).copied_bytes==0);
+        Placement plan(members,99,99);
+        assert(plan.loss_wide(true,false).count==100);
+        expect(KN_LIMIT,[&]{plan.loss(true,false);});
+        members.push_back(&a);
+        expect(KN_INVALID,[&]{Campaign too_many({72,109,111,200,99,99},members);});
+    }
     auto admin=ka.public_key();
     Gossip::validate(acl,&admin);
     auto bad=acl;
@@ -74,6 +101,71 @@ int main(int argc,char** argv) {
     expect(KN_INVALID,[&]{Gossip::validate(bad);});
     kn_tcp_options opts{4<<20,1<<20,3000,25,100,KN_TCP_TLS,0,
                         {1,1<<20,1<<20,1<<20},{1<<20,4}};
+    {
+        expect(KN_INVALID,[&]{Campaign invalid({72,109,111,160000000,0,0},{&a,&b});});
+        Campaign years(Campaign::CommunityArchive{},{72,109,111,160000000,0,0},{&a,&b});
+        RelaySettings ar{"A",{"B"},folder("archive/spool"),1<<20,60,3,{}};
+        auto council=acl;
+        council[2].rights=KN_RIGHT_STORE|KN_RIGHT_MANAGE;
+        Gossip archive(years,e,ar,folder("archive/state"),20,keys,council,Gossip::Governance::CommunityArchive);
+        auto privateCouncil=council;
+        privateCouncil[2].rights|=KN_RIGHT_READ;
+        expect(KN_INVALID,[&]{
+            Gossip invalid(years,e,ar,folder("archive/private"),20,keys,privateCouncil,Gossip::Governance::CommunityArchive);
+        });
+        SwarmKey fourth(seed(4));
+        auto four=council;
+        four.push_back({fourth.public_key(),KN_RIGHT_MANAGE});
+        Gossip larger(years,e,ar,folder("archive/four"),20,keys,four,Gossip::Governance::CommunityArchive);
+        auto prev=larger.tip().head;
+        auto one=Gossip::sign_change(prev,ka,council);
+        auto two=Gossip::sign_change(prev,kb,council);
+        auto three=Gossip::sign_change(prev,fourth,council);
+        expect(KN_INVALID,[&]{larger.apply(e,ar,Gossip::archive_decision({one,two}).first);});
+        assert(larger.tip().revision==0);
+        larger.apply(e,ar,Gossip::archive_decision({one,two,three}).first);
+        assert(larger.tip().revision==1);
+        auto parent=archive.tip().head;
+        auto va=Gossip::sign_change(parent,ka,council);
+        auto vb=Gossip::sign_change(parent,kb,council);
+        expect(KN_INVALID,[&]{archive.apply(e,ar,va);});
+        expect(KN_INVALID,[&]{Gossip::archive_decision({va,va});});
+        auto changed=council;
+        changed[1].rights=KN_RIGHT_STORE|KN_RIGHT_MANAGE;
+        expect(KN_INVALID,[&]{Gossip::archive_decision({va,Gossip::sign_change(parent,kb,changed)});});
+        auto decision=Gossip::archive_decision({va,vb});
+        archive.apply(e,ar,decision.first);
+        assert(archive.tip().revision==1);
+        expect(KN_INVALID,[&]{archive.authorize(e,ar,ka,KN_RIGHT_MANAGE);});
+        auto pin=catalog.inspect(e.policy);
+        auto grant=Gossip::sign_archive_permit(issuer,"demo",pin.release_seq,pin.root,160000000);
+        auto view=Gossip::archive_view(catalog,grant);
+        grant.back()^=1;
+        expect(KN_INTEGRITY,[&]{Gossip::archive_view(catalog,grant);});
+        auto clock=e.policy;
+        e.policy.now=109+5*365*86400;
+        expect(KN_STALE,[&]{archive.authorize(e,ar,ka,KN_RIGHT_STORE);});
+        expect(KN_STALE,[&]{view.inspect(e.policy);});
+        assert(Gossip::preserved_release(view,e.policy).seq==pin.release_seq);
+        PublicExchange offline(view,e.policy,dir+"/objects",65536);
+        archive.authorize(offline,ar,ka,KN_RIGHT_STORE);
+        offline.policy.now=160000000;
+        expect(KN_STALE,[&]{Gossip::preserved_release(view,offline.policy);});
+        e.policy.max_age=350000000;
+        archive.authorize(e,ar,ka,KN_RIGHT_STORE);
+        e.policy.now=160000000;
+        expect(KN_STALE,[&]{archive.authorize(e,ar,ka,KN_RIGHT_STORE);});
+        auto head=archive.tip().head;
+        expect(KN_INVALID,[&]{Gossip::sign_renewal(head,ka,council,160000000,320000000);});
+        auto ra=Gossip::sign_archive_renewal(head,ka,council,160000000,320000000);
+        auto rb=Gossip::sign_archive_renewal(head,kb,council,160000000,320000000);
+        auto term=Gossip::archive_decision({ra.first,rb.first});
+        archive.renew(e,ar,{term.first},term.second);
+        Gossip resumed(years,e,ar,folder("archive/state"),20,keys,council,Gossip::Governance::CommunityArchive);
+        assert(resumed.tip().revision==2);
+        resumed.authorize(e,ar,ka,KN_RIGHT_STORE);
+        e.policy=clock;
+    }
     for(bool restricted:{false,true}) {
         auto root=restricted?"tls/":"public/";
         auto sub=[&](const std::string& name){return folder(root+name);};
@@ -136,6 +228,9 @@ int main(int argc,char** argv) {
             });
         });
         ga.tcp(e,ar,ka,sub("stageA"),opts,[&](SwarmNode& node){
+            expect(KN_INVALID,[&]{node.enable_lan_discovery("127.0.0.1:7654");});
+            if(restricted) node.enable_lan_discovery("239.255.42.92:7654");
+            else expect(KN_INVALID,[&]{node.enable_lan_discovery("239.255.42.92:7654");});
             node.set_time(112);
             assert(node.connect({"B",address})=="B");
             assert(node.stats().sent>0 && node.stats().received>0);
@@ -215,5 +310,12 @@ int main(int argc,char** argv) {
         assert(reopened.tip().revision==3 && !reopened.rights(kb.public_key()));
         e.policy.now=200;
         expect(KN_STALE,[&]{ga.lease(e,ar);});
+        auto renewal=Gossip::sign_renewal(ga.tip().head,ka,replacement,200,300);
+        expect(KN_STALE,[&]{ga.renew(e,ar,{renewal.first},initial.head);});
+        ga.renew(e,ar,{renewal.first},renewal.second);
+        assert(ga.tip().revision==4 && !ga.rights(kb.public_key()));
+        ga.authorize(e,ar,ka,KN_RIGHT_MANAGE);
+        e.policy.now=199;
+        expect(KN_STALE,[&]{ga.authorize(e,ar,ka,KN_RIGHT_MANAGE);});
     }
 }

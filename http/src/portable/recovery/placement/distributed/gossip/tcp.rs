@@ -2,6 +2,7 @@
 //! Opt-in public TCP transport for pinned participants. Call require_tls for mutual TLS 1.3.
 #![doc = include_str!("../../../../../../SWARM_TCP.md")]
 use super::*;
+mod discovery;
 mod economy;
 mod handoff;
 mod sync;
@@ -32,6 +33,13 @@ pub struct Limits {
 
 #[derive(Default, Debug)]
 pub struct Stats {
+    pub inventory_offers: u64,
+    pub inventory_known: u64,
+    pub inventory_bytes: u64,
+    pub inventory_age_secs: u64,
+    pub archive_scans: u64,
+    pub archive_bad_bytes: u64,
+    pub archive_unproven_bytes: u64,
     pub sent: u64,
     pub received: u64,
     pub contacts: u64,
@@ -203,6 +211,7 @@ pub struct Node<'a> {
     refresh: i64,
     receipts: economy::Receipts,
     stability: economy::Stability,
+    discovery: Option<std::net::SocketAddrV4>,
     temporary: bool,
 }
 
@@ -283,6 +292,7 @@ impl<'a> Node<'a> {
             refresh: 0,
             receipts: Default::default(),
             stability: Default::default(),
+            discovery: None,
             temporary: false,
         })
     }
@@ -292,6 +302,19 @@ impl<'a> Node<'a> {
     pub fn require_tls(mut self) -> Result<Self> {
         self.tls = Some(tls::identity(self.signing)?);
         Ok(self)
+    }
+
+    /// Discover approved neighbors without static endpoints on a private IPv4 /24.
+    /// Requires mutual TLS. Only run/run_observed open the multicast socket.
+    pub fn enable_lan_discovery(&mut self, group: SocketAddr) -> Result<()> {
+        let SocketAddr::V4(group) = group else {
+            return Err(Error::Invalid);
+        };
+        if self.tls.is_none() || group.ip().octets()[..2] != [239, 255] || group.port() < 1024 {
+            return Err(Error::Invalid);
+        }
+        self.discovery = Some(group);
+        Ok(())
     }
 
     /// Opt in only for dedicated temporary helper journals. After sustained
@@ -441,7 +464,7 @@ impl<'a> Node<'a> {
             if !forward && p.member.id != self.gossip.owner {
                 continue;
             }
-            if let Some(r) = self.gossip.local(p, now)? {
+            if let Some(r) = self.gossip.local(p, now)?.filter(|r| r.until > now) {
                 list.push(offer(Kind::Inventory(i, r.rank.0), &r.bytes));
             }
         }
@@ -484,7 +507,7 @@ impl<'a> Node<'a> {
         receipts: &mut economy::Receipts,
     ) -> Result<()> {
         let mut offers = self.offers(&p.member.id, now)?;
-        offers.retain(|o| !receipts.known(&p.member.id, o, now, self.gossip.ttl));
+        receipts.select(&p.member.id, &mut offers, now, self.gossip.ttl);
         let bytes = serde_json::to_vec(&offers).map_err(|_| Error::Invalid)?;
         link.signed(self.signing, ctx, &bytes)?;
         let tag = [ctx, blake3::hash(&bytes).as_bytes()].concat();
@@ -493,6 +516,13 @@ impl<'a> Node<'a> {
             return Err(Error::Invalid);
         }
         for (o, &requested) in offers.iter().zip(&want) {
+            if matches!(o.kind, Kind::Inventory(..)) {
+                link.stats.inventory_offers += 1;
+                link.stats.inventory_known += u64::from(requested == 0);
+                if requested == 1 {
+                    link.stats.inventory_bytes += o.len;
+                }
+            }
             if requested == 1 {
                 let b = read(&self.file(o.kind, &p.member.id, true)?, MAX_FILE)?;
                 if b.len() as u64 != o.len || blake3::hash(&b).as_bytes() != &o.digest {
@@ -513,7 +543,14 @@ impl<'a> Node<'a> {
         Ok(())
     }
 
-    fn pull(&self, link: &mut Link<'_>, p: &Peer, ctx: &[u8], now: i64) -> Result<()> {
+    fn pull(
+        &self,
+        link: &mut Link<'_>,
+        p: &Peer,
+        ctx: &[u8],
+        now: i64,
+        receipts: &mut economy::Receipts,
+    ) -> Result<()> {
         let bytes = link.verified(&p.key, ctx)?;
         let offers: Vec<Offer> = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
         if offers.len() > MAX_ITEMS {
@@ -631,6 +668,7 @@ impl<'a> Node<'a> {
                         .is_none_or(|prev| prev.rank < r.rank)
                     {
                         save(&self.gossip.state, &src.file, &r.bytes)?;
+                        link.stats.inventory_age_secs += now.abs_diff(r.at);
                         link.stats.reports += 1;
                     }
                 }
@@ -648,6 +686,11 @@ impl<'a> Node<'a> {
                     }
                 }
             }
+        }
+        // A signed offer is also evidence that this neighbor knows the digest.
+        // This is a short-lived send hint only, never evidence of coverage.
+        for (o, &requested) in offers.iter().zip(&want) {
+            receipts.confirm(&p.member.id, o, requested, now);
         }
         link.signed(self.signing, &[&tag[..], b"ack"].concat(), &want)
     }
@@ -696,7 +739,7 @@ impl<'a> Node<'a> {
                             && expected.is_none_or(|e| e == id)
                     })
                     .map(|p| &p.key);
-                tls::connection(local.clone(), allowed, expected.is_some())
+                tls::connection(local.clone(), allowed, expected.is_some(), true)
             })
             .transpose()?;
         let mut link = Link {
@@ -779,15 +822,22 @@ impl<'a> Node<'a> {
             if link.verified(&peer.key, &theirs)? != b"hello" {
                 return Err(Error::Integrity);
             }
-            let mut receipts = std::mem::take(&mut self.receipts);
-            if expected.is_some() {
-                self.push(&mut link, peer, &mine, now, &mut receipts)?;
-                self.pull(&mut link, peer, &theirs, now)?;
-            } else {
-                self.pull(&mut link, peer, &theirs, now)?;
-                self.push(&mut link, peer, &mine, now, &mut receipts)?;
+            if link.reconciles() {
+                self.sync_catalog(&mut link)?;
             }
+            let mut receipts = std::mem::take(&mut self.receipts);
+            let exchanged = (|| -> Result<()> {
+                if expected.is_some() {
+                    self.push(&mut link, peer, &mine, now, &mut receipts)?;
+                    self.pull(&mut link, peer, &theirs, now, &mut receipts)?;
+                } else {
+                    self.pull(&mut link, peer, &theirs, now, &mut receipts)?;
+                    self.push(&mut link, peer, &mine, now, &mut receipts)?;
+                }
+                Ok(())
+            })();
             self.receipts = receipts;
+            exchanged?;
             if let Some(h) = self.gossip.handoff().filter(|h| {
                 let owner = &self.gossip.owner;
                 if h.shared() {
@@ -846,6 +896,10 @@ impl<'a> Node<'a> {
         self.stats.sent += stats.sent;
         self.stats.received += stats.received;
         self.stats.contacts += stats.contacts;
+        self.stats.inventory_offers += stats.inventory_offers;
+        self.stats.inventory_known += stats.inventory_known;
+        self.stats.inventory_bytes += stats.inventory_bytes;
+        self.stats.inventory_age_secs += stats.inventory_age_secs;
         self.stats.reports += stats.reports;
         if let Ok(ref id) = result {
             self.stats.online.insert(id.clone(), now);
@@ -877,6 +931,52 @@ impl<'a> Node<'a> {
         result
     }
 
+    // Refresh the on-disk proof table and reuse the signed inventory scan.
+    // The in-memory presence bitmap must not suppress a verified replacement
+    // of a slot that has failed authentication since the journal was opened.
+    fn scrub_archive(
+        &mut self,
+        site: &mut Keeper,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> Result<()> {
+        for a in site.slots.values_mut() {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            a.retain_proofs(64 * 1024 * 1024)?;
+        }
+        let (_, observed) =
+            self.gossip
+                .announce_observed(&self.routes[0], site, self.signing, &mut *cancel)?;
+        let mut unproven = 0;
+        for (&slot, a) in &mut site.slots {
+            let (j, t) = a.packed.as_ref().ok_or(Error::Invalid)?;
+            for i in 0..a.size.div_ceil(G) {
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                if !a.present(i as usize) || observed.coverage[slot].has(i) {
+                    continue;
+                }
+                let at = i * G;
+                let len = G.min(a.size - at);
+                match j.read_group(*t, at) {
+                    Ok(_) => unproven += len,
+                    Err(Error::Integrity) => {
+                        a.seen[i as usize / 64] &= !(1u64 << (i % 64));
+                        a.report.missing_bytes += len;
+                        a.report.corrupt_groups += 1;
+                        self.stats.archive_bad_bytes += len;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        self.stats.archive_unproven_bytes = unproven;
+        self.stats.archive_scans += 1;
+        Ok(())
+    }
+
     fn advance_current(
         &mut self,
         site: &mut Keeper,
@@ -891,8 +991,18 @@ impl<'a> Node<'a> {
             .online
             .retain(|_, at| now.saturating_sub(*at) < self.gossip.ttl);
         if now >= self.refresh {
-            self.gossip
-                .announce(&self.routes[0], site, self.signing, &mut cancel)?;
+            if self.gossip.community
+                && self
+                    .gossip
+                    .peers
+                    .iter()
+                    .any(|p| p.member.id == site.id() && self.gossip.stores(p))
+            {
+                self.scrub_archive(site, &mut cancel)?;
+            } else {
+                self.gossip
+                    .announce(&self.routes[0], site, self.signing, &mut cancel)?;
+            }
             self.refresh = now.saturating_add((self.gossip.ttl / 2).max(1));
             if self.gossip.handoff().is_some_and(Handoff::quorum) {
                 self.refresh = self.refresh.min(self.gossip.epoch_end(now));
@@ -1067,16 +1177,10 @@ impl<'a> Node<'a> {
             return Err(Error::Invalid);
         }
         listener.set_nonblocking(true)?;
-        let dial: Vec<_> = endpoints
-            .iter()
-            .filter(|(id, _)| {
-                self.gossip
-                    .changes
-                    .via
-                    .get(&self.gossip.owner)
-                    .map_or(**id > self.gossip.owner, |via| via.contains(*id))
-            })
-            .collect();
+        let mut lan = self
+            .discovery
+            .map(|g| discovery::Discovery::open(g, listener))
+            .transpose()?;
         let mut next = 0;
         let mut inbound = false;
         let mut next_pass = Instant::now();
@@ -1103,9 +1207,33 @@ impl<'a> Node<'a> {
                         observe(&self.stats, healthy)?;
                     }
                 }
-                next_pass = Instant::now() + Duration::from_secs(1);
+                // Above the legacy roster size a full placement pass and
+                // status checkpoint per second can starve the TCP loop.
+                // New policies, heartbeats and handoffs retain their deadlines.
+                let seconds = if self.gossip.peers.len() > 33 {
+                    (self.gossip.ttl as u64 / 8).clamp(1, 10)
+                } else {
+                    1
+                };
+                next_pass = Instant::now() + Duration::from_secs(seconds);
             }
             self.set_time(clock());
+            if let Some(lan) = &mut lan {
+                if lan.poll(self, endpoints, self.routes[0].policy.now) {
+                    self.stats.failures += 1;
+                }
+            }
+            let dial: Vec<_> = endpoints
+                .iter()
+                .chain(lan.iter().flat_map(discovery::Discovery::entries))
+                .filter(|(id, _)| {
+                    self.gossip
+                        .changes
+                        .via
+                        .get(&self.gossip.owner)
+                        .map_or(**id > self.gossip.owner, |via| via.contains(*id))
+                })
+                .collect();
             let accepted = if !inbound || dial.is_empty() {
                 match listener.accept() {
                     Ok((s, _)) => Some(s),
@@ -1120,21 +1248,28 @@ impl<'a> Node<'a> {
             let result = if let Some(s) = accepted {
                 self.exchange_inner(s, None, &mut stop, Some((site, &mut open, &mut clock)))
             } else if !dial.is_empty() {
-                let (id, addr) = dial[next];
+                let (id, addr) = dial[next % dial.len()];
                 next = (next + 1) % dial.len();
                 if !self.neighbors().contains(id) {
                     Ok(String::new())
                 } else {
-                    TcpStream::connect_timeout(addr, self.limits.timeout)
-                        .map_err(Error::Io)
-                        .and_then(|s| {
-                            self.exchange_inner(
-                                s,
-                                Some(id),
-                                &mut stop,
-                                Some((site, &mut open, &mut clock)),
-                            )
-                        })
+                    TcpStream::connect_timeout(
+                        addr,
+                        if endpoints.contains_key(id) {
+                            self.limits.timeout
+                        } else {
+                            self.limits.timeout.min(Duration::from_secs(1))
+                        },
+                    )
+                    .map_err(Error::Io)
+                    .and_then(|s| {
+                        self.exchange_inner(
+                            s,
+                            Some(id),
+                            &mut stop,
+                            Some((site, &mut open, &mut clock)),
+                        )
+                    })
                 }
             } else {
                 Ok(String::new())
@@ -1148,15 +1283,17 @@ impl<'a> Node<'a> {
             }
             let percent = u32::from(self.limits.active_percent);
             let cooldown = start.elapsed().saturating_mul(100 - percent) / percent;
-            // Reduce idle outbound sweeps while continuing to poll inbound sockets.
-            let idle = if batch && healthy && !inbound && !dial.is_empty() {
-                Duration::from_millis(
-                    (self.gossip.ttl as u64 * 1000 / (8 * dial.len() as u64)).min(500),
-                )
-            } else {
-                Duration::ZERO
-            };
-            let until = Instant::now() + self.limits.interval.max(cooldown).max(idle);
+            // One serial worker has to cover all its neighbors, including
+            // inbound polls. Keep the signed lifetime and duty-cycle bound.
+            let delay = poll_delay(
+                self.limits.interval,
+                self.gossip.ttl,
+                self.gossip.peers.len(),
+                endpoints.len() + lan.as_ref().map_or(0, |d| d.entries().count()),
+                dial.len(),
+                batch && healthy && !inbound,
+            );
+            let until = Instant::now() + delay.max(cooldown);
             while !stop() && Instant::now() < until {
                 thread::sleep(
                     until
@@ -1166,5 +1303,38 @@ impl<'a> Node<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn poll_delay(
+    interval: Duration,
+    ttl: i64,
+    members: usize,
+    degree: usize,
+    outbound: usize,
+    idle: bool,
+) -> Duration {
+    let ms = ttl as u64 * 1000;
+    if members >= 16 && ttl >= 8 {
+        // Reserve time for signing, storage and multiple hops. Inbound-only
+        // leaves must wake promptly or they serialize the whole hub's sweep.
+        let budget = if outbound == 0 {
+            10
+        } else {
+            (ms / (64 * degree.max(1) as u64)).clamp(10, 100)
+        };
+        let base = interval.min(Duration::from_millis(budget));
+        return if idle && outbound > 0 {
+            base.max(Duration::from_millis(
+                (ms / (32 * degree.max(1) as u64)).min(150),
+            ))
+        } else {
+            base
+        };
+    }
+    if idle && outbound > 0 {
+        interval.max(Duration::from_millis((ms / (8 * outbound as u64)).min(500)))
+    } else {
+        interval
     }
 }

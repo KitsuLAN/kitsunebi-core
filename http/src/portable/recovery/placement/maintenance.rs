@@ -385,7 +385,7 @@ pub fn maintain(
     mut open: impl FnMut(&str, usize) -> Result<Assembly>,
     mut cancel: impl FnMut() -> bool,
 ) -> Result<Round> {
-    if sites.is_empty() || sites.len() > 33 {
+    if sites.is_empty() || sites.len() > MAX_MEMBERS {
         return Err(Error::Invalid);
     }
     if cancel() {

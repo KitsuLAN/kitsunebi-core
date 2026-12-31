@@ -103,13 +103,16 @@ Subscription::ack	pub fn ack(&mut self, revision: u64) -> Result<()>
 Subscription::cursor	pub fn cursor(&self) -> Option<u64>
 Subscription::poll	pub fn poll(&mut self, timeout: Duration) -> Result<Option<SnapshotEvent>>
 Subscription::renew	pub fn renew(&mut self, passport: &str) -> Result<()>
+catalog::Catalog::archive_view	pub fn archive_view(&self, permit: &[u8]) -> Result<Self>
 catalog::Catalog::export	pub fn export(&self) -> Result<Vec<u8>>
 catalog::Catalog::import	pub fn import(&self, raw: &[u8]) -> Result<()>
 catalog::Catalog::inspect	pub fn inspect(&self, policy: &Policy<'_>) -> Result<(Pointer, Sources)>
 catalog::Catalog::new	pub fn new( dir: impl AsRef<Path>, issuer: &str, namespace: &str, name: &str, ) -> Result<Self>
+catalog::Catalog::preserved_release	pub fn preserved_release( &self, policy: &Policy<'_>, ) -> Result<([u8; 32], u64, i64)>
 catalog::Catalog::refresh	pub fn refresh(&self, client: &Client) -> Result<()>
 catalog::Catalog::refresh_sources	pub fn refresh_sources(&self, client: &Client) -> Result<()>
 catalog::Catalog::resolve	pub fn resolve( &self, template: &Client, policy: &Policy<'_>, ) -> Result<Resolved>
+catalog::Catalog::sign_archive_permit	pub fn sign_archive_permit( issuer: &SigningKey, name: &str, seq: u64, root: [u8; 32], until: i64, ) -> Result<Vec<u8>>
 confidential::Attachment::backup	pub fn backup( &self, store: &impl Backup, method: Method, id: &Context, ) -> Result<VerifiedBackup>
 confidential::Attachment::ciphertext_size	pub fn ciphertext_size(&self) -> u64
 confidential::Attachment::recover	pub fn recover( provider: &dyn Provider, method: Method, id: &Context, envelope: &[u8], ) -> Result<Self>
@@ -175,6 +178,7 @@ lan::ScopedIp::is_loopback	pub const fn is_loopback(&self) -> bool
 lan::ScopedIp::to_ip_addr	pub const fn to_ip_addr(&self) -> IpAddr
 portable::Assembly::checkpoint	pub fn checkpoint(&self) -> Result<()>
 portable::Assembly::deliver	pub fn deliver( &mut self, plan: Plan<'_>, progress: impl FnMut(Report) -> bool, ) -> Result<Outcome>
+portable::Assembly::deliver_resilient	pub fn deliver_resilient( &mut self, plan: Plan<'_>, lanes: &[Source<'_>], progress: impl FnMut(Report) -> bool, ) -> Result<(Outcome, Recovery)>
 portable::Assembly::fill	pub fn fill( &mut self, session: &Session, progress: impl FnMut(Report) -> bool, ) -> Result<Report>
 portable::Assembly::new	pub fn new(target: &Path, root: [u8; 32], size: u64) -> Result<Self>
 portable::Assembly::publish	pub fn publish(self, progress: impl FnMut(u64, u64) -> bool) -> Result<Report>
@@ -242,18 +246,24 @@ portable::recovery::placement::distributed::gossip::Gossip::lease	pub fn lease( 
 portable::recovery::placement::distributed::gossip::Gossip::member	pub fn member(&self, id: &str) -> Option<Enrollment>
 portable::recovery::placement::distributed::gossip::Gossip::members	pub fn members(&self) -> impl Iterator<Item = &str>
 portable::recovery::placement::distributed::gossip::Gossip::open	pub fn open( campaign: &'a Campaign, relay: &Relay<'_>, state: &Path, keys: &BTreeMap<String, [u8; 32]>, ttl: u32, ) -> Result<Self>
+portable::recovery::placement::distributed::gossip::Gossip::open_archive	pub fn open_archive( campaign: &'a Campaign, relay: &Relay<'_>, state: &Path, keys: &BTreeMap<String, [u8; 32]>, ttl: u32, permissions: Permissions, ) -> Result<Self>
 portable::recovery::placement::distributed::gossip::Gossip::open_restricted	pub fn open_restricted( campaign: &'a Campaign, relay: &Relay<'_>, state: &Path, keys: &BTreeMap<String, [u8; 32]>, ttl: u32, permissions: Permissions, ) -> Result<Self>
 portable::recovery::placement::distributed::gossip::Gossip::permissions	pub fn permissions(&self) -> Option<&Permissions>
 portable::recovery::placement::distributed::gossip::Gossip::policy_head	pub fn policy_head(&self) -> [u8; 32]
 portable::recovery::placement::distributed::gossip::Gossip::quorum_status	pub fn quorum_status(&self, now: i64) -> Result<Option<QuorumStatus>>
 portable::recovery::placement::distributed::gossip::Gossip::refresh_permissions	pub fn refresh_permissions(&mut self) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::renew	pub fn renew( &mut self, relay: &Relay<'_>, records: &[&[u8]], expected: [u8; 32], ) -> Result<()>
 portable::recovery::placement::distributed::gossip::Gossip::require_checkpoint	pub fn require_checkpoint(&self, revision: u32, head: [u8; 32]) -> Result<()>
 portable::recovery::placement::distributed::gossip::Gossip::revision	pub fn revision(&self) -> u32
 portable::recovery::placement::distributed::gossip::Gossip::seal_for_readers	pub fn seal_for_readers( &self, relay: &Relay<'_>, manager: &SigningKey, source: &Vault, id: &Context, input: impl Read, size: u64, output: impl Write, readers: &[(VerifyingKey, &Vault)], ) -> Result<VerifiedBackup>
+portable::recovery::placement::distributed::gossip::Gossip::term	pub fn term(&self) -> [i64; 2]
 portable::recovery::placement::distributed::gossip::Handoff::quorum	pub fn quorum(&self) -> bool
 portable::recovery::placement::distributed::gossip::Permissions::allows	pub fn allows(&self, key: &[u8; 32], right: Right) -> bool
+portable::recovery::placement::distributed::gossip::Permissions::archive_decision	pub fn archive_decision(votes: &[&[u8]]) -> Result<Vec<u8>>
 portable::recovery::placement::distributed::gossip::Permissions::check_manager	pub fn check_manager(&self, key: &VerifyingKey) -> Result<()>
+portable::recovery::placement::distributed::gossip::Permissions::sign_archive_renewal	pub fn sign_archive_renewal( self, parent: [u8; 32], manager: &SigningKey, opens: i64, expires: i64, ) -> Result<Vec<u8>>
 portable::recovery::placement::distributed::gossip::Permissions::sign_change	pub fn sign_change( self, parent: [u8; 32], manager: &SigningKey, membership: Option<Membership>, ) -> Result<Vec<u8>>
+portable::recovery::placement::distributed::gossip::Permissions::sign_renewal	pub fn sign_renewal( self, parent: [u8; 32], manager: &SigningKey, opens: i64, expires: i64, ) -> Result<Vec<u8>>
 portable::recovery::placement::distributed::gossip::Permissions::sign_update	pub fn sign_update( self, parent: [u8; 32], manager: &SigningKey, ) -> Result<Vec<u8>>
 portable::recovery::placement::distributed::gossip::Permissions::validate	pub fn validate(&self) -> Result<()>
 portable::recovery::placement::distributed::gossip::SigningKey::as_bytes	pub fn as_bytes(&self) -> &[u8; 32]
@@ -267,6 +277,7 @@ portable::recovery::placement::distributed::gossip::SigningKey::verify	pub fn ve
 portable::recovery::placement::distributed::gossip::SigningKey::verify_strict	pub fn verify_strict( &self, message: &[u8], signature: &Signature, ) -> Result<(), Error>
 portable::recovery::placement::distributed::gossip::SigningKey::verifying_key	pub fn verifying_key(&self) -> VerifyingKey
 portable::recovery::placement::distributed::gossip::tcp::Node::advance	pub fn advance( &mut self, site: &mut Keeper, open: impl FnMut(&str, usize) -> Result<Assembly>, cancel: impl FnMut() -> bool, ) -> Result<bool>
+portable::recovery::placement::distributed::gossip::tcp::Node::enable_lan_discovery	pub fn enable_lan_discovery(&mut self, group: SocketAddr) -> Result<()>
 portable::recovery::placement::distributed::gossip::tcp::Node::exchange	pub fn exchange( &mut self, stream: TcpStream, expected: Option<&str>, cancel: impl FnMut() -> bool, ) -> Result<String>
 portable::recovery::placement::distributed::gossip::tcp::Node::new	pub fn new( gossip: &'a Gossip<'a>, signing: &'a SigningKey, routes: [Relay<'a>; 5], dir: &Path, limits: Limits, ) -> Result<Self>
 portable::recovery::placement::distributed::gossip::tcp::Node::require_tls	pub fn require_tls(self) -> Result<Self>
