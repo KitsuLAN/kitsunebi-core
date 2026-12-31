@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+cmake_minimum_required(VERSION 3.21)
+set(args rustc --release --locked -p kitsunebi-http-ffi --target-dir "@KITSUNEBI_CARGO_TARGET_DIR@")
+if(NOT "@cargo_features@" STREQUAL "")
+    list(APPEND args --features "@cargo_features@")
+endif()
+execute_process(COMMAND "@CARGO@" ${args} -- --print native-static-libs
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE log)
+if(NOT status EQUAL 0)
+    message(FATAL_ERROR "${output}\n${log}")
+endif()
+string(REGEX MATCH "native-static-libs: ([^\r\n]+)" match "${log}\n${output}")
+if(NOT match)
+    message(FATAL_ERROR "Cargo did not report native libraries: ${log}")
+endif()
+# Keep each Apple framework and its name as one CMake link item.
+string(REGEX REPLACE "-framework ([^ ]+)" "\"-framework \\1\"" native "${CMAKE_MATCH_1}")
+separate_arguments(native UNIX_COMMAND "${native}")
+if(APPLE)
+    # Apple compiler drivers already link libSystem, which includes libc and libm.
+    list(REMOVE_ITEM native "-lSystem" "-lc" "-lm")
+endif()
+file(WRITE "@stage@/KitsunebiNative.cmake" "set(_kn_native [==[${native}]==])\n")
+foreach(lib IN ITEMS @libraries@)
+    file(COPY_FILE "@KITSUNEBI_CARGO_TARGET_DIR@/release/${lib}" "@stage@/${lib}" ONLY_IF_DIFFERENT)
+endforeach()
+if(APPLE)
+    # Cargo embeds an absolute build path. Only patch our private staging copy.
+    # Drop linker debug references to absolute native object paths.
+    execute_process(COMMAND strip -S "@stage@/@shared@" COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND install_name_tool -id "@install_id@" "@stage@/@shared@"
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND codesign --force --sign - "@stage@/@shared@" COMMAND_ERROR_IS_FATAL ANY)
+endif()

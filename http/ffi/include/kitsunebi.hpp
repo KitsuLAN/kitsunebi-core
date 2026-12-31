@@ -49,6 +49,21 @@ inline const char* text(const std::string& s) {
 inline std::string copy(kn_text t) { return std::string(t.data, t.len); }
 } // namespace detail
 
+struct SdkInfo {
+    uint32_t abi_version, api_revision;
+    uint64_t features;
+    std::string version;
+    bool supports(uint64_t required) const noexcept {
+        return abi_version == KN_ABI_VERSION && api_revision >= KN_API_REVISION &&
+               (features & required) == required;
+    }
+};
+inline SdkInfo sdk_info() {
+    kn_sdk_info s{};
+    detail::check(kn_sdk_query(&s));
+    return {s.abi_version, s.api_revision, s.features, std::string(s.version.data, s.version.len)};
+}
+
 class StartupProfile {
     std::unique_ptr<kn_profile, decltype(&kn_profile_free)> handle_{nullptr, kn_profile_free};
 public:

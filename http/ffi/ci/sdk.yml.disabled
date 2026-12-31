@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Inert template. Keep outside .github/workflows until explicitly enabled.
+name: Package native SDK
+"on":
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Build one native SDK
+        required: true
+        type: choice
+        options:
+          - ubuntu-24.04
+          - macos-15
+          - windows-2022
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ${{ inputs.platform }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - name: Build, unpack and test C11 and C++17 consumers
+        working-directory: http
+        run: cmake -P ffi/ci/package.cmake
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kitsunebi-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            http/target/sdk-package/Kitsunebi-*.tar.gz
+            http/target/sdk-package/Kitsunebi-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

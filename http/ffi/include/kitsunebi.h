@@ -31,6 +31,25 @@ typedef struct { uint32_t code, http_status; uint64_t sequence; } kn_result;
 typedef struct { uint8_t bytes[32]; } kn_hash;
 typedef struct { kn_hash root; uint64_t size; } kn_blob;
 typedef struct { const char *data; size_t len; } kn_text;
+/* SDK capabilities describe this library, not the remote node. The
+   version string is borrowed until unload and is not NUL-terminated. */
+#define KN_API_REVISION 1u
+#define KN_FEATURE_HTTP2        (UINT64_C(1) << 0)
+#define KN_FEATURE_WSS          (UINT64_C(1) << 1)
+#define KN_FEATURE_BITTORRENT   (UINT64_C(1) << 2)
+#define KN_FEATURE_RECOVERY     (UINT64_C(1) << 3)
+#define KN_FEATURE_LAN_PAIR     (UINT64_C(1) << 4)
+#define KN_FEATURE_SWARM_TCP    (UINT64_C(1) << 5)
+#define KN_FEATURE_CONFIDENTIAL (UINT64_C(1) << 6)
+#define KN_FEATURE_VAULT        (UINT64_C(1) << 7)
+#define KN_FEATURE_KEYCHAIN     (UINT64_C(1) << 8)
+typedef struct {
+    uint32_t abi_version, api_revision;
+    uint64_t features;
+    kn_text version;
+} kn_sdk_info;
+kn_result kn_sdk_query(kn_sdk_info *out);
+
 typedef struct {
     kn_text name, version, notes;
     uint64_t sequence; /* zero for a manifest requested by hash */

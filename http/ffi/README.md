@@ -44,21 +44,19 @@ sh ffi/tests/run.sh
 библиотекой и проверяет их на контрольном примере v1 через HTTP на loopback.
 Python используется только при проверке.
 
-Пример подключения в CMake для локальной сборки macOS или Linux, где
-`KN_HTTP_DIR` указывает на абсолютный путь к каталогу `http`
+## Установка SDK через CMake
 
-```cmake
-add_library(Kitsunebi::http SHARED IMPORTED)
-set_target_properties(Kitsunebi::http PROPERTIES
-    IMPORTED_LOCATION "${KN_HTTP_DIR}/target/release/${CMAKE_SHARED_LIBRARY_PREFIX}kitsunebi_http_ffi${CMAKE_SHARED_LIBRARY_SUFFIX}"
-    INTERFACE_INCLUDE_DIRECTORIES "${KN_HTTP_DIR}/ffi/include")
-target_compile_features(my_app PRIVATE cxx_std_17)
-target_link_libraries(my_app PRIVATE Kitsunebi::http)
+```sh
+cmake -S ffi -B target/sdk -DKITSUNEBI_FEATURES=all
+cmake --build target/sdk
+cmake --install target/sdk --prefix "$PWD/target/prefix"
 ```
 
-При поставке приложения включите динамическую библиотеку в пакет и настройте
-путь загрузки для целевой ОС. Для статической линковки получите системные
-зависимости через `cargo rustc --release --locked -p kitsunebi-http-ffi -- --print native-static-libs`.
+В приложении укажите префикс через CMAKE_PREFIX_PATH и подключите
+`find_package(Kitsunebi 0.4 CONFIG REQUIRED)`. Цели `Kitsunebi::http`
+и `Kitsunebi::http_static` передают заголовки и макросы опций.
+[Руководство по поставке](SDK.md) описывает компоненты, проверку
+возможностей через kn_sdk_query и сборку архива с CPack.
 
 ## Пример C++
 
@@ -183,3 +181,18 @@ if (next.outboard_len() <= budget) {
 kn_session_outboard_len, kn_session_prepare_import, kn_session_import_range,
 kn_session_repair. Для новых символов пересоберите библиотеку.
 [Методика замеров и ограничения](../README.md#стоимость-метаданных).
+
+### Локальная поставка SDK и отключённый шаблон Actions
+
+Из каталога `http` запустите `cmake -P ffi/ci/package.cmake`. Скрипт собирает
+полный SDK, создаёт архив и SHA-256 в `target/sdk-package`, проверяет сумму,
+распаковывает архив и запускает четыре теста C11 и C++17 с обоими видами
+линковки. Для работы нужны локальные инструменты из [SDK.md](SDK.md).
+При заполненном кэше Cargo можно задать `CARGO_NET_OFFLINE=true`.
+
+[Шаблон Actions](ci/sdk.yml.disabled) хранится вне `.github/workflows`.
+GitHub его не запускает. Чтобы в будущем включить ручную сборку, скопируйте
+шаблон в `.github/workflows/sdk.yml` в корне репозитория и добавьте его
+в основную ветку. Единственный триггер — `workflow_dispatch`. Вручную
+выбирается одна платформа. Успешная сборка сохраняет архив и SHA-256
+на три дня. Публикация релиза и запись в репозиторий не предусмотрены.

@@ -197,6 +197,45 @@ extern "C" fn kn_abi_version() -> u32 {
     1
 }
 
+// Stable ABI v1 descriptor. New optional features get new bits, never new
+// fields. Increment api_revision for additions to the mandatory symbol set.
+#[repr(C)]
+struct SdkInfo {
+    abi_version: u32,
+    api_revision: u32,
+    features: u64,
+    version: Text,
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_sdk_query(out: Out<'_, SdkInfo>) -> Status {
+    output(out, || {
+        let version = env!("CARGO_PKG_VERSION");
+        let flags = [
+            cfg!(feature = "http2"),
+            cfg!(feature = "wss"),
+            cfg!(feature = "bittorrent"),
+            cfg!(feature = "recovery"),
+            cfg!(feature = "lan-pair"),
+            cfg!(feature = "swarm-tcp"),
+            cfg!(feature = "confidential"),
+            cfg!(feature = "vault"),
+            cfg!(all(feature = "vault", target_os = "macos")),
+        ];
+        Ok(SdkInfo {
+            abi_version: kn_abi_version(),
+            api_revision: 1,
+            features: flags
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (i, &on)| mask | (u64::from(on) << i)),
+            version: Text {
+                data: version.as_ptr().cast(),
+                len: version.len(),
+            },
+        })
+    })
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kn_client_new(
     base: *const c_char,
