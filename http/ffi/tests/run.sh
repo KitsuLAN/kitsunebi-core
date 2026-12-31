@@ -10,7 +10,7 @@ cargo build --locked -p kitsunebi-http-ffi "$@" --target-dir "${CARGO_TARGET_DIR
 lib=$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)
 build() {
     if [ "${KN_TEST_ALL:-0}" = 1 ]; then
-        set -- "$@" -DKN_LAN_PAIR -DKN_RECOVERY -DKN_BITTORRENT -DKN_WSS -DKN_HTTP2 -DKN_VAULT
+        set -- "$@" -DKN_SWARM_TCP -DKN_LAN_PAIR -DKN_RECOVERY -DKN_BITTORRENT -DKN_WSS -DKN_HTTP2 -DKN_VAULT
     fi
     "$@" -Wall -Wextra -Werror -pedantic -Iffi/include -L"$lib" -Wl,-rpath,"$lib" -lkitsunebi_http_ffi
 }

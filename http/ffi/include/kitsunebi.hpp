@@ -1916,6 +1916,7 @@ struct RelaySettings {
 
 // The catalog must outlive the exchange. Update policy.now before each round.
 class PublicExchange {
+    friend class Gossip;
     friend class Campaign;
     friend class Work;
     friend class PortablePlan;
@@ -2044,6 +2045,7 @@ public:
 #endif
 #ifdef KN_VAULT
 class Vault {
+    friend class Gossip;
     std::unique_ptr<kn_vault, decltype(&kn_vault_free)> handle_{nullptr, kn_vault_free};
     explicit Vault(kn_vault* raw) { handle_.reset(raw); }
 public:
@@ -2127,5 +2129,8 @@ public:
         return data;
     }
 };
+#endif
+#ifdef KN_SWARM_TCP
+#include "kitsunebi_swarm.hpp"
 #endif
 } // namespace kitsunebi

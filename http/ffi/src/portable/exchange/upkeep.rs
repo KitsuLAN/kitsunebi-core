@@ -411,3 +411,6 @@ unsafe extern "C" fn kn_work_rebuild(
         })
     })
 }
+
+#[cfg(feature = "swarm-tcp")]
+mod swarm;

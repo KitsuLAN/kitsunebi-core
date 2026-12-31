@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 
+#if defined(KN_SWARM_TCP) && !defined(KN_RECOVERY)
+#define KN_RECOVERY 1
+#endif
 #if defined(KN_VAULT) && !defined(KN_CONFIDENTIAL)
 #define KN_CONFIDENTIAL 1
 #endif
@@ -1086,6 +1089,9 @@ kn_result kn_vault_read(const kn_vault *, const kn_client *, const kn_hash *id, 
 #include "kitsunebi_publisher.h"
 #ifdef KN_CONFIDENTIAL
 #include "kitsunebi_confidential.h"
+#endif
+#ifdef KN_SWARM_TCP
+#include "kitsunebi_swarm.h"
 #endif
 #ifdef __cplusplus
 }

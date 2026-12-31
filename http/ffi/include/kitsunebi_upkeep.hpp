@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Included by kitsunebi.hpp inside namespace kitsunebi under KN_RECOVERY.
 class KeeperSet {
+    friend class Gossip;
+    friend class SwarmNode;
     friend class Campaign;
     friend class Work;
     std::unique_ptr<kn_keepers,decltype(&kn_keepers_free)> sites_{nullptr,kn_keepers_free};
@@ -73,6 +75,7 @@ public:
 };
 
 class Work {
+    friend class Gossip;
     friend class Campaign;
     std::unique_ptr<kn_work,decltype(&kn_work_free)> handle_;
     explicit Work(kn_work* w):handle_(w,kn_work_free){}
@@ -109,14 +112,15 @@ public:
 };
 
 class Campaign {
-    std::unique_ptr<kn_campaign,decltype(&kn_campaign_free)> handle_{nullptr,kn_campaign_free};
+    friend class Gossip;
+    std::shared_ptr<kn_campaign> handle_;
 public:
     Campaign(const kn_campaign_schedule& times,const std::vector<const Volunteer*>& keepers,
              const std::vector<const Volunteer*>& helpers={}) {
         auto k=KeeperSet::roster(keepers),h=KeeperSet::roster(helpers);
         kn_campaign* p=nullptr;
         detail::check(kn_campaign_new(&times,k.data(),k.size(),h.data(),h.size(),&p));
-        handle_.reset(p);
+        handle_.reset(p,kn_campaign_free);
     }
     void announce(const PublicExchange& e,const RelaySettings& r,const std::string& dir,
                   const KeeperSet& sites,size_t site,const DeliveryCancel* stop=nullptr) const {

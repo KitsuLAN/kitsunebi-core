@@ -13,10 +13,13 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 blake3 = "1.8"
 tempfile = "3"
+serde_json = { version = "1", optional = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"], optional = true }
 kitsunebi-http = { path = ".." }
 kitsunebi-core = { path = "../.." }
 
 [features]
+swarm-tcp = ["recovery", "kitsunebi-http/swarm-tcp", "dep:ed25519-dalek", "dep:serde_json"]
 lan-pair = ["kitsunebi-http/lan-pair", "http2"]
 recovery = ["kitsunebi-http/recovery"]
 confidential = ["kitsunebi-http/confidential"]

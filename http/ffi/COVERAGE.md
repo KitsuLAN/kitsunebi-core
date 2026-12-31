@@ -13,6 +13,7 @@
 | KNX1, KNX2, обмен и сохранение групп роя | базовая | — | [Два участника](tests/relay.cpp) |
 | KNE1, план размещения, восстановление, KNX2 place и heal | recovery | KN_RECOVERY | [Ремонт и повторный запуск](tests/portable.cpp) |
 | KeeperSet, Campaign, Work | recovery | KN_RECOVERY | [Обслуживание хранилищ](KEEPERS.md) |
+| Gossip, полномочия, TCP и TLS | swarm-tcp | KN_SWARM_TCP | [Управление роем](SWARM.md) |
 | Вложения KNC1, ключи и собственные службы восстановления | confidential | KN_CONFIDENTIAL | [C11 и C++17](CONFIDENTIAL.md) |
 | Хранилище, проверка копии и перенос доступа | vault | KN_VAULT | [Vault](VAULT.md) |
 | DNS-SD, привязка узла к сертификату, выбор адреса | lan-pair | KN_LAN_PAIR | [Закрепление сертификата](tests/lan.cpp) |
@@ -119,6 +120,7 @@ Python 3, OpenSSL и nm выполните
 ```sh
 sh ffi/tests/run.sh
 sh ffi/tests/portable.sh
+sh ffi/tests/swarm.sh
 sh ffi/tests/confidential.sh
 sh ffi/tests/publisher.sh
 KN_TEST_ALL=1 sh ffi/tests/run.sh
@@ -137,5 +139,4 @@ cargo test --locked --workspace --all-features -- --test-threads=2
 
 | Следующий этап | Что остаётся проверить или открыть через C |
 |---|---|
-| Управление роем | Gossip, полномочия, смена состава, передача ответственности, TCP и TLS |
 | Проверка паритета | Сопоставление отдельных методов Client, Session, очереди, источников, планировщика и журнала с существующими составными операциями C и C++ |
