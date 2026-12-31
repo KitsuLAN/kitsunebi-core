@@ -53,15 +53,20 @@ impl Client {
         if let Some(h) = &self.h2 {
             routed = h.reroute(&routed)?;
         }
+        routed.get_window = self.get_window.clone();
         routed.cache = self.cache.clone();
         routed.recovery = self.recovery;
         if let Some(pool) = &self.pool {
             routed = routed.with_mirrors(&pool.endpoints().skip(1).collect::<Vec<_>>())?;
         }
+        if let Some(routes) = &self.discovery {
+            routed = routed.with_discovery(routes.manager())?;
+        }
         Ok(routed)
     }
     pub(crate) fn mirror_client(&self, base: &str) -> Result<Self> {
-        let mirror = Self::build(base, self.agent.config().proxy().cloned())?;
+        let mut mirror = Self::build(base, self.agent.config().proxy().cloned())?;
+        mirror.get_window = self.get_window.clone();
         #[cfg(feature = "http2")]
         if let Some(h) = &self.h2 {
             if !mirror.base.starts_with("https://") {

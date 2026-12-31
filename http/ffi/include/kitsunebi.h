@@ -17,7 +17,8 @@ enum {
     KN_OK = 0, KN_INVALID = 1, KN_TRANSPORT = 2, KN_HTTP = 3, KN_LIMIT = 4,
     KN_INTEGRITY = 5, KN_NO_RELEASE = 6, KN_WITHDRAWN = 7, KN_STALE = 8,
     KN_CANCELLED = 9, KN_IO = 10, KN_PANIC = 11,
-    KN_CONFLICT = 12, KN_OPERATION_REUSED = 13, KN_PUBLIC_NAMESPACE = 14
+    KN_CONFLICT = 12, KN_OPERATION_REUSED = 13, KN_PUBLIC_NAMESPACE = 14,
+    KN_VAULT_UNAVAILABLE = 15, KN_VAULT_DENIED = 16, KN_RANDOM = 17
 };
 /* http_status for KN_HTTP and 409 errors, sequence for KN_WITHDRAWN and KN_CONFLICT. */
 typedef struct { uint32_t code, http_status; uint64_t sequence; } kn_result;
@@ -445,6 +446,9 @@ kn_result kn_client_with_mirrors(const kn_client *, const char *const *mirrors, 
 /* New client. Per public Session range, including first GET: 1..16 attempts, 1..120000 ms. */
 kn_result kn_client_with_recovery(const kn_client *, uint32_t attempts, uint32_t budget_ms, kn_client **out);
 kn_result kn_client_source_stats(const kn_client *, kn_mirror_report *out);
+/* Traffic classes, distinct from queue job classes. Foreground includes launch. */
+enum { KN_MIRROR_FOREGROUND = 0, KN_MIRROR_BACKGROUND = 1 };
+kn_result kn_client_source_stats_for(const kn_client *, uint32_t traffic, kn_mirror_report *out);
 
 typedef struct {
     uint64_t requests, body_bytes, payload_bytes, unique_bytes, shortened;
@@ -764,6 +768,37 @@ kn_result kn_delivery_set_step_get(const kn_delivery_set_report *, size_t, kn_de
 kn_result kn_delivery_set_detail_get(const kn_delivery_set_report *, size_t, kn_delivery_report **);
 kn_result kn_delivery_set_sample_get(const kn_delivery_set_report *, size_t, kn_delivery_set_sample *);
 kn_result kn_delivery_set_update_get(const kn_delivery_set_report *, size_t, kn_delivery_set_update *);
+#ifdef KN_VAULT
+/* Optional --features vault. IDs and account versions are stable nonzero 32-byte
+   values. Only use fresh attachment IDs. All byte spans are borrowed, disjoint.
+   Store KNV1 and the envelope directory off-device. Never persist raw secrets. */
+typedef struct kn_vault kn_vault;
+enum { KN_PERSONAL=1, KN_ACCOUNT_SERVER=2, KN_EXTERNAL_SERVICE=3 };
+#define KN_VAULT_PACKAGE 84u
+kn_result kn_vault_open(const char *dir, const kn_hash *account, uint32_t method,
+                        const uint8_t secret[32], kn_vault **out);
+#if defined(__APPLE__) && defined(__MACH__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+kn_result kn_vault_keychain(const char *dir, const kn_hash *account, uint32_t create, kn_vault **out);
+#endif
+#endif
+void kn_vault_free(kn_vault *);
+kn_result kn_vault_import(const char *dir, const kn_hash *account, const uint8_t *password,
+                          size_t length, const uint8_t package[KN_VAULT_PACKAGE], kn_vault **out);
+kn_result kn_vault_export(const kn_vault *, const uint8_t *password, size_t length,
+                          uint8_t package[KN_VAULT_PACKAGE]);
+/* Allocate n + 16 * max(1, ceil(n/16368)) bytes. Discard output and retire ID on failure. */
+kn_result kn_vault_seal(const kn_vault *, const kn_vault *backup_or_null, const kn_hash *id,
+                        const uint8_t *plain, size_t n, uint8_t *dst, size_t capacity, kn_blob *out);
+kn_result kn_vault_verify(const kn_vault *, const kn_hash *id, const kn_hash *root);
+kn_result kn_vault_transfer(const kn_vault *, const kn_vault *to, const kn_hash *id, const kn_hash *root);
+kn_result kn_vault_upload(const kn_vault *, const kn_client *, const kn_hash *id, const kn_hash *root,
+                          const char *ns, const char *passport, const uint8_t *ciphertext, size_t n);
+/* Up to 64 records per call. Private credentials required. */
+kn_result kn_vault_read(const kn_vault *, const kn_client *, const kn_hash *id, const kn_hash *root,
+                        const kn_access *, uint64_t disk_bytes, uint64_t start, uint8_t *dst, size_t n);
+#endif
 #ifdef __cplusplus
 }
 #endif

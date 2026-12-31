@@ -192,6 +192,7 @@ impl Session {
             pool.fetch(
                 &self.path,
                 range.clone(),
+                crate::MirrorClass::Background,
                 true,
                 c.recovery,
                 |r, cursor, _| {

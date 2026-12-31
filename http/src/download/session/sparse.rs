@@ -237,7 +237,14 @@ impl Session {
                                 b.min(at + s.sizing.limit())
                             }
                         };
-                        self.fetch_range(at..end, token, false, false, &mut file)?;
+                        self.fetch_range(
+                            at..end,
+                            token,
+                            false,
+                            false,
+                            &mut file,
+                            crate::MirrorClass::Background,
+                        )?;
                         at = end;
                     }
                     done += b - a;

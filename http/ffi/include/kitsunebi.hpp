@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "kitsunebi.h"
+#include <array>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -26,6 +27,9 @@ class Error : public std::runtime_error {
         case KN_CONFLICT: return "Conflict at revision " + std::to_string(r.sequence);
         case KN_OPERATION_REUSED: return "Operation key already used";
         case KN_PUBLIC_NAMESPACE: return "Namespace is public";
+        case KN_VAULT_UNAVAILABLE: return "Recovery unavailable";
+        case KN_VAULT_DENIED: return "Vault operation denied";
+        case KN_RANDOM: return "Random generator unavailable";
         case KN_IO: return "Local I/O failed";
         default: return "Internal Kitsunebi error";
         }
@@ -168,6 +172,7 @@ class DeliveryPlan;
 class InstallQueue;
 class DeliveryJournal;
 class Client {
+    friend class Vault;
     friend class DeliveryJournal;
     explicit Client(kn_client* raw) { client_.reset(raw); }
 
@@ -789,6 +794,12 @@ public:
         return {report.sources, report.sources + report.count};
     }
 
+    std::vector<kn_mirror_stats> source_stats_for(uint32_t traffic) const {
+        kn_mirror_report report{};
+        detail::check(kn_client_source_stats_for(client_.get(), traffic, &report));
+        return {report.sources, report.sources + report.count};
+    }
+
     explicit Client(const std::string& base, const std::string& cache = {}) {
         if (kn_abi_version() != KN_ABI_VERSION)
             throw std::runtime_error("Kitsunebi ABI mismatch");
@@ -1387,4 +1398,63 @@ public:
     }
 };
 
+#ifdef KN_VAULT
+class Vault {
+    std::unique_ptr<kn_vault, decltype(&kn_vault_free)> handle_{nullptr, kn_vault_free};
+    explicit Vault(kn_vault* raw) { handle_.reset(raw); }
+public:
+    using Secret = std::array<uint8_t, 32>;
+    using Package = std::array<uint8_t, KN_VAULT_PACKAGE>;
+    using Bytes = std::vector<uint8_t>;
+    struct Sealed { kn_blob blob; Bytes ciphertext; };
+    static Vault open(const std::string& dir, kn_hash account, uint32_t method, const Secret& secret) {
+        kn_vault* p = nullptr;
+        detail::check(kn_vault_open(detail::text(dir), &account, method, secret.data(), &p));
+        return Vault(p);
+    }
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+    static Vault keychain(const std::string& dir, kn_hash account, bool create = false) {
+        kn_vault* p = nullptr;
+        detail::check(kn_vault_keychain(detail::text(dir), &account, create, &p));
+        return Vault(p);
+    }
+#endif
+    static Vault recover(const std::string& dir, kn_hash account, const Bytes& password, const Package& package) {
+        kn_vault* p = nullptr;
+        detail::check(kn_vault_import(detail::text(dir), &account, password.data(), password.size(), package.data(), &p));
+        return Vault(p);
+    }
+    Package protect(const Bytes& password) const {
+        Package package{};
+        detail::check(kn_vault_export(handle_.get(), password.data(), password.size(), package.data()));
+        return package;
+    }
+    Sealed seal(kn_hash id, const Bytes& data, const Vault* backup = nullptr) const {
+        const size_t count = data.empty() ? 1 : (data.size() - 1) / 16368 + 1;
+        if (count > UINT32_MAX || count > (SIZE_MAX - data.size()) / 16) throw Error({KN_LIMIT,0,0});
+        Sealed s{{}, Bytes(data.size() + 16 * count)};
+        detail::check(kn_vault_seal(handle_.get(), backup ? backup->handle_.get() : nullptr, &id,
+                                   data.data(), data.size(), s.ciphertext.data(), s.ciphertext.size(), &s.blob));
+        return s;
+    }
+    void verify(kn_hash id, kn_hash root) const {
+        detail::check(kn_vault_verify(handle_.get(), &id, &root));
+    }
+    void transfer(kn_hash id, kn_hash root, const Vault& to) const {
+        detail::check(kn_vault_transfer(handle_.get(), to.handle_.get(), &id, &root));
+    }
+    void upload(const Client& c, kn_hash id, const Sealed& s, const std::string& ns, const std::string& pass) const {
+        detail::check(kn_vault_upload(handle_.get(), c.client_.get(), &id, &s.blob.root, detail::text(ns),
+                                     detail::text(pass), s.ciphertext.data(), s.ciphertext.size()));
+    }
+    Bytes read(const Client& c, kn_hash id, kn_hash root, const Access& access,
+               uint64_t start, size_t n, uint64_t disk = 0) const {
+        if (n > 64 * 16368) throw Error({KN_LIMIT,0,0});
+        const auto credentials = Client::credentials(&access);
+        Bytes data(n);
+        detail::check(kn_vault_read(handle_.get(), c.client_.get(), &id, &root, &credentials, disk, start, data.data(), n));
+        return data;
+    }
+};
+#endif
 } // namespace kitsunebi

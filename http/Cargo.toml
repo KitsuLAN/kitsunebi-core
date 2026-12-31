@@ -7,7 +7,19 @@ license = "AGPL-3.0-or-later"
 publish = false
 description = "Blocking HTTP client for verified Kitsunebi downloads and private snapshots"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.5.1", optional = true }
+core-foundation = { version = "0.10", optional = true }
+
 [dependencies]
+rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"], optional = true }
+scrypt = { version = "0.11", default-features = false, optional = true }
+ring = { version = "0.17.14", optional = true }
+zeroize = { version = "1.8", optional = true }
+ed25519-dalek = { version = "2", default-features = false, optional = true }
+reed-solomon-erasure = { version = "6.0.0", default-features = false, optional = true }
+sha2 = { version = "0.10", optional = true }
+mdns-sd = { version = "0.23.1", optional = true, default-features = false }
 kitsunebi-delta = { path = "delta" }
 kitsunebi-core = { path = ".." }
 blake3 = "1.8"
@@ -29,6 +41,29 @@ default-members = ["."]
 resolver = "3"
 
 [features]
+vault = ["confidential", "dep:scrypt", "dep:security-framework", "dep:core-foundation"]
+confidential = ["dep:ring", "dep:zeroize"]
+swarm-tcp = ["recovery", "dep:getrandom", "dep:rustls", "ed25519-dalek/pkcs8", "ed25519-dalek/alloc"]
+recovery = ["dep:reed-solomon-erasure", "dep:ed25519-dalek"]
+lan-pair = ["mdns", "http2", "dep:sha2"]
+mdns = ["dep:mdns-sd", "dep:getrandom"]
 http2 = ["dep:reqwest"]
 wss = ["dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
 bittorrent = ["dep:getrandom"]
+
+[dev-dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false }
+
+[[bin]]
+name = "kn-lan"
+path = "src/bin/kn-lan.rs"
+required-features = ["mdns"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "kn-home"
+path = "src/bin/kn-home.rs"
+required-features = ["swarm-tcp"]

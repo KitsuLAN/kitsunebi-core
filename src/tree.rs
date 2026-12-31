@@ -191,11 +191,27 @@ pub fn decode(
     encoded: &[u8],
 ) -> Result<Vec<u8>, String> {
     let mut decoder = Decoder::new(root, size, start, end);
-    let pieces = decoder.push(encoded)?;
-    if !decoder.finished() {
-        return Err("ответ кончился раньше".into());
+    // The complete response is already contiguous. Verify borrowed items and
+    // copy only accepted leaves into one result, without a Vec per group.
+    let mut data = Vec::new();
+    let mut bytes = encoded;
+    while let Some(need) = decoder.needed() {
+        let (part, rest) = bytes
+            .split_at_checked(need)
+            .ok_or("ответ кончился раньше")?;
+        if decoder.step(part)?.is_some() {
+            if data.is_empty() {
+                // Bound the initial reservation by the actual input, not a remote size.
+                data.reserve(encoded.len().min(64 * 1024 * 1024));
+            }
+            data.extend_from_slice(part);
+        }
+        bytes = rest;
     }
-    Ok(pieces.into_iter().flat_map(|piece| piece.data).collect())
+    if !bytes.is_empty() {
+        return Err("лишние байты после ответа".into());
+    }
+    Ok(data)
 }
 
 /// Проверенная группа ответа: данные с байта `offset` файла.
@@ -240,26 +256,40 @@ impl Decoder {
     /// Ещё байты ответа: проверенные за этот вызов группы по порядку или ошибка.
     pub fn push(&mut self, mut bytes: &[u8]) -> Result<Vec<Piece>, String> {
         let mut pieces = Vec::new();
-        loop {
-            let need = match (&self.next, self.sized) {
-                (_, false) => 8,
-                (Some(BaoChunk::Parent { .. }), true) => 64,
-                (Some(BaoChunk::Leaf { size, .. }), true) => *size,
-                (None, true) if bytes.is_empty() => return Ok(pieces),
-                (None, true) => return Err("лишние байты после ответа".into()),
-            };
+        while let Some(need) = self.needed() {
             let take = (need - self.buf.len()).min(bytes.len());
             self.buf.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
             if self.buf.len() < need {
                 return Ok(pieces);
             }
-            if let Err(reason) = self.step(&mut pieces) {
-                self.next = None;
-                self.stack.clear();
-                return Err(reason);
+            let mut part = std::mem::take(&mut self.buf);
+            match self.step(&part) {
+                Ok(Some(offset)) => pieces.push(Piece { offset, data: part }),
+                Ok(None) => {
+                    part.clear();
+                    self.buf = part;
+                }
+                Err(reason) => {
+                    self.buf = part;
+                    self.next = None;
+                    self.stack.clear();
+                    return Err(reason);
+                }
             }
-            self.buf.clear();
+        }
+        if !bytes.is_empty() {
+            return Err("лишние байты после ответа".into());
+        }
+        Ok(pieces)
+    }
+
+    fn needed(&self) -> Option<usize> {
+        match (&self.next, self.sized) {
+            (_, false) => Some(8),
+            (Some(BaoChunk::Parent { .. }), true) => Some(64),
+            (Some(BaoChunk::Leaf { size, .. }), true) => Some(*size),
+            (None, true) => None,
         }
     }
 
@@ -268,26 +298,27 @@ impl Decoder {
         self.sized && self.next.is_none() && self.buf.is_empty()
     }
 
-    fn step(&mut self, pieces: &mut Vec<Piece>) -> Result<(), String> {
+    // Only a verified leaf returns an offset. Both entry points use the same checks.
+    fn step(&mut self, part: &[u8]) -> Result<Option<u64>, String> {
         if !self.sized {
-            let size = u64::from_le_bytes(self.buf[..8].try_into().expect("8 байтов"));
+            let size = u64::from_le_bytes(part[..8].try_into().expect("8 байтов"));
             if size != self.size {
                 return Err("размер в ответе не тот".into());
             }
             self.sized = true;
-            return Ok(());
+            return Ok(None);
         }
 
         let expected = self.stack.pop().ok_or("ответ длиннее дерева")?;
-        match self.next.take().expect("ждём часть ответа") {
+        let leaf = match self.next.take().expect("ждём часть ответа") {
             BaoChunk::Parent {
                 is_root,
                 left,
                 right,
                 ..
             } => {
-                let l: ChainingValue = self.buf[..32].try_into().expect("32 байта");
-                let r: ChainingValue = self.buf[32..].try_into().expect("32 байта");
+                let l: ChainingValue = part[..32].try_into().expect("32 байта");
+                let r: ChainingValue = part[32..].try_into().expect("32 байта");
                 let actual = if is_root {
                     merge_subtrees_root(&l, &r, Mode::Hash)
                 } else {
@@ -302,6 +333,7 @@ impl Decoder {
                 if left {
                     self.stack.push(blake3::Hash::from(l));
                 }
+                None
             }
             BaoChunk::Leaf {
                 start_chunk,
@@ -310,24 +342,21 @@ impl Decoder {
             } => {
                 let offset = start_chunk.to_bytes();
                 let actual = if is_root {
-                    blake3::hash(&self.buf)
+                    blake3::hash(part)
                 } else {
                     let mut hasher = blake3::Hasher::new();
                     hasher.set_input_offset(offset);
-                    hasher.update(&self.buf);
+                    hasher.update(part);
                     blake3::Hash::from(hasher.finalize_non_root())
                 };
                 if actual != expected {
                     return Err("группа данных не сходится с деревом".into());
                 }
-                pieces.push(Piece {
-                    offset,
-                    data: std::mem::take(&mut self.buf),
-                });
+                Some(offset)
             }
-        }
+        };
         self.next = self.items.next();
-        Ok(())
+        Ok(leaf)
     }
 }
 
@@ -344,6 +373,11 @@ pub struct Outboard {
 }
 
 impl Outboard {
+    /// Verified post-order pairs without the length prefix.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.pairs
+    }
+
     /// Проверить все внутренние узлы перед повторным использованием метаданных.
     pub fn new(root: [u8; 32], size: u64, pairs: Vec<u8>) -> Option<Self> {
         if pairs.len() as u64 != outboard_len(size)
@@ -608,6 +642,17 @@ mod tests {
         assert!(!decoder.finished());
         assert_eq!(pieces.len(), 5, "целые группы уже отданы");
         assert!(decode(root, len, 0, len, &encoded[..encoded.len() - 1]).is_err());
+
+        // A bad final leaf must discard the entire one-shot result, even after
+        // earlier leaves have been verified. A partial parent is never accepted.
+        for at in [0, 8, 39, 71, 72, encoded.len() - 1] {
+            assert!(decode(root, len, 0, len, &encoded[..at]).is_err());
+            encoded[at] ^= 1;
+            let error = decode(root, len, 0, len, &encoded).unwrap_err();
+            let mut streaming = Decoder::new(root, len, 0, len);
+            assert_eq!(streaming.push(&encoded).unwrap_err(), error);
+            encoded[at] ^= 1;
+        }
 
         encoded.push(0);
         assert!(decode(root, len, 0, len, &encoded).is_err());

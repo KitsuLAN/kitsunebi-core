@@ -17,6 +17,7 @@ pub struct AdaptiveStats {
 /// Record only verified GETs made by this job, never concurrent Session traffic.
 #[derive(Default)]
 pub(crate) struct Sample {
+    pub(crate) background: bool,
     pub(super) epoch: Option<u64>,
     bytes: u64,
     micros: u64,
@@ -123,6 +124,7 @@ mod tests {
         w.stats.minimum = 1;
         w.stats.limit = 1;
         let mut s = Sample {
+            background: true,
             epoch: Some(0),
             bytes: 16384,
             micros: 10_000,

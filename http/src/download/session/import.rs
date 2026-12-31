@@ -17,7 +17,7 @@ impl Session {
     }
 
     // Only metadata users wait on this lock. Urgent reads keep their lane.
-    fn metadata(
+    pub(crate) fn metadata(
         &self,
         budget: u64,
         passport: Option<&str>,
@@ -86,43 +86,56 @@ impl Session {
             }
             return Ok(tree);
         }
-        let mut pairs = Vec::new();
-        if len != 0 || (self.private && cost.is_none()) {
-            if let Some(c) = cost.as_mut() {
-                c.requests += 1;
-            }
-            let start = Instant::now();
-            let mut response =
-                self.http()?
-                    .open_get(&format!("{base}/outboard"), passport, None)?;
-            pairs
-                .try_reserve_exact(len as usize)
-                .map_err(|_| Error::Limit)?;
-            pairs.resize(len as usize, 0);
-            let mut reader = response.body_mut().as_reader();
-            let mut bounded = reader.by_ref().take(len);
-            let result = self.receive_exact(&mut bounded, &mut pairs);
-            if let Some(c) = cost.as_mut() {
-                c.response_bytes += len - bounded.limit();
-            }
-            result?;
-            if reader.read(&mut [0]).map_err(|_| Error::Transport)? != 0 {
-                if let Some(c) = cost.as_mut() {
-                    c.response_bytes += 1;
+        let mut requests = 0;
+        let tree = self
+            .http()?
+            .metadata_route(!self.private && passport.is_none() && len != 0, |attempt| {
+                let mut pairs = Vec::new();
+                if len != 0 || (self.private && cost.is_none()) {
+                    let timeout = attempt.timeout()?;
+                    if let Some(c) = cost.as_mut() {
+                        c.requests += 1;
+                    }
+                    let start = Instant::now();
+                    requests += 1;
+                    let mut response = attempt.client.open_get_timed(
+                        &format!("{base}/outboard"),
+                        passport,
+                        None,
+                        timeout,
+                    )?;
+                    pairs
+                        .try_reserve_exact(len as usize)
+                        .map_err(|_| Error::Limit)?;
+                    pairs.resize(len as usize, 0);
+                    let mut reader = response.body_mut().as_reader();
+                    let mut bounded = reader.by_ref().take(len);
+                    let result = self.receive_exact(&mut bounded, &mut pairs);
+                    if let Some(c) = cost.as_mut() {
+                        c.response_bytes += len - bounded.limit();
+                    }
+                    result?;
+                    if reader.read(&mut [0]).map_err(|_| Error::Transport)? != 0 {
+                        if let Some(c) = cost.as_mut() {
+                            c.response_bytes += 1;
+                        }
+                        self.state.lock().unwrap().stats.response_bytes += 1;
+                        return Err(Error::Integrity);
+                    }
+                    report.fetch_ns = start.elapsed().as_nanos() as u64;
+                    report.outboard_bytes = len;
                 }
-                self.state.lock().unwrap().stats.response_bytes += 1;
-                return Err(Error::Integrity);
-            }
-            report.fetch_ns = start.elapsed().as_nanos() as u64;
-            report.outboard_bytes = len;
-        }
-        let start = Instant::now();
-        let tree =
-            Arc::new(tree::Outboard::new(self.root, self.size, pairs).ok_or(Error::Integrity)?);
-        report.verify_ns = start.elapsed().as_nanos() as u64;
+                let start = Instant::now();
+                let tree = Arc::new(
+                    tree::Outboard::new(self.root, self.size, pairs).ok_or(Error::Integrity)?,
+                );
+                report.verify_ns = start.elapsed().as_nanos() as u64;
+                Ok(Some(tree))
+            })?
+            .ok_or(Error::Integrity)?;
         let mut s = self.state.lock().unwrap();
         s.reuse.outboard_bytes += report.outboard_bytes;
-        s.meta_requests += u64::from(len != 0 || (self.private && cost.is_none()));
+        s.meta_requests += requests;
         s.reuse.fetch_ns += report.fetch_ns;
         s.reuse.verify_ns += report.verify_ns;
         *slot = Some(tree.clone());

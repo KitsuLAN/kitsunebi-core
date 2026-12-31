@@ -230,7 +230,14 @@ impl Session {
                 stats.requested_bytes += end - at;
                 drop(s);
                 sample.measure(end - at, || {
-                    self.fetch_range(at..end, token, false, true, &mut file)
+                    self.fetch_range(
+                        at..end,
+                        token,
+                        false,
+                        true,
+                        &mut file,
+                        crate::MirrorClass::Background,
+                    )
                 })?;
             }
             Ok(end - range.start)

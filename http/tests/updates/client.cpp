@@ -309,6 +309,14 @@ int main(int argc, char** argv) {
         client.with_recovery(0,100);
         assert(false);
     } catch (const kitsunebi::Error& e) {assert(e.result.code==KN_INVALID);}
+    assert(routed.source_stats_for(KN_MIRROR_FOREGROUND).size()==2);
+    assert(routed.source_stats_for(KN_MIRROR_BACKGROUND).size()==2);
+    assert(routed.source_stats_for(KN_MIRROR_FOREGROUND)[0].verified_bytes==16384);
+    assert(routed.source_stats_for(KN_MIRROR_BACKGROUND)[0].requests==0);
+    try {
+        routed.source_stats_for(2);
+        assert(false);
+    } catch (const kitsunebi::Error& e) {assert(e.result.code==KN_INVALID);}
     auto stats=routed.source_stats();
     assert(stats.size()==2 && stats[0].verified_bytes==16384 && stats[1].requests==0);
     kitsunebi::InstallQueue adaptive_queue(4,4*16384,0,1);

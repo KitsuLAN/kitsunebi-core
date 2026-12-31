@@ -468,7 +468,111 @@ impl Journal {
 
     // Only the verified group sink may mint a record. A torn slot fails its
     // own MAC and never invalidates unrelated offsets.
-    pub(super) fn store(&self, t: Target, at: u64, data: &[u8]) -> Result<()> {
+    pub(crate) fn sync_packed(&self) -> Result<()> {
+        let _guard = self.acquire()?;
+        self.pack.as_ref().ok_or(Error::Invalid)?.sync()?;
+        #[cfg(unix)]
+        File::open(&self.directory)?.sync_all()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "swarm-tcp")]
+    pub(crate) fn release_verified(&self, t: Target, groups: &[u32]) -> Result<()> {
+        let _guard = self.acquire()?;
+        let (_, key) = self.object(t)?;
+        let pack = self.pack.as_ref().ok_or(Error::Invalid)?;
+        let mut batch = Vec::new();
+        for &g in groups {
+            let at = u64::from(g) * G;
+            if at >= t.size {
+                return Err(Error::Invalid);
+            }
+            let len = G.min(t.size - at);
+            if !pack.contains(&key, at, len) {
+                return Err(Error::Stale);
+            }
+            batch.push((at, len));
+        }
+        pack.release(&key, &batch)?;
+        pack.sync()
+    }
+
+    pub(crate) fn packed_usage(&self) -> Result<(u64, u64)> {
+        Ok(self.pack.as_ref().ok_or(Error::Invalid)?.usage())
+    }
+
+    #[cfg(feature = "recovery")]
+    pub(crate) fn packed_stride(len: u64) -> u64 {
+        packed::stride(len)
+    }
+
+    pub(crate) fn group_cost(&self, t: Target, at: u64) -> Result<u64> {
+        let len = G.min(t.size - at);
+        let (_, key) = self.object(t)?;
+        Ok(
+            if self
+                .pack
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .contains(&key, at, len)
+            {
+                0
+            } else {
+                packed::stride(len)
+            },
+        )
+    }
+
+    pub(crate) fn fragment_file(&self, t: Target) -> Result<File> {
+        let path = self.object(t)?.0.with_extension("bao-fragments");
+        regular(&path)?;
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        Ok(options
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?)
+    }
+
+    pub(crate) fn portable_target(&self, dest: &Path) -> Result<()> {
+        if self.pack.is_none()
+            || dest
+                .parent()
+                .ok_or(Error::Invalid)?
+                .canonicalize()?
+                .starts_with(&self.directory)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn packed_visit(
+        &self,
+        t: Target,
+        mut visit: impl FnMut(u64, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.acquire()?;
+        let pack = self.pack.as_ref().ok_or(Error::Invalid)?;
+        let (_, key) = self.object(t)?;
+        let mut buf = vec![0; G as usize];
+        for at in (0..t.size).step_by(G as usize) {
+            let data = &mut buf[..G.min(t.size - at) as usize];
+            let valid = pack.read(&key, at, data)?;
+            visit(at, valid.then_some(data))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn store(&self, t: Target, at: u64, data: &[u8]) -> Result<()> {
         if at % G != 0 || at >= t.size || data.len() as u64 != G.min(t.size - at) {
             return Err(Error::Invalid);
         }

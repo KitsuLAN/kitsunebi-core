@@ -86,6 +86,7 @@ impl State {
             self.urgent += 1;
         }
         if class == 2 {
+            sample.background = true;
             self.window.stats.active_background += 1;
             if self.window.stats.minimum > 0 && self.urgent == 0 {
                 sample.epoch = Some(self.window.epoch);

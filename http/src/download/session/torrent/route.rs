@@ -75,6 +75,22 @@ impl Session {
 }
 
 impl PeerRoute {
+    pub(crate) fn delivery_ranges(
+        &self,
+        s: &Session,
+        root: [u8; 32],
+        size: u64,
+    ) -> Result<&[Range<u64>]> {
+        s.validate_peers(self.options)?;
+        if self.target.root != root
+            || self.target.size != size
+            || s.tuning_scope()? != self.endpoint
+        {
+            return Err(Error::Stale);
+        }
+        Ok(&self.ranges)
+    }
+
     pub fn report(&self) -> PeerReport {
         *self.stats.lock().unwrap()
     }

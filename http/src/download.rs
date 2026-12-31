@@ -303,6 +303,9 @@ impl Blob<'_> {
         let bytes = tree::decode(self.root, self.size, r.start, r.end, body)
             .map_err(|_| Error::Integrity)?;
         let offset = (r.start % tree::GROUP as u64) as usize;
+        if offset == 0 && bytes.len() as u64 == r.end - r.start {
+            return Ok(bytes);
+        }
         bytes
             .get(offset..offset + (r.end - r.start) as usize)
             .map(|slice| slice.to_vec())

@@ -10,9 +10,16 @@ use std::{
 };
 
 #[derive(Clone)]
+enum Trust {
+    Normal(Option<reqwest::Certificate>),
+    #[cfg(feature = "lan-pair")]
+    Paired(Arc<[u8]>),
+}
+
+#[derive(Clone)]
 pub(crate) struct Transport {
     client: blocking::Client,
-    ca: Option<reqwest::Certificate>,
+    trust: Trust,
     counts: Arc<[AtomicU64; 2]>,
 }
 
@@ -45,13 +52,16 @@ impl Client {
         let mut next = self.clone();
         next.h2 = Some(Transport {
             client: builder.build().map_err(|_| Error::Transport)?,
-            ca,
+            trust: Trust::Normal(ca),
             counts: Default::default(),
         });
         next.ranges_supported = Default::default();
         next.pairs_supported = Default::default();
         if let Some(pool) = &self.pool {
             next = next.with_mirrors(&pool.endpoints().skip(1).collect::<Vec<_>>())?;
+        }
+        if let Some(routes) = &self.discovery {
+            next = next.with_discovery(routes.manager())?;
         }
         Ok(next)
     }
@@ -64,7 +74,11 @@ impl Client {
 }
 impl Transport {
     pub(crate) fn reroute(&self, c: &Client) -> Result<Client> {
-        c.negotiate(self.ca.clone())
+        match &self.trust {
+            Trust::Normal(ca) => c.negotiate(ca.clone()),
+            #[cfg(feature = "lan-pair")]
+            Trust::Paired(_) => Err(Error::Invalid),
+        }
     }
     pub(crate) fn send(
         &self,
@@ -92,6 +106,16 @@ impl Transport {
             request = request.timeout(t);
         }
         let mut response = request.send().map_err(|_| Error::Transport)?;
+        #[cfg(feature = "lan-pair")]
+        if let Trust::Paired(pin) = &self.trust {
+            let peer = response
+                .extensions()
+                .get::<reqwest::tls::TlsInfo>()
+                .and_then(|tls| tls.peer_certificate());
+            if peer != Some(pin.as_ref()) {
+                return Err(Error::Integrity);
+            }
+        }
         let version = response.version();
         self.counts[usize::from(version == Version::HTTP_2)].fetch_add(1, Relaxed);
         let mut result = ureq::http::Response::builder()
@@ -101,5 +125,33 @@ impl Transport {
         result
             .body(ureq::Body::builder().reader(response))
             .map_err(|_| Error::Transport)
+    }
+}
+
+#[cfg(feature = "lan-pair")]
+impl Transport {
+    pub(crate) fn paired(
+        host: &str,
+        address: std::net::SocketAddr,
+        der: Arc<[u8]>,
+    ) -> Result<Self> {
+        let cert = reqwest::Certificate::from_der(&der).map_err(|_| Error::Invalid)?;
+        let client = blocking::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(30))
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(cert)
+            .tls_info(true)
+            .resolve(host, address)
+            .build()
+            .map_err(|_| Error::Transport)?;
+        Ok(Self {
+            client,
+            trust: Trust::Paired(der),
+            counts: Default::default(),
+        })
     }
 }

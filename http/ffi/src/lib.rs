@@ -595,14 +595,37 @@ unsafe extern "C" fn kn_client_source_stats(
     out: Out<'_, MirrorReport>,
 ) -> Status {
     output(out, || {
-        let stats = client.ok_or(Error::Invalid)?.source_stats();
-        let mut report = MirrorReport {
-            count: stats.len() as u32,
-            ..Default::default()
-        };
-        report.sources[..stats.len()].copy_from_slice(&stats);
-        Ok(report)
+        mirror_report(client.ok_or(Error::Invalid)?.source_stats())
     })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_source_stats_for(
+    client: Option<&Client>,
+    class: u32,
+    out: Out<'_, MirrorReport>,
+) -> Status {
+    output(out, || {
+        let class = match class {
+            0 => kitsunebi_http::MirrorClass::Foreground,
+            1 => kitsunebi_http::MirrorClass::Background,
+            _ => return Err(Error::Invalid),
+        };
+        mirror_report(client.ok_or(Error::Invalid)?.source_stats_for(class))
+    })
+}
+
+fn mirror_report(stats: Vec<kitsunebi_http::MirrorStats>) -> Result<MirrorReport, Error> {
+    let mut report = MirrorReport {
+        count: stats.len() as u32,
+        ..Default::default()
+    };
+    report
+        .sources
+        .get_mut(..stats.len())
+        .ok_or(Error::Limit)?
+        .copy_from_slice(&stats);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -645,3 +668,6 @@ mod tests {
         assert!(unsafe { slot.assume_init() }.is_null());
     }
 }
+
+#[cfg(feature = "vault")]
+mod vault;

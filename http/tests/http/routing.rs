@@ -1681,6 +1681,49 @@ mod peers {
     use std::{sync::mpsc, time::Duration};
 
     #[test]
+    fn unified_delivery_peer_only_requested_group() {
+        use kitsunebi_http::portable::{
+            Assembly,
+            delivery::{Plan, Priority, Route},
+        };
+        let d = sample_bytes();
+        let t = target(&d);
+        let (addr, seeder) = seed(Mode::Good, 1);
+        let (base, log) = server(vec![(200, outboard(&d))]);
+        let dir = tempdir().unwrap();
+        let s = public_session(&base, dir.path(), &d);
+        s.prepare_import(M as u64, None).unwrap();
+        let peer = s
+            .prepare_peer_route(
+                t,
+                options(),
+                addr,
+                &[range(G, 1)],
+                1,
+                1,
+                &mut MetadataCost::default(),
+            )
+            .unwrap();
+        let mut a = Assembly::new(&dir.path().join("out"), t.root, t.size).unwrap();
+        let r = a
+            .deliver(
+                Plan {
+                    media: &[],
+                    routes: &[Route::Http(&s), Route::Peer(&s, &peer)],
+                    priority: Priority::Background,
+                    remote_bytes: G as u64,
+                    remote_reads: 1,
+                    relay: None,
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!((r.peer_bytes, r.http_bytes, r.reads), (G as u64, 0, 1));
+        assert_eq!(seeder.join().unwrap(), [G]);
+        assert_eq!(log.join().unwrap().len(), 1);
+    }
+
+    #[test]
     fn concurrent_peer_http_and_local_under_one_budget() {
         let a = sample_bytes();
         let b = vec![92; G];

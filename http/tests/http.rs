@@ -3806,3 +3806,67 @@ mod routing;
 
 #[path = "http/chain.rs"]
 mod chain;
+
+#[path = "http/catalog.rs"]
+mod catalog;
+
+#[path = "http/discovery.rs"]
+mod discovery;
+
+#[path = "http/portable.rs"]
+mod portable;
+
+// A diagnostic, not a requirement that future caches keep plaintext.
+#[test]
+fn private_cache_boundary_after_denial() {
+    let dir = tempdir().unwrap();
+    let data = b"synthetic attachment marker for the local cache audit";
+    let token = "synthetic-only-bearer-77";
+    let (base, log) = server(vec![(200, answer(data, 0, data.len())), (403, vec![])]);
+    let client = Client::new(&base).unwrap().with_cache(dir.path());
+    let open = || {
+        client
+            .blob(
+                *blake3::hash(data).as_bytes(),
+                data.len() as u64,
+                Access::Private {
+                    issuer: "fixture",
+                    owner: "alice",
+                    scope: "attachment",
+                    namespace: "demo",
+                    passport: token,
+                },
+            )
+            .unwrap()
+            .session(M as u64)
+            .unwrap()
+    };
+    let range = 0..data.len() as u64;
+    assert_eq!(open().read(range.clone(), Some(token)).unwrap(), data);
+    assert!(matches!(
+        open().read(range, Some(token)),
+        Err(Error::Status(403))
+    ));
+    let requests = log.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    for req in requests {
+        assert!(req.contains(&format!("authorization: bearer {token}")));
+        assert!(!req.lines().next().unwrap().contains(token));
+    }
+    let mut files = 0;
+    let mut visible = false;
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(!path.to_string_lossy().contains(token));
+        let raw = fs::read(path).unwrap();
+        assert!(!raw.windows(token.len()).any(|w| w == token.as_bytes()));
+        visible |= raw.windows(data.len()).any(|w| w == data);
+        files += 1;
+    }
+    assert!(files > 0);
+    println!("after 403: cache files={files}, attachment marker visible={visible}");
+}
+
+#[cfg(feature = "confidential")]
+#[path = "http/confidential.rs"]
+mod confidential;

@@ -194,6 +194,29 @@ impl Pack {
         Ok(())
     }
 
+    pub fn usage(&self) -> (u64, u64) {
+        let state = self.state.lock().unwrap();
+        let used = state.buckets.values().map(|b| b.next * b.width).sum();
+        let count: u64 = state.buckets.values().map(|b| b.slots.len() as u64).sum();
+        (used, self.capacity.saturating_sub(count))
+    }
+
+    pub fn contains(&self, key: &Id, at: u64, len: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .buckets
+            .get(&stride(len))
+            .is_some_and(|b| b.slots.contains_key(&id(key, at)))
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        for bucket in self.state.lock().unwrap().buckets.values() {
+            bucket.file.sync_all()?;
+        }
+        Ok(())
+    }
+
     pub fn release(&self, key: &Id, items: &[(u64, u64)]) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         for (&w, b) in &mut s.buckets {

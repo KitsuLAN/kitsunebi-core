@@ -6,17 +6,26 @@ use std::{io::Read, path::PathBuf, time::Duration};
 use ureq::{Agent, http::Uri};
 
 mod batch;
+mod get_window;
+pub use get_window::{GetPermit, GetWindow};
+pub mod catalog;
+#[cfg(feature = "confidential")]
+pub mod confidential;
+pub mod discovery;
 mod download;
 #[cfg(feature = "http2")]
 mod http2;
+#[cfg(feature = "mdns")]
+pub mod lan;
 mod parallel;
+pub mod portable;
 mod proxy;
 pub mod source;
 mod sources;
 #[cfg(feature = "wss")]
 pub mod wss;
 pub use parallel::{ParallelReport, SourceReport};
-pub use sources::MirrorStats;
+pub use sources::{MirrorClass, MirrorStats};
 mod events;
 pub use events::{SnapshotEvent, Subscription};
 mod snapshots;
@@ -40,8 +49,10 @@ pub use kitsunebi_delta::{Error, delta, update};
 #[derive(Clone)]
 pub struct Client {
     agent: Agent,
+    get_window: Option<GetWindow>,
     #[cfg(feature = "http2")]
     h2: Option<http2::Transport>,
+    discovery: Option<Arc<discovery::Routes>>,
     pool: Option<Arc<sources::Pool>>,
     recovery: Option<sources::Recovery>,
     pub(crate) ranges_supported: Arc<Mutex<bool>>,
@@ -93,8 +104,10 @@ impl Client {
             .into();
         Ok(Self {
             agent,
+            get_window: None,
             #[cfg(feature = "http2")]
             h2: None,
+            discovery: None,
             pool: None,
             recovery: None,
             ranges_supported: Default::default(),
@@ -143,6 +156,15 @@ impl Client {
         range: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        let (_permit, timeout) = match &self.get_window {
+            Some(window) => {
+                let (permit, left) = window.acquire(timeout.unwrap_or(Duration::from_secs(30)))?;
+                (Some(permit), Some(left))
+            }
+            None => (None, timeout),
+        };
+        // Recheck the live route after waiting and before sending credentials.
+        self.check_primary(token)?;
         let url = format!("{}/v1/{path}", self.base);
         #[cfg(feature = "http2")]
         if let Some(t) = &self.h2 {
@@ -176,10 +198,21 @@ impl Client {
         token: Option<&str>,
         body: Vec<u8>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.post_ranges_timed(path, token, body, None)
+    }
+
+    fn post_ranges_timed(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        body: Vec<u8>,
+        timeout: Option<Duration>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.check_primary(token)?;
         let url = format!("{}/v1/{path}", self.base);
         #[cfg(feature = "http2")]
         if let Some(t) = &self.h2 {
-            return t.send(&url, token, None, None, Some(body));
+            return t.send(&url, token, None, timeout, Some(body));
         }
         let mut req = self
             .agent
@@ -187,6 +220,9 @@ impl Client {
             .header("Content-Type", "application/octet-stream");
         if let Some(t) = token {
             req = req.header("Authorization", bearer(t)?);
+        }
+        if timeout.is_some() {
+            req = req.config().timeout_global(timeout).build();
         }
         req.send(body.as_slice()).map_err(|_| Error::Transport)
     }

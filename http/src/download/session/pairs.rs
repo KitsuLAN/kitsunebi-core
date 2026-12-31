@@ -114,77 +114,93 @@ impl Session {
             return Ok(Some(cache.clone()));
         }
         cost.method = 2;
-        {
-            let mut supported = self.http()?.pairs_supported.lock().unwrap();
-            if !*supported {
-                cost.requests += 1;
-                match self.http()?.get("features/pairs", None, None, 32) {
-                    Ok(bytes) => {
-                        cost.response_bytes += bytes.len() as u64;
-                        if bytes != b"KNP1" {
-                            return Ok(None);
+        let fresh = self
+            .http()?
+            .metadata_route(!self.private && token.is_none(), |attempt| {
+                let client = attempt.client;
+                {
+                    let mut supported = client.pairs_supported.lock().unwrap();
+                    if !*supported {
+                        let timeout = attempt.timeout()?;
+                        cost.requests += 1;
+                        match client
+                            .open_get_timed("features/pairs", None, None, timeout)
+                            .and_then(|res| Client::body(res, 32))
+                        {
+                            Ok(bytes) => {
+                                cost.response_bytes += bytes.len() as u64;
+                                if bytes != b"KNP1" {
+                                    return Ok(None);
+                                }
+                                *supported = true;
+                            }
+                            Err(Error::Status(404 | 405 | 501)) => return Ok(None),
+                            Err(e) => return Err(e),
                         }
-                        *supported = true;
                     }
-                    Err(Error::Status(404 | 405 | 501)) => return Ok(None),
-                    Err(e) => return Err(e),
                 }
-            }
-        }
-        if wanted.len() > limit {
-            return Err(Error::Limit);
-        }
-        let base = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
-        let mut fresh = Pairs::new();
-        for batch in missing.chunks(BATCH) {
-            let mut body = b"KNP1".to_vec();
-            let n = (batch.len() as u16).to_be_bytes();
-            body.extend(n);
-            for p in batch {
-                body.extend(((p / 64) as u32).to_be_bytes());
-            }
-            cost.requests += 1;
-            cost.request_bytes += body.len() as u64;
-            let mut res = self
-                .http()?
-                .post_ranges(&format!("{base}/pairs"), token, body)?;
-            let status = res.status().as_u16();
-            if status != 200 {
-                if matches!(status, 404 | 405 | 501) {
-                    *self.http()?.pairs_supported.lock().unwrap() = false;
+                if wanted.len() > limit {
+                    return Err(Error::Limit);
                 }
-                return Err(Error::Status(status));
-            }
-            let expected = 38 + 64 * batch.len();
-            let mut bytes = Vec::with_capacity(expected + 1);
-            let result = res
-                .body_mut()
-                .as_reader()
-                .take(expected as u64 + 1)
-                .read_to_end(&mut bytes);
-            cost.response_bytes += bytes.len() as u64;
-            self.state.lock().unwrap().stats.response_bytes += bytes.len() as u64;
-            result.map_err(|_| Error::Transport)?;
-            if bytes.len() != expected
-                || &bytes[..4] != b"KNP1"
-                || bytes[4..36] != self.root
-                || bytes[36..38] != n
-            {
-                return Err(Error::Integrity);
-            }
-            for (&pos, pair) in batch.iter().zip(bytes[38..].chunks_exact(64)) {
-                fresh.insert(pos, pair.try_into().map_err(|_| Error::Integrity)?);
-            }
-        }
-        // Never install a partial or unauthenticated response into a warm session.
-        for (&pos, &pair) in cache.iter() {
-            if wanted.contains(&pos) || cache.len() + missing.len() <= limit {
-                fresh.insert(pos, pair);
-            }
-        }
-        for at in groups {
-            self.prefix(&fresh, at)?;
-        }
+                let base = self.path.strip_suffix("/verified").ok_or(Error::Invalid)?;
+                let mut fresh = Pairs::new();
+                for batch in missing.chunks(BATCH) {
+                    let mut body = b"KNP1".to_vec();
+                    let n = (batch.len() as u16).to_be_bytes();
+                    body.extend(n);
+                    for p in batch {
+                        body.extend(((p / 64) as u32).to_be_bytes());
+                    }
+                    let timeout = attempt.timeout()?;
+                    cost.requests += 1;
+                    cost.request_bytes += body.len() as u64;
+                    let mut res =
+                        client.post_ranges_timed(&format!("{base}/pairs"), token, body, timeout)?;
+                    let status = res.status().as_u16();
+                    if status != 200 {
+                        if matches!(status, 404 | 405 | 501) {
+                            *client.pairs_supported.lock().unwrap() = false;
+                            if attempt.is_discovered() {
+                                return Ok(None);
+                            }
+                        }
+                        return Err(Error::Status(status));
+                    }
+                    let expected = 38 + 64 * batch.len();
+                    let mut bytes = Vec::with_capacity(expected + 1);
+                    let result = res
+                        .body_mut()
+                        .as_reader()
+                        .take(expected as u64 + 1)
+                        .read_to_end(&mut bytes);
+                    cost.response_bytes += bytes.len() as u64;
+                    self.state.lock().unwrap().stats.response_bytes += bytes.len() as u64;
+                    result.map_err(|_| Error::Transport)?;
+                    if bytes.len() != expected
+                        || &bytes[..4] != b"KNP1"
+                        || bytes[4..36] != self.root
+                        || bytes[36..38] != n
+                    {
+                        return Err(Error::Integrity);
+                    }
+                    for (&pos, pair) in batch.iter().zip(bytes[38..].chunks_exact(64)) {
+                        fresh.insert(pos, pair.try_into().map_err(|_| Error::Integrity)?);
+                    }
+                }
+                // Never install a partial or unauthenticated response into a warm session.
+                for (&pos, &pair) in cache.iter() {
+                    if wanted.contains(&pos) || cache.len() + missing.len() <= limit {
+                        fresh.insert(pos, pair);
+                    }
+                }
+                for &at in &groups {
+                    self.prefix(&fresh, at)?;
+                }
+                Ok(Some(fresh))
+            })?;
+        let Some(fresh) = fresh else {
+            return Ok(None);
+        };
         *cache = Arc::new(fresh);
         Ok(Some(cache.clone()))
     }

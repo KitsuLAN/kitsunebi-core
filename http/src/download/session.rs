@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use crate::MirrorClass;
 use crate::queue::Sample;
 use crate::source::{Checked, Control, FileSource, HttpSource, RangeRequest, RangeSource};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -513,7 +514,12 @@ impl Session {
                         .next()
                         .map_or(limit, |next| limit.min(*next));
                     drop(s);
-                    let result = self.fill(at, limit, token, force, &mut file, sample);
+                    let class = if urgent && !sample.background {
+                        MirrorClass::Foreground
+                    } else {
+                        MirrorClass::Background
+                    };
+                    let result = self.fill(at..limit, token, force, &mut file, sample, class);
                     s = self.state.lock().unwrap();
                     s.busy = false;
                     self.changed.notify_all();
@@ -547,6 +553,34 @@ impl Session {
         self.changed.notify_all();
     }
 
+    // Never fall through to the backend on a concurrent eviction.
+    pub(crate) fn visit_public_cache(
+        &self,
+        mut needed: impl FnMut(u64, Option<&[u8]>) -> Result<bool>,
+    ) -> Result<()> {
+        if self.private {
+            return Err(Error::Invalid);
+        }
+        let hot = self.state.lock().unwrap().hot.clone();
+        for (at, data) in hot {
+            if needed(at, None)? {
+                needed(at, Some(&data))?;
+            }
+        }
+        let Some(disk) = &self.disk else {
+            return Ok(());
+        };
+        let mut file = disk.open()?;
+        for at in (0..self.size).step_by(G as usize) {
+            if needed(at, None)? {
+                if let Some(data) = self.disk_group(disk, &mut file, at)? {
+                    needed(at, Some(&data))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn cached(&self, at: u64, file: &mut Option<fs::File>) -> Result<bool> {
         if self
             .state
@@ -565,35 +599,41 @@ impl Session {
         let (Some(disk), Some(file)) = (&self.disk, file) else {
             return Ok(false);
         };
+        let Some(bytes) = self.disk_group(disk, file, at)? else {
+            return Ok(false);
+        };
+        if promote {
+            self.remember(at, bytes);
+        }
+        Ok(true)
+    }
+
+    fn disk_group(&self, disk: &Disk, file: &mut fs::File, at: u64) -> Result<Option<Vec<u8>>> {
         disk.seek(file, at)?;
         let end = (at + G).min(self.size);
         let mut buf = vec![0; record_len(self.size, at, end)];
         match file.read_exact(&mut buf) {
-            Ok(()) => {
-                if let Ok(bytes) = tree::decode(self.root, self.size, at, end, &buf) {
-                    if promote {
-                        self.remember(at, bytes);
-                    }
-                    return Ok(true);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => (),
-            Err(e) => return Err(e.into()),
+            Ok(()) => Ok(tree::decode(self.root, self.size, at, end, &buf).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e.into()),
         }
-        Ok(false)
     }
 
     // Stop at the next cached group. A private operation always starts with
     // a fresh authenticated GET, even for an empty slice or a warm cache.
     fn fill(
         &self,
-        at: u64,
-        limit: u64,
+        requested: Range<u64>,
         token: Option<&str>,
         force: bool,
         file: &mut Option<fs::File>,
         sample: &mut Sample,
+        class: MirrorClass,
     ) -> Result<u64> {
+        let Range {
+            start: at,
+            end: limit,
+        } = requested;
         let mut end = (at + G).min(self.size);
         if !force {
             if file.is_none() {
@@ -616,7 +656,7 @@ impl Session {
             }
         }
         sample.measure(end - at, || {
-            self.fetch_range(at..end, token, force, false, file)
+            self.fetch_range(at..end, token, force, false, file, class)
         })?;
         Ok(end)
     }
@@ -628,6 +668,7 @@ impl Session {
         force: bool,
         once: bool,
         file: &mut Option<fs::File>,
+        class: MirrorClass,
     ) -> Result<()> {
         let mut at = range.start;
         let end = range.end;
@@ -663,6 +704,7 @@ impl Session {
             return pool.fetch(
                 &self.path,
                 range,
+                class,
                 once,
                 client.recovery,
                 |reader, cursor, sent| {
