@@ -75,6 +75,108 @@ typedef struct {
     uint64_t read_bytes, published_bytes, response_bytes, data_bytes;
     uint64_t repeated_bytes, hit_groups, queue_ns, active_reads;
 } kn_session_report;
+/* Shared GET admission. Bind before mirrors or discovery. Client clones keep
+   the window alive. Manual permits are for external transports only. */
+typedef struct kn_get_window kn_get_window;
+typedef struct kn_get_permit kn_get_permit;
+kn_result kn_get_window_new(size_t limit, kn_get_window **out);
+void kn_get_window_free(kn_get_window *);
+kn_result kn_client_with_get_window(const kn_client *, const kn_get_window *, kn_client **out);
+kn_result kn_get_window_acquire(const kn_get_window *, uint32_t budget_ms,
+                                uint64_t *remaining_ns, kn_get_permit **out);
+void kn_get_permit_free(kn_get_permit *); /* release upon response headers */
+enum { KN_BLOCK_MIB1=1, KN_BLOCK_MIB4=4 };
+kn_result kn_download_streaming(const kn_client *, const kn_blob *, const kn_access *,
+                                const char *destination, uint32_t block_mib,
+                                kn_progress progress, void *context);
+
+/* One discovery generation. Exact allowed bases, 1..16 entries, 1..120000 ms.
+   Provider TTL 0 withdraws only this provider. Cancel wakes waiting callers.
+   URL outputs are owned by the caller and NUL terminated. */
+typedef struct kn_discovery kn_discovery;
+typedef struct kn_catalog kn_catalog;
+enum { KN_PROVIDER_CATALOG=0, KN_PROVIDER_LOCAL=1, KN_PROVIDER_APP=2,
+       KN_CONTACT_LIMIT=16, KN_CONTACT_BYTES=513, KN_CATALOG_BYTES=16384 };
+typedef char kn_contact[KN_CONTACT_BYTES];
+typedef struct { size_t count; kn_contact urls[KN_CONTACT_LIMIT]; } kn_contacts;
+kn_result kn_discovery_new(const char *const *allowed, size_t count, uint32_t budget_ms,
+                            kn_discovery **out);
+kn_result kn_discovery_offer(const kn_discovery *, uint32_t provider, const char *base, uint32_t ttl_ms);
+kn_result kn_discovery_snapshot(const kn_discovery *, kn_contacts *out);
+kn_result kn_discovery_wait_first(const kn_discovery *, kn_contact *out);
+kn_result kn_discovery_cancel(const kn_discovery *);
+void kn_discovery_free(kn_discovery *);
+/* Client binding routes public metadata. Use discovered_session to route public data too. */
+kn_result kn_client_with_discovery(const kn_client *, const kn_discovery *, kn_client **out);
+kn_result kn_discovered_session(const kn_client *, const kn_discovery *, const kn_blob *,
+                                uint64_t disk_bytes, kn_session **out);
+
+#ifdef KN_LAN_PAIR
+/* Feature lan-pair. Select 1..16 interfaces. Only advertise a running HTTPS
+   listener. Candidates are untrusted. Callback texts expire on return. */
+typedef struct kn_lan_advertisement kn_lan_advertisement;
+typedef struct kn_lan_browser kn_lan_browser;
+typedef struct kn_lan_node kn_lan_node;
+typedef struct { const kn_lan_node *node; const char *address; } kn_lan_peer;
+typedef int32_t (*kn_lan_visit)(void *, kn_text instance, kn_text url, kn_text address);
+kn_result kn_lan_advertise(const char *const *, size_t, const char *host, uint16_t port,
+                           const char *bound_ip_or_null, kn_lan_advertisement **);
+void kn_lan_advertisement_free(kn_lan_advertisement *);
+kn_result kn_lan_browse(const char *const *, size_t, kn_lan_browser **);
+kn_result kn_lan_attach(kn_lan_browser *, const kn_discovery *or_null_to_detach);
+kn_result kn_lan_poll(kn_lan_browser *, uint32_t wait_ms, uint32_t *changed);
+kn_result kn_lan_candidates(const kn_lan_browser *, kn_lan_visit, void *);
+void kn_lan_browser_free(kn_lan_browser *);
+/* Both NULL loads the existing pin. Otherwise require a DER certificate
+   and its independently obtained SHA-256 hex fingerprint. */
+kn_result kn_lan_pair(const char *dir, const char *host, uint16_t port, const char *card,
+                      const char *fingerprint, kn_lan_node **);
+kn_result kn_lan_url(const kn_lan_node *, kn_contact *out);
+void kn_lan_node_free(kn_lan_node *);
+/* Both browser and instance NULL for an explicitly selected direct address.
+   Numeric socket address includes port and IPv6 zone where required. */
+kn_result kn_lan_session(const kn_lan_node *, const kn_lan_browser *, const char *instance,
+                         const char *address, const kn_blob *, kn_session **);
+kn_result kn_lan_download(kn_lan_browser *, const kn_lan_peer *, size_t count, const kn_blob *,
+                          const char *destination, kn_progress, void *, size_t *selected_index);
+#endif
+
+/* One writer process per private state directory. Local trust policy uses
+   Unix seconds. Inspection returns signed contacts, including unapproved ones.
+   Discovery and resolution use only approved signed contacts initially. */
+typedef struct {
+    int64_t now;
+    uint64_t max_age, minimum_release, minimum_sources;
+    const char *const *allowed;
+    size_t count;
+} kn_catalog_policy;
+typedef struct {
+    kn_hash root;
+    uint64_t release_seq, sources_seq;
+    int64_t issued_at, sources_issued_at;
+    kn_contacts contacts;
+} kn_catalog_info;
+typedef struct {
+    kn_client *client;
+    kn_manifest *manifest;
+    uint64_t sources_seq;
+    kn_contact endpoint;
+} kn_resolution;
+kn_result kn_catalog_new(const char *dir, const char *issuer, const char *ns,
+                          const char *name, kn_catalog **out);
+void kn_catalog_free(kn_catalog *);
+kn_result kn_catalog_refresh(const kn_catalog *, const kn_client *);
+kn_result kn_catalog_refresh_sources(const kn_catalog *, const kn_client *);
+kn_result kn_catalog_import(const kn_catalog *, const uint8_t *data, size_t len);
+/* NULL,0 queries size. On KN_LIMIT the required size is returned, no partial write. */
+kn_result kn_catalog_export(const kn_catalog *, uint8_t *dst, size_t capacity, size_t *len);
+kn_result kn_catalog_inspect(const kn_catalog *, const kn_catalog_policy *, kn_catalog_info *out);
+/* Success transfers both handles to caller. Use kn_client_free and kn_manifest_free. */
+kn_result kn_catalog_resolve(const kn_catalog *, const kn_client *, const kn_catalog_policy *,
+                             kn_resolution *out);
+kn_result kn_discovery_from_catalog(const kn_catalog *, const kn_catalog_policy *,
+                                     uint32_t budget_ms, kn_discovery **out);
+
 kn_result kn_session_new(const kn_client *, const kn_blob *, const kn_access *,
                          uint64_t disk_bytes, kn_session **out);
 /* Public, offline. Root and size must be pinned independently. Raw outboard
@@ -768,6 +870,185 @@ kn_result kn_delivery_set_step_get(const kn_delivery_set_report *, size_t, kn_de
 kn_result kn_delivery_set_detail_get(const kn_delivery_set_report *, size_t, kn_delivery_report **);
 kn_result kn_delivery_set_sample_get(const kn_delivery_set_report *, size_t, kn_delivery_set_sample *);
 kn_result kn_delivery_set_update_get(const kn_delivery_set_report *, size_t, kn_delivery_set_update *);
+/* KNT1 public objects only. Each exporter/assembly is exclusive during a call,
+   including callbacks. Never reenter or free an active handle. The trusted
+   blob is supplied independently. Offsets in bytes, end exclusive. */
+typedef struct kn_exporter kn_exporter;
+typedef struct kn_assembly kn_assembly;
+typedef struct {
+    uint64_t media_bytes, session_bytes, missing_bytes, duplicate_bytes, corrupt_groups, skipped_files;
+} kn_assembly_stats;
+typedef int32_t (*kn_assembly_progress)(void *, kn_assembly_stats);
+kn_result kn_exporter_open(const char *file, uint64_t metadata_budget, kn_progress, void *, kn_exporter **);
+kn_result kn_exporter_identity(const kn_exporter *, kn_blob *);
+kn_result kn_exporter_write(kn_exporter *, const char *path, uint64_t start, uint64_t end,
+                            kn_progress, void *, uint64_t *written);
+void kn_exporter_free(kn_exporter *);
+kn_result kn_assembly_new(const char *dest, const kn_blob *, kn_assembly **);
+/* Opens an exclusive packed KNJ1 journal. Capacity is in group slots. */
+kn_result kn_assembly_resume(const char *dest, kn_delivery_target, const char *journal,
+                             uint64_t installation, const kn_hash *secret, uint64_t capacity,
+                             kn_progress, void *, kn_assembly **);
+kn_result kn_assembly_checkpoint(const kn_assembly *);
+kn_result kn_assembly_report(const kn_assembly *, kn_assembly_stats *);
+kn_result kn_assembly_scan(kn_assembly *, const char *dir, kn_assembly_progress, void *, kn_assembly_stats *);
+kn_result kn_assembly_fill(kn_assembly *, const kn_session *, kn_assembly_progress, void *, kn_assembly_stats *);
+kn_result kn_assembly_retain_proofs(kn_assembly *, uint64_t budget);
+kn_result kn_assembly_restore_proofs(kn_assembly *, const kn_session *, uint64_t budget,
+                                     kn_progress, void *, kn_import_report *);
+/* Missing bytes: KN_STALE, still usable. Once complete, publication consumes
+   the working state even on cancellation. Always free the handle afterwards. */
+kn_result kn_assembly_publish(kn_assembly *, kn_progress, void *, kn_assembly_stats *);
+void kn_assembly_free(kn_assembly *);
+
+#ifdef KN_RECOVERY
+/* Build with --features recovery. Lanes 0..3, each a separate public blob. */
+typedef struct { kn_blob lanes[4]; } kn_recovery_lanes;
+typedef struct { const char *file; const kn_assembly *packed; } kn_recovery_input;
+typedef struct {
+    uint64_t restored_bytes, restored_groups, missing_bytes, insufficient_stripes, unverified_stripes;
+    size_t rejected_files;
+    uint64_t rejected_candidates;
+} kn_recovery_report;
+/* Group numbers, not bytes. metadata is borrowed only during this callback. */
+typedef int32_t (*kn_need_fn)(void *, uint64_t stripe, size_t missing_groups,
+                               const uint64_t *metadata, size_t count, uint64_t footer_group);
+kn_result kn_recovery_encoded_bytes(uint64_t size, uint64_t *out);
+kn_result kn_exporter_write_recovery(kn_exporter *, const char *dir, uint64_t budget,
+                                     kn_progress, void *, kn_recovery_lanes *);
+kn_result kn_assembly_recovery_needs(const kn_assembly *, kn_need_fn, void *);
+/* Up to four inputs, each either a file or another live packed assembly. */
+kn_result kn_assembly_recover(kn_assembly *, const kn_recovery_input *, size_t count,
+                             kn_assembly_progress, void *, kn_recovery_report *);
+
+/* KNE1 placement. Snapshots are untrusted hints bound to a round.
+   Keep the same pinned (blob, lanes) for all members. */
+typedef struct kn_volunteer kn_volunteer;
+typedef struct kn_placement kn_placement;
+typedef struct { uint64_t additional_bytes; size_t assignments; } kn_placement_stats;
+typedef struct { uint64_t stripe; size_t count; char lost[33][129]; } kn_loss;
+typedef struct { char participant[33]; uint64_t storage_bytes, object_bytes[5]; } kn_assignment;
+typedef int32_t (*kn_group_fn)(void *, uint64_t group);
+kn_result kn_volunteer_new(const kn_blob *, const kn_recovery_lanes *, const char *id,
+                           const char *domain, uint64_t capacity, kn_volunteer **);
+kn_result kn_volunteer_observe(kn_volunteer *, const kn_assembly *, const kn_delivery_cancel *);
+kn_result kn_volunteer_snapshot(const kn_volunteer *, uint64_t round, uint8_t *, size_t capacity, size_t *len);
+kn_result kn_volunteer_import(kn_volunteer *, uint64_t round, const uint8_t *, size_t len);
+void kn_volunteer_free(kn_volunteer *);
+/* Plan copies 1..33 volunteers. Goals are tolerated simultaneous losses. */
+kn_result kn_placement_plan(const kn_volunteer *const *, size_t count, uint8_t participants,
+                            uint8_t domains, const kn_delivery_cancel *, kn_placement **);
+kn_result kn_placement_summary(const kn_placement *, kn_placement_stats *);
+kn_result kn_placement_loss(const kn_placement *, uint32_t projected, uint32_t domains, kn_loss *);
+kn_result kn_placement_assignment(const kn_placement *, size_t index, kn_assignment *);
+/* Slot 0 = original, 1..4 = lanes. Return zero to cancel iteration. */
+kn_result kn_placement_groups(const kn_placement *, size_t index, size_t slot, kn_group_fn, void *);
+void kn_placement_free(kn_placement *);
+#endif
+
+/* Dedicated, redistributable CAS only. Borrow all strings, arrays, catalog
+   and policy for the call. Exclusive writer per store/spool/carrier.
+   Pass NULL for an optional cancellation token. */
+typedef struct {
+    const kn_catalog *catalog;
+    const kn_catalog_policy *policy;
+    const char *objects;
+    uint64_t quota;
+    const kn_hash *priority;
+    size_t priority_count;
+} kn_exchange;
+typedef struct {
+    uint64_t sequence;
+    uint32_t withdrawn;
+    size_t objects, missing;
+    uint64_t received, sent;
+    size_t damaged, deferred, oversized;
+    uint64_t carrier_bytes;
+} kn_exchange_stats;
+enum { KN_SIDE_A=0, KN_SIDE_B=1 };
+kn_result kn_exchange_sync(const kn_exchange *, uint32_t side, const char *carrier,
+                           const kn_delivery_cancel *, kn_exchange_stats *);
+typedef struct {
+    kn_exchange store;
+    const char *id;
+    const char *const *peers;
+    size_t peer_count;
+    const char *spool;
+    uint64_t cache_bytes;
+    uint32_t lifetime_seconds, hops;
+    const kn_hash *wanted;
+    size_t wanted_count;
+} kn_relay;
+typedef struct {
+    uint64_t release;
+    uint32_t withdrawn;
+    size_t requests, forwarded;
+    uint64_t payload;
+    size_t damaged, skipped;
+    uint64_t cache_bytes, file_bytes;
+} kn_relay_stats;
+enum { KN_REQUEST_CLEAR=0, KN_REQUEST_BACKGROUND=1, KN_REQUEST_URGENT=2 };
+enum { KN_RELAY_SEND=0, KN_RELAY_RECEIVE=1 };
+kn_result kn_relay_request(const kn_relay *, const kn_blob *, uint32_t priority);
+kn_result kn_relay_transfer(const kn_relay *, uint32_t direction, const char *peer,
+                            const char *file, const kn_delivery_cancel *, kn_relay_stats *);
+typedef struct kn_meeting kn_meeting;
+typedef struct { uint32_t replicas; uint64_t storage_bytes, download_bytes, upload_bytes; } kn_preservation;
+typedef struct {
+    const uint8_t *copies;
+    size_t count;
+    uint64_t unavailable, under_replicated, missing_copies, storage_bytes;
+    uint64_t pending_bytes, requested_bytes, downloaded_bytes, uploaded_bytes;
+} kn_group_health;
+typedef struct {
+    size_t neighbors, imported, ignored;
+    uint64_t received;
+    size_t outgoing;
+    uint32_t has_health;
+    kn_group_health health;
+} kn_meeting_stats;
+enum { KN_MEET_OBJECTS=0, KN_MEET_RECEIVE=1, KN_MEET_SHARE=2, KN_MEET_SWARM=3, KN_MEET_PRESERVE=4 };
+/* No assembly for OBJECTS. SHARE, SWARM, PRESERVE require retained proofs.
+   Pass preservation limits only for PRESERVE. All views expire at meeting_free. */
+kn_result kn_relay_meet(const kn_relay *, const char *dir, uint32_t mode, kn_assembly *,
+                        const kn_preservation *, const kn_delivery_cancel *, kn_meeting **);
+#ifdef KN_RECOVERY
+/* Valid only on the result of kn_relay_heal. */
+kn_result kn_meeting_recovery(const kn_meeting *, kn_recovery_report *);
+kn_result kn_relay_place(const kn_relay *, const char *dir, kn_assembly *, const kn_placement *,
+                         size_t index, const kn_preservation *, const kn_delivery_cancel *, kn_meeting **);
+kn_result kn_relay_heal(const kn_relay *, const char *dir, kn_assembly *, const kn_recovery_input *,
+                        size_t count, const kn_delivery_cancel *, kn_meeting **);
+#endif
+kn_result kn_meeting_summary(const kn_meeting *, kn_meeting_stats *);
+kn_result kn_meeting_outgoing(const kn_meeting *, size_t index, kn_text *peer, kn_relay_stats *);
+void kn_meeting_free(kn_meeting *);
+
+/* Up to 64 media directories and 64 explicitly classified public routes.
+   LOCAL must never use a network source. Peer is a kn_delivery_peer pointer
+   only for PEER (requires bittorrent), otherwise NULL. */
+enum { KN_ROUTE_LOCAL=0, KN_ROUTE_LAN=1, KN_ROUTE_HTTP=2, KN_ROUTE_PEER=3 };
+typedef struct { const kn_session *session; uint32_t kind; const void *peer; } kn_portable_route;
+typedef struct {
+    const char *const *media;
+    size_t media_count;
+    const kn_portable_route *routes;
+    size_t route_count;
+    uint32_t urgent;
+    uint64_t remote_bytes, remote_reads;
+    const kn_relay *relay;
+} kn_portable_plan;
+typedef struct {
+    uint64_t cache_bytes, media_bytes, local_bytes, relay_bytes, lan_bytes, http_bytes, peer_bytes;
+    uint64_t charged_bytes, reads, failed_routes;
+    kn_result last_error;
+    uint64_t missing_bytes;
+    uint32_t queued;
+} kn_portable_outcome;
+/* KN_OK may still mean partial coverage. Inspect missing_bytes and last_error. */
+kn_result kn_assembly_deliver(kn_assembly *, const kn_portable_plan *, kn_assembly_progress,
+                              void *, kn_portable_outcome *);
+
 #ifdef KN_VAULT
 /* Optional --features vault. IDs and account versions are stable nonzero 32-byte
    values. Only use fresh attachment IDs. All byte spans are borrowed, disjoint.

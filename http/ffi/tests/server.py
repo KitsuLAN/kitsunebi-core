@@ -35,6 +35,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 assert self.headers["Authorization"] == "Bearer bad"
                 status, body = 401, b""
+        elif self.path == "/v1/public/releases/public/demo":
+            body = json.dumps({"pointers": [contacts["pointer"]]}).encode()
+        elif self.path == "/v1/public/sources/public":
+            body = json.dumps({"sources": [contacts["sources"]]}).encode()
         elif self.path.startswith("/v1/public/releases/"):
             body = json.dumps({"pointers": [sample[self.server.token]]}).encode()
         elif self.path.endswith(f"/{abc}/verified"):
@@ -59,6 +63,13 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server, HTTPServer(("127.0.0.1", 0
     mirror = f"http://127.0.0.1:{bad.server_port}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
+        contacts = json.loads(subprocess.check_output(
+            [sys.argv[2], f"http://127.0.0.1:{server.server_port}"], timeout=10))
+        os.environ["KN_FIXTURE_ISSUER"] = contacts["issuer"]
+        (work / "relay-state").mkdir()
+        (work / "relay-state" / "manifest").write_bytes(sample["manifest"].encode())
+        subprocess.run([work / "relay", work / "relay-state", f"http://127.0.0.1:{server.server_port}",
+                        contacts["issuer"]], check=True, timeout=30)
         digest = json.loads(sample["manifest"])["files"][0]["blake3"]
         subprocess.run([work / "cpp", f"http://127.0.0.1:{server.server_port}",
                         sample["issuer"], "private", digest, mirror], check=True, timeout=30,

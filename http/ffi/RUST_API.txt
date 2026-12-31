@@ -1,0 +1,70 @@
+BatchItem ok
+Blob download download_streaming download_update read session session_from session_from_directory session_from_index session_from_many session_from_shifted stage_variant updates
+Client blob branches discovered_session download_batch download_parallel file history local_index manifest new plan_set private_manifest protocol_counts publish release resolve_set snapshot source_stats source_stats_for subscribe upload upload_batch with_cache with_discovery with_get_window with_http2 with_mirrors with_proxy with_recovery wss
+GetWindow acquire new
+InstallPlan chain_steps coverage estimate execute
+PeerRoute report
+Session adaptive_stats announce_udp apply_bootstrap apply_delta apply_range_patch cancel_source decode_update download execute_plan from_files from_source import_range outboard_len pause plan_chain plan_chain_resumable plan_install prefetch_adaptive prefetch_adaptive_parallel prefetch_bootstrap prefetch_peers prefetch_peers_parallel prefetch_profile prefetch_ranges prepare_import prepare_peer_route range_stats read read_item readahead readahead_stats repair restore_tuning reuse_stats save_tuning scan_update set_adaptive_ranges set_readahead set_source_timeout stats track verify_local verify_ranges
+SnapshotEvent revision
+StartupProfile begin_run dropped end_run load new plan save
+Subscription ack cursor poll renew
+catalog::Catalog export import inspect new refresh refresh_sources resolve
+confidential::Attachment backup ciphertext_size recover restore root seal session size wrap
+confidential::Method code
+confidential::Reader read
+confidential::VaultKey for_storage from_secret generate
+confidential::VerifiedBackup root upload
+confidential::stored_size()
+confidential::vault::Vault confirm connect export import keychain open restore seal transfer verify
+delta::Offer new score
+delta::Patch cost
+delta::bootstrap_index()
+delta::bootstrap_record()
+delta::build()
+delta::build_with_spans()
+delta::choose()
+delta::compare()
+delta::replay()
+discovery::Discovery cancel from_catalog new offer snapshot wait_first
+lan::Advertisement bound start
+lan::Browser attach candidates detach download_nearby poll start
+lan::PairedNode direct_session load pair session url
+lan::ScopedIp is_ipv4 is_ipv6 is_loopback to_ip_addr
+portable::Assembly checkpoint deliver fill new publish recover recovery_needs report restore_proofs resume retain_proofs scan
+portable::Exporter identity open write write_recovery
+portable::exchange::Exchange sync
+portable::exchange::relay::Relay heal_groups meet meet_groups place_groups preserve_groups receive request send share_groups swarm_groups
+portable::recovery::encoded_bytes()
+portable::recovery::placement::Archive new objects volunteer
+portable::recovery::placement::Assignment archive groups object_bytes participant storage_bytes
+portable::recovery::placement::Risk meets
+portable::recovery::placement::Volunteer import_snapshot observe snapshot
+portable::recovery::placement::distributed::Campaign announce seal
+portable::recovery::placement::distributed::Work absent assignment copies_only expires fingerprint helper meet placement rebuild
+portable::recovery::placement::distributed::gossip::Gossip allow_balance allow_handoff allow_handoff_to announce apply_update authorize balancing can_leave cancel_handoff exchange grant_read handoff handoff_allowed handoff_target lease member members open open_restricted permissions policy_head quorum_status refresh_permissions require_checkpoint revision seal_for_readers
+portable::recovery::placement::distributed::gossip::Handoff quorum
+portable::recovery::placement::distributed::gossip::Permissions allows check_manager sign_change sign_update validate
+portable::recovery::placement::distributed::gossip::SigningKey as_bytes from_bytes from_keypair_bytes to_bytes to_keypair_bytes to_scalar to_scalar_bytes verify verify_strict verifying_key
+portable::recovery::placement::distributed::gossip::tcp::Node advance exchange new require_tls run run_observed set_time temporary_helper
+portable::recovery::placement::maintenance::Keeper assembly assembly_mut attach id into_assemblies new packed_bytes seed_file
+portable::recovery::placement::maintenance::maintain()
+portable::recovery::placement::plan()
+queue::InstallQueue adaptive_stats balance_stats cancel freeze new new_adaptive pause read readahead resume set_balance stage stats
+scan::ScanReader progress
+selection::ResolvedSet delivery_requests files summary
+selection::delivery::Cancellation cancel cancelled
+selection::delivery::Executor execute execute_routed execute_set execute_set_adaptive execute_set_parallel joins new preview_routed preview_set stage_set with_history
+selection::delivery::History open save
+selection::delivery::Journal migrate open open_compact open_packed promote publish read_group resume
+selection::delivery::Plan compare_routes estimate optimize_set requests revision runs window
+selection::delivery::Work slices
+selection::delivery::cost::Comparison best reason
+selection::delivery::cost::Offer frames installation local
+selection::delivery::cost::Work network
+selection::delivery::plan()
+source::Control check
+source::FileSource new
+source::RangeSource outboard
+update::Analysis choose
+update::Cost full score
+update::Update analyze build decode encode from_indexes previous ranges reader refine run_count target

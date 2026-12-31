@@ -28,7 +28,7 @@ impl From<Version> for Revision {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Object {
+pub(super) struct Object {
     scope: Hash,
     root: Hash,
     size: u64,
@@ -287,19 +287,6 @@ extern "C" fn kn_delivery_cancel_request(c: Option<&Cancellation>) -> Status {
     })
 }
 
-macro_rules! release {
-    ($name:ident,$ty:ty) => {
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $name(p: *mut $ty) {
-            if !p.is_null() {
-                let _ = run(|| {
-                    drop(unsafe { Box::from_raw(p) });
-                    Ok(())
-                });
-            }
-        }
-    };
-}
 release!(kn_delivery_plan_free, Plan);
 release!(kn_delivery_cancel_free, Cancellation);
 release!(kn_delivery_report_free, Receipt);

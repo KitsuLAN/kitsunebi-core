@@ -38,6 +38,42 @@ int main(int argc, char **argv) {
         assert(release.sequence == 1 && doc.sequence == 0);
         assert(doc.files.at(0).path == "demo.txt");
         auto blob = doc.files.at(0).blob;
+        GetWindow window(1);
+        { auto permit=window.acquire(100); assert(permit.remaining_ns>0); }
+        auto limited=client.with_get_window(window);
+        Discovery discovery({argv[1]},1000);
+        assert(discovery.snapshot().empty());
+        try { discovery.offer(KN_PROVIDER_APP,argv[5],1000); assert(false); }
+        catch(const Error& e){assert(e.result.code==KN_INVALID);}
+        discovery.offer(KN_PROVIDER_LOCAL,argv[1],30000);
+        discovery.offer(KN_PROVIDER_APP,argv[1],30000);
+        discovery.offer(KN_PROVIDER_LOCAL,argv[1],0);
+        assert(discovery.snapshot().size()==1 && discovery.wait_first()==argv[1]);
+        auto metadata=limited.with_discovery(discovery);
+        auto public_session=limited.discovered_session(discovery,blob);
+        assert(public_session.read(0,13).size()==13);
+        discovery.cancel();
+        try {discovery.wait_first(); assert(false);}
+        catch(const Error& e){assert(e.result.code==KN_CANCELLED);}
+        const std::string issuer=std::getenv("KN_FIXTURE_ISSUER");
+        const auto state=std::string(argv[4])+".catalog";
+        Catalog catalog(state,issuer,"public","demo");
+        catalog.refresh(client);
+        catalog.refresh_sources(client);
+        auto envelope=catalog.export_contacts();
+        Catalog offline(state+"-copy",issuer,"public","demo");
+        offline.import_contacts(envelope);
+        CatalogPolicy policy{110,10,7,3,{argv[1]}};
+        auto info=offline.inspect(policy);
+        assert(info.release_seq==7 && info.sources_seq==3 && info.contacts.count==1);
+        assert(offline.discover(policy,1000).wait_first()==argv[1]);
+        auto resolved=offline.resolve(client,policy);
+        assert(resolved.endpoint==argv[1] && resolved.manifest.sequence==7);
+        assert(resolved.client.read(resolved.manifest.files.at(0).blob,0,13).size()==13);
+        ++policy.now;
+        try {offline.inspect(policy);assert(false);}catch(const Error& e){assert(e.result.code==KN_STALE);}
+        envelope[0]=0;
+        try {offline.import_contacts(envelope);assert(false);}catch(const Error& e){assert(e.result.code==KN_INVALID);}
         auto routed = client.with_proxy(argv[5]);
         try {
             routed.read(blob, 1, 4);
@@ -137,6 +173,13 @@ int main(int argc, char **argv) {
             client.download_parallel(blob, argv[4], {}, [](auto, auto) -> bool { throw Stop{}; });
             assert(false);
         } catch (const Stop&) {}
+        try {
+            limited.download_streaming(blob,argv[4],KN_BLOCK_MIB4,[](auto n,auto) -> bool {
+                if(n) throw Stop{};
+                return true;
+            });
+            assert(false);
+        } catch(const Stop&) {}
         std::string old;
         std::ifstream(argv[4]) >> old;
         assert(old == "old");

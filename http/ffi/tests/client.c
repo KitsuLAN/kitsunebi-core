@@ -2,6 +2,7 @@
 #include "kitsunebi.h"
 #include <assert.h>
 #include <string.h>
+#include <stdlib.h>
 
 static int64_t source_read(void *ctx,uint32_t part,uint64_t offset,uint8_t *dst,size_t cap) {
     assert(part==KN_SOURCE_DATA && cap && offset<13);
@@ -68,6 +69,39 @@ int main(int argc, char **argv) {
     uint64_t done = 0;
     assert(kn_download(c, &f.blob, NULL, argv[4], progress, &done).code == KN_OK);
     assert(done == 13);
+    kn_get_window *window=NULL;
+    kn_get_permit *permit=NULL, *blocked=NULL;
+    uint64_t ns=0;
+    assert(kn_get_window_new(0,&window).code==KN_INVALID && !window);
+    assert(kn_get_window_new(1,&window).code==KN_OK);
+    assert(kn_get_window_acquire(window,1000,&ns,&permit).code==KN_OK && ns>0);
+    assert(kn_get_window_acquire(window,1,&ns,&blocked).code==KN_TRANSPORT && !blocked);
+    kn_get_permit_free(permit);
+    assert(kn_client_with_get_window(c,window,&route).code==KN_OK);
+    kn_get_window_free(window);
+    assert(kn_download_streaming(route,&f.blob,NULL,argv[4],2,NULL,NULL).code==KN_INVALID);
+    assert(kn_download_streaming(route,&f.blob,NULL,argv[4],KN_BLOCK_MIB1,cancel,&done).code==KN_CANCELLED);
+    assert(kn_download_streaming(route,&f.blob,NULL,argv[4],KN_BLOCK_MIB4,progress,&done).code==KN_OK && done==13);
+    kn_client_free(route);
+    kn_catalog *cat=NULL;
+    char dir[4096];
+    assert(strlen(argv[4])+10<sizeof dir);
+    strcpy(dir,argv[4]); strcat(dir,".catalog");
+    assert(kn_catalog_new(dir,getenv("KN_FIXTURE_ISSUER"),"public","demo",&cat).code==KN_OK);
+    assert(kn_catalog_refresh(cat,c).code==KN_OK);
+    size_t len=0;
+    assert(kn_catalog_export(cat,NULL,0,&len).code==KN_OK && len>1);
+    uint8_t sentinel=123;
+    assert(kn_catalog_export(cat,&sentinel,1,&len).code==KN_LIMIT && sentinel==123);
+    assert(kn_catalog_import(cat,NULL,0).code==KN_INVALID);
+    kn_catalog_policy policy={110,10,7,3,NULL,0};
+    kn_resolution resolution;
+    assert(kn_catalog_resolve(cat,c,&policy,&resolution).code==KN_NO_RELEASE);
+    assert(!resolution.client && !resolution.manifest);
+    kn_catalog_free(cat);
+    kn_discovery *search=NULL;
+    assert(kn_discovery_new(NULL,1,1,&search).code==KN_INVALID && !search);
+    kn_discovery_free(NULL);
     kn_parallel_report report = {0};
     const char *urls[] = {argv[1]};
     assert(kn_download_parallel(c, &f.blob, NULL, 1, argv[4], NULL, NULL, &report).code == KN_INVALID);

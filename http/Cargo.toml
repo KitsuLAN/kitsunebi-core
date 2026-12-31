@@ -67,3 +67,7 @@ libc = "0.2"
 name = "kn-home"
 path = "src/bin/kn-home.rs"
 required-features = ["swarm-tcp"]
+
+[[example]]
+name = "ffi-contacts"
+path = "ffi/tests/fixtures/contacts.rs"

@@ -171,7 +171,71 @@ struct ParallelReport {
 class DeliveryPlan;
 class InstallQueue;
 class DeliveryJournal;
+class GetWindow {
+    friend class Client;
+    std::unique_ptr<kn_get_window,decltype(&kn_get_window_free)> handle_{nullptr,kn_get_window_free};
+public:
+    explicit GetWindow(size_t limit) {
+        kn_get_window* p=nullptr;
+        detail::check(kn_get_window_new(limit,&p));
+        handle_.reset(p);
+    }
+    struct Permit {
+        std::unique_ptr<kn_get_permit,decltype(&kn_get_permit_free)> handle;
+        uint64_t remaining_ns;
+    };
+    Permit acquire(uint32_t budget_ms) const {
+        kn_get_permit* p=nullptr;
+        uint64_t ns=0;
+        detail::check(kn_get_window_acquire(handle_.get(),budget_ms,&ns,&p));
+        return {{p,kn_get_permit_free},ns};
+    }
+};
+
+namespace detail {
+inline std::vector<const char*> bases(const std::vector<std::string>& allowed) {
+    if (allowed.size()>KN_CONTACT_LIMIT) throw Error({KN_INVALID,0,0});
+    std::vector<const char*> urls;
+    for (const auto& base:allowed) urls.push_back(text(base));
+    return urls;
+}
+}
+class LanBrowser;
+class PairedNode;
+class Discovery {
+    friend class LanBrowser;
+    friend class Client;
+    friend class Catalog;
+    std::unique_ptr<kn_discovery,decltype(&kn_discovery_free)> handle_{nullptr,kn_discovery_free};
+    explicit Discovery(kn_discovery* p) { handle_.reset(p); }
+public:
+    Discovery(const std::vector<std::string>& allowed,uint32_t budget_ms) {
+        auto urls=detail::bases(allowed);
+        kn_discovery* p=nullptr;
+        detail::check(kn_discovery_new(urls.data(),urls.size(),budget_ms,&p));
+        handle_.reset(p);
+    }
+    void offer(uint32_t provider,const std::string& base,uint32_t ttl_ms) const {
+        detail::check(kn_discovery_offer(handle_.get(),provider,detail::text(base),ttl_ms));
+    }
+    void cancel() const { detail::check(kn_discovery_cancel(handle_.get())); }
+    std::string wait_first() const {
+        kn_contact result{};
+        detail::check(kn_discovery_wait_first(handle_.get(),&result));
+        return result;
+    }
+    std::vector<std::string> snapshot() const {
+        kn_contacts list{};
+        detail::check(kn_discovery_snapshot(handle_.get(),&list));
+        return {list.urls,list.urls+list.count};
+    }
+};
+
 class Client {
+    friend class LanBrowser;
+    friend class Exporter;
+    friend class Assembly;
+    friend class Catalog;
     friend class Vault;
     friend class DeliveryJournal;
     explicit Client(kn_client* raw) { client_.reset(raw); }
@@ -246,6 +310,9 @@ public:
     class Wss;
 #endif
     class Session {
+        friend class PairedNode;
+        friend class PortablePlan;
+        friend class Assembly;
         friend class DeliveryJournal;
 #ifdef KN_WSS
         friend class Wss;
@@ -773,6 +840,32 @@ public:
         return Client(raw);
     }
 
+    Client with_get_window(const GetWindow& window) const {
+        kn_client* raw=nullptr;
+        detail::check(kn_client_with_get_window(client_.get(),window.handle_.get(),&raw));
+        return Client(raw);
+    }
+    Client with_discovery(const Discovery& d) const {
+        kn_client* raw=nullptr;
+        detail::check(kn_client_with_discovery(client_.get(),d.handle_.get(),&raw));
+        return Client(raw);
+    }
+    Session discovered_session(const Discovery& d,const kn_blob& blob,uint64_t disk_bytes=0) const {
+        kn_session* raw=nullptr;
+        detail::check(kn_discovered_session(client_.get(),d.handle_.get(),&blob,disk_bytes,&raw));
+        return Session(raw);
+    }
+    void download_streaming(const kn_blob& blob,const std::string& destination,
+                            uint32_t block_mib=KN_BLOCK_MIB1,const Progress& progress={},
+                            const Access* access=nullptr) const {
+        auto auth=credentials(access);
+        Callback cb{progress,{}};
+        auto result=kn_download_streaming(client_.get(),&blob,access ? &auth : nullptr,
+                      detail::text(destination),block_mib,progress ? Callback::invoke : nullptr,&cb);
+        if (cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(result);
+    }
+
     Client with_mirrors(const std::vector<std::string>& mirrors) const {
         if (mirrors.size() >= KN_MAX_SOURCES) throw Error({KN_INVALID,0,0});
         std::vector<const char*> urls;
@@ -977,6 +1070,315 @@ public:
         detail::check(result);
     }
 };
+#ifdef KN_LAN_PAIR
+class Advertisement {
+    std::unique_ptr<kn_lan_advertisement,decltype(&kn_lan_advertisement_free)> handle_{nullptr,kn_lan_advertisement_free};
+public:
+    Advertisement(const std::vector<std::string>& names,const std::string& host,uint16_t port,
+                  const std::optional<std::string>& ip=std::nullopt) {
+        auto list=detail::bases(names);
+        kn_lan_advertisement* raw=nullptr;
+        detail::check(kn_lan_advertise(list.data(),list.size(),detail::text(host),port,
+                                        ip?detail::text(*ip):nullptr,&raw));
+        handle_.reset(raw);
+    }
+};
+struct LanCandidate { std::string instance,url,address; };
+struct LanPeer { const PairedNode* node; std::string address; };
+class LanBrowser {
+    friend class PairedNode;
+    std::unique_ptr<kn_lan_browser,decltype(&kn_lan_browser_free)> handle_{nullptr,kn_lan_browser_free};
+public:
+    explicit LanBrowser(const std::vector<std::string>& names) {
+        auto list=detail::bases(names);
+        kn_lan_browser* raw=nullptr;
+        detail::check(kn_lan_browse(list.data(),list.size(),&raw));
+        handle_.reset(raw);
+    }
+    void attach(const Discovery& d) { detail::check(kn_lan_attach(handle_.get(),d.handle_.get())); }
+    void detach() { detail::check(kn_lan_attach(handle_.get(),nullptr)); }
+    bool poll(uint32_t wait_ms) {
+        uint32_t changed=0;
+        detail::check(kn_lan_poll(handle_.get(),wait_ms,&changed));
+        return changed!=0;
+    }
+    std::vector<LanCandidate> candidates() const {
+        struct State { std::vector<LanCandidate> list; std::exception_ptr error; } state{};
+        auto cb=[](void* ctx,kn_text instance,kn_text url,kn_text addr) noexcept -> int32_t {
+            auto& s=*static_cast<State*>(ctx);
+            try { s.list.push_back({detail::copy(instance),detail::copy(url),detail::copy(addr)});return 1; }
+            catch(...) { s.error=std::current_exception();return 0; }
+        };
+        auto result=kn_lan_candidates(handle_.get(),cb,&state);
+        if(state.error) std::rethrow_exception(state.error);
+        detail::check(result);
+        return std::move(state.list);
+    }
+    size_t download_nearby(const std::vector<LanPeer>& peers,const kn_blob& blob,
+                           const std::string& dest,const Progress& progress={});
+};
+class PairedNode {
+    friend class LanBrowser;
+    std::unique_ptr<kn_lan_node,decltype(&kn_lan_node_free)> handle_{nullptr,kn_lan_node_free};
+    PairedNode(const std::string& dir,const std::string& host,uint16_t port,const char* card,const char* pin) {
+        kn_lan_node* raw=nullptr;
+        detail::check(kn_lan_pair(detail::text(dir),detail::text(host),port,card,pin,&raw));
+        handle_.reset(raw);
+    }
+public:
+    static PairedNode load(const std::string& dir,const std::string& host,uint16_t port) {
+        return PairedNode(dir,host,port,nullptr,nullptr);
+    }
+    static PairedNode pair(const std::string& dir,const std::string& host,uint16_t port,
+                           const std::string& card,const std::string& fingerprint) {
+        return PairedNode(dir,host,port,detail::text(card),detail::text(fingerprint));
+    }
+    std::string url() const {
+        kn_contact result{};
+        detail::check(kn_lan_url(handle_.get(),&result));
+        return result;
+    }
+    Client::Session session(const LanBrowser& browser,const LanCandidate& c,const kn_blob& blob) const {
+        if(c.url!=url()) throw Error({KN_INVALID,0,0});
+        kn_session* raw=nullptr;
+        detail::check(kn_lan_session(handle_.get(),browser.handle_.get(),detail::text(c.instance),
+                                     detail::text(c.address),&blob,&raw));
+        return Client::Session(raw);
+    }
+    Client::Session direct_session(const std::string& address,const kn_blob& blob) const {
+        kn_session* raw=nullptr;
+        detail::check(kn_lan_session(handle_.get(),nullptr,nullptr,detail::text(address),&blob,&raw));
+        return Client::Session(raw);
+    }
+};
+inline size_t LanBrowser::download_nearby(const std::vector<LanPeer>& peers,const kn_blob& blob,
+                                          const std::string& dest,const Progress& progress) {
+    if(peers.size()>16) throw Error({KN_INVALID,0,0});
+    std::vector<kn_lan_peer> items;
+    for(const auto& p:peers) items.push_back({p.node?p.node->handle_.get():nullptr,detail::text(p.address)});
+    Client::Callback cb{progress,{}};
+    size_t index=0;
+    auto r=kn_lan_download(handle_.get(),items.data(),items.size(),&blob,detail::text(dest),
+                           progress?Client::Callback::invoke:nullptr,&cb,&index);
+    if(cb.failure) std::rethrow_exception(cb.failure);
+    detail::check(r);
+    return index;
+}
+#endif
+
+struct CatalogPolicy {
+    int64_t now;
+    uint64_t max_age, minimum_release, minimum_sources;
+    std::vector<std::string> allowed;
+};
+struct Resolution {
+    Client client;
+    Manifest manifest;
+    uint64_t sources_seq;
+    std::string endpoint;
+};
+class Catalog {
+    friend class PublicExchange;
+    std::unique_ptr<kn_catalog,decltype(&kn_catalog_free)> handle_{nullptr,kn_catalog_free};
+    struct Rules {
+        std::vector<const char*> urls;
+        kn_catalog_policy policy;
+        explicit Rules(const CatalogPolicy& p) : urls(detail::bases(p.allowed)),
+            policy{p.now,p.max_age,p.minimum_release,p.minimum_sources,urls.data(),urls.size()} {}
+    };
+public:
+    Catalog(const std::string& dir,const std::string& issuer,const std::string& ns,const std::string& name) {
+        kn_catalog* raw=nullptr;
+        detail::check(kn_catalog_new(detail::text(dir),detail::text(issuer),detail::text(ns),detail::text(name),&raw));
+        handle_.reset(raw);
+    }
+    void refresh(const Client& c) const { detail::check(kn_catalog_refresh(handle_.get(),c.client_.get())); }
+    void refresh_sources(const Client& c) const { detail::check(kn_catalog_refresh_sources(handle_.get(),c.client_.get())); }
+    void import_contacts(const std::vector<uint8_t>& data) const {
+        detail::check(kn_catalog_import(handle_.get(),data.data(),data.size()));
+    }
+    std::vector<uint8_t> export_contacts() const {
+        std::vector<uint8_t> data(KN_CATALOG_BYTES);
+        size_t n=0;
+        detail::check(kn_catalog_export(handle_.get(),data.data(),data.size(),&n));
+        data.resize(n);
+        return data;
+    }
+    kn_catalog_info inspect(const CatalogPolicy& policy) const {
+        kn_catalog_info info{};
+        const Rules rules(policy);
+        detail::check(kn_catalog_inspect(handle_.get(),&rules.policy,&info));
+        return info;
+    }
+    Discovery discover(const CatalogPolicy& policy,uint32_t budget_ms) const {
+        const Rules rules(policy);
+        kn_discovery* raw=nullptr;
+        detail::check(kn_discovery_from_catalog(handle_.get(),&rules.policy,budget_ms,&raw));
+        return Discovery(raw);
+    }
+    Resolution resolve(const Client& transport,const CatalogPolicy& policy) const {
+        kn_resolution out{};
+        const Rules rules(policy);
+        detail::check(kn_catalog_resolve(handle_.get(),transport.client_.get(),&rules.policy,&out));
+        Client client(out.client);
+        return {std::move(client),Client::unpack(out.manifest),out.sources_seq,out.endpoint};
+    }
+};
+class Exporter {
+    std::unique_ptr<kn_exporter,decltype(&kn_exporter_free)> handle_{nullptr,kn_exporter_free};
+    using Callback=Client::Callback;
+public:
+    Exporter(const std::string& path,uint64_t metadata_budget,const Progress& progress={}) {
+        Callback cb{progress,{}};
+        kn_exporter* p=nullptr;
+        auto r=kn_exporter_open(detail::text(path),metadata_budget,progress ? Callback::invoke : nullptr,&cb,&p);
+        handle_.reset(p);
+        if(cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(r);
+    }
+    kn_blob identity() const {
+        kn_blob b{};
+        detail::check(kn_exporter_identity(handle_.get(),&b));
+        return b;
+    }
+    uint64_t write(const std::string& file,uint64_t start,uint64_t end,const Progress& progress={}) {
+        Callback cb{progress,{}};
+        uint64_t bytes=0;
+        auto r=kn_exporter_write(handle_.get(),detail::text(file),start,end,
+                                 progress ? Callback::invoke : nullptr,&cb,&bytes);
+        if(cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(r);
+        return bytes;
+    }
+#ifdef KN_RECOVERY
+    static uint64_t encoded_bytes(uint64_t size) {
+        uint64_t n=0;
+        detail::check(kn_recovery_encoded_bytes(size,&n));
+        return n;
+    }
+    kn_recovery_lanes write_recovery(const std::string& dir,uint64_t budget,const Progress& progress={}) {
+        Callback cb{progress,{}};
+        kn_recovery_lanes lanes{};
+        auto r=kn_exporter_write_recovery(handle_.get(),detail::text(dir),budget,
+                                          progress ? Callback::invoke : nullptr,&cb,&lanes);
+        if(cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(r);
+        return lanes;
+    }
+#endif
+};
+
+class Assembly {
+    friend class Volunteer;
+    friend class PortablePlan;
+    friend class PublicExchange;
+public:
+    using Notify=std::function<bool(kn_assembly_stats)>;
+private:
+    using Callback=Client::Callback;
+    std::unique_ptr<kn_assembly,decltype(&kn_assembly_free)> handle_{nullptr,kn_assembly_free};
+    Assembly()=default;
+    struct Watch {
+        const Notify& callback;
+        std::exception_ptr failure;
+        static int32_t invoke(void* ctx,kn_assembly_stats stats) noexcept {
+            auto& w=*static_cast<Watch*>(ctx);
+            try { return w.callback(stats) ? 1 : 0; }
+            catch(...) { w.failure=std::current_exception(); return 0; }
+        }
+        void check(kn_result r) const {
+            if(failure) std::rethrow_exception(failure);
+            detail::check(r);
+        }
+    };
+public:
+    Assembly(const std::string& dest,const kn_blob& blob) {
+        kn_assembly* p=nullptr;
+        detail::check(kn_assembly_new(detail::text(dest),&blob,&p));
+        handle_.reset(p);
+    }
+    static Assembly resume(const std::string& dest,kn_delivery_target target,const std::string& dir,
+                           uint64_t installation,const kn_hash& secret,uint64_t slots,const Progress& progress={}) {
+        Assembly result;
+        Callback cb{progress,{}};
+        kn_assembly* p=nullptr;
+        auto r=kn_assembly_resume(detail::text(dest),target,detail::text(dir),installation,&secret,slots,
+                                  progress ? Callback::invoke : nullptr,&cb,&p);
+        result.handle_.reset(p);
+        if(cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(r);
+        return result;
+    }
+    void checkpoint() const { detail::check(kn_assembly_checkpoint(handle_.get())); }
+    kn_assembly_stats report() const {
+        kn_assembly_stats s{};
+        detail::check(kn_assembly_report(handle_.get(),&s));
+        return s;
+    }
+    kn_assembly_stats scan(const std::string& dir,const Notify& cb={}) {
+        Watch w{cb,{}};
+        kn_assembly_stats s{};
+        w.check(kn_assembly_scan(handle_.get(),detail::text(dir),cb ? Watch::invoke : nullptr,&w,&s));
+        return s;
+    }
+    kn_assembly_stats fill(const Client::Session& session,const Notify& cb={}) {
+        Watch w{cb,{}};
+        kn_assembly_stats s{};
+        w.check(kn_assembly_fill(handle_.get(),session.handle_.get(),cb ? Watch::invoke : nullptr,&w,&s));
+        return s;
+    }
+    void retain_proofs(uint64_t budget) { detail::check(kn_assembly_retain_proofs(handle_.get(),budget)); }
+    kn_import_report restore_proofs(const Client::Session& session,uint64_t budget,const Progress& progress={}) {
+        Callback cb{progress,{}};
+        kn_import_report report{};
+        auto r=kn_assembly_restore_proofs(handle_.get(),session.handle_.get(),budget,
+                                          progress ? Callback::invoke : nullptr,&cb,&report);
+        if(cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(r);
+        return report;
+    }
+    kn_assembly_stats publish(const Progress& progress={}) {
+        Callback cb{progress,{}};
+        kn_assembly_stats s{};
+        auto r=kn_assembly_publish(handle_.get(),progress ? Callback::invoke : nullptr,&cb,&s);
+        if(cb.failure) std::rethrow_exception(cb.failure);
+        detail::check(r);
+        return s;
+    }
+#ifdef KN_RECOVERY
+    using Need=std::function<bool(uint64_t,size_t,const std::vector<uint64_t>&,uint64_t)>;
+    void recovery_needs(const Need& fn) const {
+        if(!fn) throw Error({KN_INVALID,0,0});
+        struct State { const Need& fn; std::exception_ptr failure; } state{fn,{}};
+        auto visit=[](void* ctx,uint64_t stripe,size_t missing,const uint64_t* meta,size_t n,uint64_t footer) noexcept -> int32_t {
+            auto& s=*static_cast<State*>(ctx);
+            try { return s.fn(stripe,missing,std::vector<uint64_t>(meta,meta+n),footer) ? 1 : 0; }
+            catch(...) { s.failure=std::current_exception(); return 0; }
+        };
+        auto r=kn_assembly_recovery_needs(handle_.get(),visit,&state);
+        if(state.failure) std::rethrow_exception(state.failure);
+        detail::check(r);
+    }
+private:
+    static std::vector<kn_recovery_input> recovery_inputs(const std::vector<std::string>& files,
+                                                        const std::vector<const Assembly*>& packed) {
+        if(files.size()>4 || packed.size()>4-files.size()) throw Error({KN_LIMIT,0,0});
+        std::vector<kn_recovery_input> inputs;
+        for(const auto& f:files) inputs.push_back({detail::text(f),nullptr});
+        for(auto* a:packed) inputs.push_back({nullptr,a ? a->handle_.get() : nullptr});
+        return inputs;
+    }
+public:
+    kn_recovery_report recover(const std::vector<std::string>& files,
+                               const std::vector<const Assembly*>& packed={},const Notify& cb={}) {
+        auto inputs=recovery_inputs(files,packed);
+        Watch w{cb,{}};
+        kn_recovery_report report{};
+        w.check(kn_assembly_recover(handle_.get(),inputs.data(),inputs.size(),cb ? Watch::invoke : nullptr,&w,&report));
+        return report;
+    }
+#endif
+};
 class InstallQueue {
     friend class DeliveryJournal;
     friend class DeliveryPlan;
@@ -1060,6 +1462,74 @@ public:
     kn_delivery_token bind(uint64_t) const && = delete;
 };
 
+#ifdef KN_RECOVERY
+class Volunteer {
+    friend class Placement;
+    std::unique_ptr<kn_volunteer,decltype(&kn_volunteer_free)> handle_{nullptr,kn_volunteer_free};
+public:
+    Volunteer(const kn_blob& blob,const kn_recovery_lanes& lanes,const std::string& id,
+              const std::string& domain,uint64_t capacity) {
+        kn_volunteer* v=nullptr;
+        detail::check(kn_volunteer_new(&blob,&lanes,detail::text(id),detail::text(domain),capacity,&v));
+        handle_.reset(v);
+    }
+    void observe(const Assembly& packed,const DeliveryCancel* stop=nullptr) {
+        detail::check(kn_volunteer_observe(handle_.get(),packed.handle_.get(),stop?stop->bind(0).cancel:nullptr));
+    }
+    std::vector<uint8_t> snapshot(uint64_t round) const {
+        size_t n=0;
+        detail::check(kn_volunteer_snapshot(handle_.get(),round,nullptr,0,&n));
+        std::vector<uint8_t> bytes(n);
+        detail::check(kn_volunteer_snapshot(handle_.get(),round,bytes.data(),bytes.size(),&n));
+        return bytes;
+    }
+    void import_snapshot(uint64_t round,const std::vector<uint8_t>& bytes) {
+        detail::check(kn_volunteer_import(handle_.get(),round,bytes.data(),bytes.size()));
+    }
+};
+class Placement {
+    friend class PublicExchange;
+    std::unique_ptr<kn_placement,decltype(&kn_placement_free)> handle_{nullptr,kn_placement_free};
+public:
+    Placement(const std::vector<const Volunteer*>& members,uint8_t participants,uint8_t domains,
+              const DeliveryCancel* stop=nullptr) {
+        if(members.size()>33) throw Error({KN_INVALID,0,0});
+        std::vector<const kn_volunteer*> items;
+        for(auto v:members) items.push_back(v?v->handle_.get():nullptr);
+        kn_placement* p=nullptr;
+        detail::check(kn_placement_plan(items.data(),items.size(),participants,domains,
+                                        stop?stop->bind(0).cancel:nullptr,&p));
+        handle_.reset(p);
+    }
+    kn_placement_stats summary() const {
+        kn_placement_stats out{};
+        detail::check(kn_placement_summary(handle_.get(),&out));
+        return out;
+    }
+    kn_loss loss(bool projected,bool domains) const {
+        kn_loss out{};
+        detail::check(kn_placement_loss(handle_.get(),projected,domains,&out));
+        return out;
+    }
+    kn_assignment assignment(size_t i) const {
+        kn_assignment out{};
+        detail::check(kn_placement_assignment(handle_.get(),i,&out));
+        return out;
+    }
+    void groups(size_t i,size_t slot,const std::function<bool(uint64_t)>& visit) const {
+        struct State { const std::function<bool(uint64_t)>& fn; std::exception_ptr error; } state{visit,{}};
+        auto cb=[](void* ctx,uint64_t g) noexcept -> int32_t {
+            auto& s=*static_cast<State*>(ctx);
+            try { return s.fn(g)?1:0; }
+            catch(...) { s.error=std::current_exception(); return 0; }
+        };
+        auto result=kn_placement_groups(handle_.get(),i,slot,cb,&state);
+        if(state.error) std::rethrow_exception(state.error);
+        detail::check(result);
+    }
+};
+#endif
+
 class DeliveryReport {
     friend class DeliverySetReport;
     friend class DeliveryPlan;
@@ -1138,6 +1608,7 @@ public:
 
 #ifdef KN_BITTORRENT
 class DeliveryPeer {
+    friend class PortablePlan;
     std::unique_ptr<kn_delivery_peer, decltype(&kn_delivery_peer_free)>
         peer_{nullptr, kn_delivery_peer_free};
 public:
@@ -1395,6 +1866,160 @@ public:
                  const std::string& destination, const DeliveryCancel* stop = nullptr) const {
         detail::check(kn_delivery_journal_publish(journal_.get(), queue.q_.get(), revision, target,
             detail::text(destination), stop ? stop->token_.get() : nullptr));
+    }
+};
+
+class Meeting {
+    friend class PublicExchange;
+    std::unique_ptr<kn_meeting,decltype(&kn_meeting_free)> handle_;
+    explicit Meeting(kn_meeting* p) : handle_(p,kn_meeting_free) {}
+public:
+#ifdef KN_RECOVERY
+    kn_recovery_report recovery() const {
+        kn_recovery_report out{};
+        detail::check(kn_meeting_recovery(handle_.get(),&out));
+        return out;
+    }
+#endif
+    // health.copies is a view into this meeting.
+    kn_meeting_stats summary() const & {
+        kn_meeting_stats s{};
+        detail::check(kn_meeting_summary(handle_.get(),&s));
+        return s;
+    }
+    kn_meeting_stats summary() const && = delete;
+    std::pair<std::string,kn_relay_stats> outgoing(size_t index) const {
+        kn_text name{};
+        kn_relay_stats stats{};
+        detail::check(kn_meeting_outgoing(handle_.get(),index,&name,&stats));
+        return {detail::copy(name),stats};
+    }
+};
+
+struct RelaySettings {
+    std::string id;
+    std::vector<std::string> peers;
+    std::string spool;
+    uint64_t cache_bytes;
+    uint32_t lifetime_seconds, hops;
+    std::vector<kn_hash> wanted;
+};
+
+// The catalog must outlive the exchange. Update policy.now before each round.
+class PublicExchange {
+    friend class PortablePlan;
+    const Catalog& catalog_;
+    struct View {
+        Catalog::Rules rules;
+        std::vector<const char*> peers;
+        kn_relay raw{};
+        View(const PublicExchange& e,const RelaySettings* r) : rules(e.policy) {
+            raw.store={e.catalog_.handle_.get(),&rules.policy,detail::text(e.objects),
+                       e.quota,e.priority.data(),e.priority.size()};
+            if(!r) return;
+            for(const auto& p:r->peers) peers.push_back(detail::text(p));
+            raw.id=detail::text(r->id);
+            raw.peers=peers.data();
+            raw.peer_count=peers.size();
+            raw.spool=detail::text(r->spool);
+            raw.cache_bytes=r->cache_bytes;
+            raw.lifetime_seconds=r->lifetime_seconds;
+            raw.hops=r->hops;
+            raw.wanted=r->wanted.data();
+            raw.wanted_count=r->wanted.size();
+        }
+        View(const View&)=delete;
+        View& operator=(const View&)=delete;
+    };
+    static const kn_delivery_cancel* token(const DeliveryCancel* c) {
+        return c ? c->bind(0).cancel : nullptr;
+    }
+public:
+    CatalogPolicy policy;
+    std::string objects;
+    uint64_t quota;
+    std::vector<kn_hash> priority;
+    PublicExchange(const Catalog& c,CatalogPolicy p,std::string dir,uint64_t limit)
+        : catalog_(c),policy(std::move(p)),objects(std::move(dir)),quota(limit) {}
+    PublicExchange(Catalog&&,CatalogPolicy,std::string,uint64_t)=delete;
+    kn_exchange_stats sync(uint32_t side,const std::string& path,const DeliveryCancel* stop=nullptr) const {
+        View v(*this,nullptr);
+        kn_exchange_stats out{};
+        detail::check(kn_exchange_sync(&v.raw.store,side,detail::text(path),token(stop),&out));
+        return out;
+    }
+    void request(const RelaySettings& r,const kn_blob& blob,uint32_t op) const {
+        View v(*this,&r);
+        detail::check(kn_relay_request(&v.raw,&blob,op));
+    }
+    kn_relay_stats transfer(const RelaySettings& r,uint32_t direction,const std::string& peer,
+                            const std::string& path,const DeliveryCancel* stop=nullptr) const {
+        View v(*this,&r);
+        kn_relay_stats out{};
+        detail::check(kn_relay_transfer(&v.raw,direction,detail::text(peer),detail::text(path),token(stop),&out));
+        return out;
+    }
+    Meeting meet(const RelaySettings& r,const std::string& dir,uint32_t mode=KN_MEET_OBJECTS,
+                 Assembly* a=nullptr,const kn_preservation* limits=nullptr,
+                 const DeliveryCancel* stop=nullptr) const {
+        View v(*this,&r);
+        kn_meeting* raw=nullptr;
+        detail::check(kn_relay_meet(&v.raw,detail::text(dir),mode,a ? a->handle_.get() : nullptr,limits,token(stop),&raw));
+        return Meeting(raw);
+    }
+#ifdef KN_RECOVERY
+    Meeting place(const RelaySettings& r,const std::string& dir,Assembly& a,const Placement& plan,
+                  size_t index,const kn_preservation& limits,const DeliveryCancel* stop=nullptr) const {
+        View v(*this,&r);
+        kn_meeting* raw=nullptr;
+        detail::check(kn_relay_place(&v.raw,detail::text(dir),a.handle_.get(),plan.handle_.get(),
+                                     index,&limits,token(stop),&raw));
+        return Meeting(raw);
+    }
+    Meeting heal(const RelaySettings& r,const std::string& dir,Assembly& a,
+                 const std::vector<std::string>& files,const std::vector<const Assembly*>& packed={},
+                 const DeliveryCancel* stop=nullptr) const {
+        auto inputs=Assembly::recovery_inputs(files,packed);
+        View v(*this,&r);
+        kn_meeting* raw=nullptr;
+        detail::check(kn_relay_heal(&v.raw,detail::text(dir),a.handle_.get(),inputs.data(),inputs.size(),
+                                    token(stop),&raw));
+        return Meeting(raw);
+    }
+#endif
+};
+
+// Bound sessions and peers must outlive the plan.
+class PortablePlan {
+    std::vector<kn_portable_route> routes_;
+public:
+    std::vector<std::string> media;
+    bool urgent=false;
+    uint64_t remote_bytes=0,remote_reads=0;
+    void add(const Client::Session& s,uint32_t kind) {
+        routes_.push_back({s.handle_.get(),kind,nullptr});
+    }
+    void add(Client::Session&&,uint32_t)=delete;
+#ifdef KN_BITTORRENT
+    void add_peer(const Client::Session& s,const DeliveryPeer& peer) {
+        routes_.push_back({s.handle_.get(),KN_ROUTE_PEER,peer.peer_.get()});
+    }
+    void add_peer(Client::Session&&,const DeliveryPeer&)=delete;
+    void add_peer(const Client::Session&,DeliveryPeer&&)=delete;
+#endif
+    kn_portable_outcome deliver(Assembly& a,const Assembly::Notify& cb={},
+                                const PublicExchange* exchange=nullptr,const RelaySettings* relay=nullptr) const {
+        if(bool(exchange)!=bool(relay)) throw Error({KN_INVALID,0,0});
+        std::optional<PublicExchange::View> view;
+        if(exchange) view.emplace(*exchange,relay);
+        std::vector<const char*> dirs;
+        for(const auto& dir:media) dirs.push_back(detail::text(dir));
+        kn_portable_plan input{dirs.data(),dirs.size(),routes_.data(),routes_.size(),urgent?1u:0u,
+                               remote_bytes,remote_reads,view ? &view->raw : nullptr};
+        kn_portable_outcome out{};
+        Assembly::Watch w{cb,{}};
+        w.check(kn_assembly_deliver(a.handle_.get(),&input,cb ? Assembly::Watch::invoke : nullptr,&w,&out));
+        return out;
     }
 };
 

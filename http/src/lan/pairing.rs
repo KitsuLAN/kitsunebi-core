@@ -11,6 +11,7 @@ use std::{
 };
 
 /// Public TLS identity. Keep the trust directory private to this application.
+#[derive(Clone)]
 pub struct PairedNode {
     host: String,
     port: u16,

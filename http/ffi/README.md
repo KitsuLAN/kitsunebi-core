@@ -1,5 +1,7 @@
 # Kitsunebi HTTP для C11 и C++17
 
+[Каталог, LAN, переносимая доставка, рой, восстановление KNE1 и покрытие API](COVERAGE.md).
+
 [Хранилище, смена устройства и восстановление доступа](VAULT.md).
 
 [Заголовок C](include/kitsunebi.h) определяет ABI v1. [Обёртка C++17](include/kitsunebi.hpp)

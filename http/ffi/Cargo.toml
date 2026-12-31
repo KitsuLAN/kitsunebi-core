@@ -15,6 +15,8 @@ kitsunebi-http = { path = ".." }
 kitsunebi-core = { path = "../.." }
 
 [features]
+lan-pair = ["kitsunebi-http/lan-pair", "http2"]
+recovery = ["kitsunebi-http/recovery"]
 vault = ["kitsunebi-http/vault"]
 http2 = ["kitsunebi-http/http2"]
 wss = ["kitsunebi-http/wss"]
