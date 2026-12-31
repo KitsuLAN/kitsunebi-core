@@ -203,6 +203,22 @@ void kn_wss_free(kn_wss *);
 #endif
 kn_result kn_session_from_files(const kn_blob *, const char *data, const char *outboard,
                                 const char *cache, uint64_t disk_bytes, kn_session **out);
+/* Verified wire format, public objects only. Thread-safe callbacks return
+   KN_OK or a KN_* error. Context lives until session_free. Control and
+   buffers are borrowed only during the callback. Each successful open
+   transfers a stream to be closed exactly once, including on failure. */
+typedef struct kn_control kn_control;
+kn_result kn_control_check(const kn_control *);
+typedef uint32_t (*kn_wire_pull)(void *, uint8_t *, size_t capacity, const kn_control *, size_t *written);
+typedef struct {
+    void *ctx;
+    uint32_t (*open)(void *, kn_blob, uint64_t start, uint64_t end, const kn_control *, void **stream);
+    kn_wire_pull read; /* stream, short reads allowed, 0 bytes at EOF */
+    void (*close)(void *stream);
+    kn_wire_pull outboard; /* optional, ctx, fill the entire buffer */
+} kn_range_source;
+kn_result kn_session_from_source(const kn_blob *, const kn_range_source *, const char *cache,
+                                 uint64_t disk_bytes, kn_session **);
 kn_result kn_session_from_reader(const kn_blob *, kn_source_read read, void *ctx,
                                  const char *cache, uint64_t disk_bytes, kn_session **out);
 
@@ -396,6 +412,7 @@ typedef struct {
 kn_result kn_profile_new(size_t max_groups, const char *path, kn_profile **out);
 void kn_profile_free(kn_profile *);
 kn_result kn_profile_begin(const kn_profile *);
+kn_result kn_profile_dropped(const kn_profile *, uint64_t *dropped);
 kn_result kn_profile_end(const kn_profile *, uint64_t *dropped);
 kn_result kn_profile_save(const kn_profile *, const char *path);
 kn_result kn_profile_plan(const kn_profile *, uint64_t budget, kn_startup_range *rows,
@@ -946,6 +963,8 @@ kn_result kn_placement_plan(const kn_volunteer *const *, size_t count, uint8_t p
                             uint8_t domains, const kn_delivery_cancel *, kn_placement **);
 kn_result kn_placement_summary(const kn_placement *, kn_placement_stats *);
 kn_result kn_placement_loss(const kn_placement *, uint32_t projected, uint32_t domains, kn_loss *);
+kn_result kn_placement_object(const kn_placement *, size_t index, size_t slot, kn_blob *);
+kn_result kn_placement_meets(const kn_placement *, uint32_t projected, uint8_t participants, uint8_t domains, uint32_t *);
 kn_result kn_placement_assignment(const kn_placement *, size_t index, kn_assignment *);
 /* Slot 0 = original, 1..4 = lanes. Return zero to cancel iteration. */
 kn_result kn_placement_groups(const kn_placement *, size_t index, size_t slot, kn_group_fn, void *);
@@ -1086,6 +1105,7 @@ kn_result kn_vault_upload(const kn_vault *, const kn_client *, const kn_hash *id
 kn_result kn_vault_read(const kn_vault *, const kn_client *, const kn_hash *id, const kn_hash *root,
                         const kn_access *, uint64_t disk_bytes, uint64_t start, uint8_t *dst, size_t n);
 #endif
+#include "kitsunebi_selection.h"
 #include "kitsunebi_publisher.h"
 #ifdef KN_CONFIDENTIAL
 #include "kitsunebi_confidential.h"

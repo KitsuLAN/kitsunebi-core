@@ -3,7 +3,7 @@ use super::*;
 use kitsunebi_http::{Session, scan::*};
 
 #[repr(C)]
-struct Reader {
+pub(super) struct Reader {
     ctx: *mut c_void,
     read: Option<extern "C" fn(*mut c_void, u64, *mut u8, usize) -> i64>,
     emit: Option<extern "C" fn(*mut c_void, Extent, u32) -> i32>,

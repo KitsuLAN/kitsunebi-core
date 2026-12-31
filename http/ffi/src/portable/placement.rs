@@ -230,3 +230,45 @@ extern "C" fn kn_placement_groups(
 }
 release!(kn_volunteer_free, Volunteer);
 release!(kn_placement_free, Placement);
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_placement_object(
+    p: Option<&Placement>,
+    index: usize,
+    slot: usize,
+    out: Out<'_, Blob>,
+) -> Status {
+    output(out, || {
+        let &(bytes, size) = p
+            .and_then(|p| p.assignments.get(index))
+            .and_then(|a| a.archive().objects().get(slot))
+            .ok_or(Error::Invalid)?;
+        Ok(Blob {
+            root: Hash { bytes },
+            size,
+        })
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn kn_placement_meets(
+    p: Option<&Placement>,
+    projected: u32,
+    participants: u8,
+    domains: u8,
+    out: Out<'_, u32>,
+) -> Status {
+    output(out, || {
+        let p = p.ok_or(Error::Invalid)?;
+        let risk = match projected {
+            0 => &p.observed,
+            1 => &p.projected,
+            _ => return Err(Error::Invalid),
+        };
+        Ok(risk
+            .meets(Goal {
+                participants,
+                domains,
+            })
+            .into())
+    })
+}

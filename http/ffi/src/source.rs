@@ -126,3 +126,132 @@ mod wss {
         }
     }
 }
+
+mod wire {
+    use super::*;
+    use kitsunebi_http::source::{Control, RangeRequest, RangeSource};
+    use std::io::{self, Read};
+
+    type Open = extern "C" fn(*mut c_void, Blob, u64, u64, *const Control, *mut *mut c_void) -> u32;
+    type Pull = extern "C" fn(*mut c_void, *mut u8, usize, *const Control, *mut usize) -> u32;
+    type Close = extern "C" fn(*mut c_void);
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Wire {
+        ctx: *mut c_void,
+        open: Option<Open>,
+        read: Option<Pull>,
+        close: Option<Close>,
+        outboard: Option<Pull>,
+    }
+    // SAFETY: kn_range_source requires a thread-safe context until session_free.
+    // Each successful open creates an independent sequential stream.
+    unsafe impl Send for Wire {}
+    unsafe impl Sync for Wire {}
+    struct Stream {
+        ctx: *mut c_void,
+        read: Pull,
+        close: Close,
+        control: Control,
+    }
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            (self.close)(self.ctx);
+        }
+    }
+    fn check(code: u32) -> Result<(), Error> {
+        Err(match code {
+            0 => return Ok(()),
+            2 => Error::Transport,
+            4 => Error::Limit,
+            5 => Error::Integrity,
+            8 => Error::Stale,
+            9 => Error::Cancelled,
+            10 => Error::Io(io::Error::other("external stream")),
+            _ => Error::Invalid,
+        })
+    }
+    impl Read for Stream {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            let mut n = 0;
+            check((self.read)(
+                self.ctx,
+                dst.as_mut_ptr(),
+                dst.len(),
+                &self.control,
+                &mut n,
+            ))
+            .map_err(io::Error::other)?;
+            if n > dst.len() {
+                return Err(io::Error::other(Error::Invalid));
+            }
+            Ok(n)
+        }
+    }
+    impl RangeSource for Wire {
+        fn open(&self, r: RangeRequest) -> Result<Box<dyn Read + '_>, Error> {
+            r.control.check()?;
+            let mut ctx = ptr::null_mut();
+            let id = Blob {
+                root: Hash { bytes: r.root },
+                size: r.size,
+            };
+            check(self.open.ok_or(Error::Invalid)?(
+                self.ctx,
+                id,
+                r.range.start,
+                r.range.end,
+                &r.control,
+                &mut ctx,
+            ))?;
+            Ok(Box::new(Stream {
+                ctx,
+                read: self.read.ok_or(Error::Invalid)?,
+                close: self.close.ok_or(Error::Invalid)?,
+                control: r.control,
+            }))
+        }
+        fn outboard(&self, dst: &mut [u8], control: &Control) -> Result<(), Error> {
+            control.check()?;
+            let mut n = 0;
+            check(self.outboard.ok_or(Error::Invalid)?(
+                self.ctx,
+                dst.as_mut_ptr(),
+                dst.len(),
+                control,
+                &mut n,
+            ))?;
+            control.check()?;
+            if n != dst.len() {
+                return Err(Error::Integrity);
+            }
+            Ok(())
+        }
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn kn_control_check(c: Option<&Control>) -> Status {
+        run(|| c.ok_or(Error::Invalid)?.check())
+    }
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn kn_session_from_source(
+        blob: Option<&Blob>,
+        source: Option<&Wire>,
+        dir: *const c_char,
+        bytes: u64,
+        out: Out<'_, *mut Session>,
+    ) -> Status {
+        handle(out, || {
+            let b = blob.ok_or(Error::Invalid)?;
+            let s = *source.ok_or(Error::Invalid)?;
+            if s.open.is_none() || s.read.is_none() || s.close.is_none() {
+                return Err(Error::Invalid);
+            }
+            Session::from_source(
+                b.root.bytes,
+                b.size,
+                Arc::new(s),
+                cache(unsafe { session::token(dir)? }, bytes)?,
+            )
+        })
+    }
+}

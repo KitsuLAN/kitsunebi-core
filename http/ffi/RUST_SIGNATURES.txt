@@ -1,0 +1,364 @@
+BatchItem::ok	pub fn ok(&self) -> bool
+Blob::download	pub fn download( &self, destination: &Path, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Blob::download_streaming	pub fn download_streaming( &self, destination: &Path, block: DownloadBlock, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Blob::download_update	pub fn download_update( &self, previous: [u8; 32], kind: Artifact, artifact: Object, destination: &Path, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Blob::read	pub fn read(&self, range: Range<u64>) -> Result<Vec<u8>>
+Blob::session	pub fn session(&self, disk_bytes: u64) -> Result<Session>
+Blob::session_from	pub fn session_from( &self, disk_bytes: u64, local: LocalSource, ) -> Result<Session>
+Blob::session_from_directory	pub fn session_from_directory( &self, disk_bytes: u64, tree_bytes: u64, root: &Path, max_files: usize, read_bytes: u64, ) -> Result<Session>
+Blob::session_from_index	pub fn session_from_index( &self, index: &LocalIndex, disk_bytes: u64, tree_bytes: u64, index_bytes: u64, read_bytes: u64, ) -> Result<(Session, ShiftReport)>
+Blob::session_from_many	pub fn session_from_many( &self, disk_bytes: u64, tree_bytes: u64, seeds: &[Seed<'_>], ) -> Result<Session>
+Blob::session_from_shifted	pub fn session_from_shifted( &self, path: &Path, opts: ShiftOptions, progress: impl FnMut(u64, u64) -> bool, ) -> Result<(Session, ShiftReport)>
+Blob::stage_variant	pub fn stage_variant( &self, previous: Option<Object>, range: Range<u64>, destination: Option<(&Path, u64)>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<Option<Object>>
+Blob::updates	pub fn updates(&self, previous: Object) -> Result<Catalog>
+Client::blob	pub fn blob<'a>( &'a self, root: [u8; 32], size: u64, access: Access<'a>, ) -> Result<Blob<'a>>
+Client::branches	pub fn branches( &self, ns: &str, passport: &str, after: Option<&str>, ) -> Result<Page<Branch, String>>
+Client::discovered_session	pub fn discovered_session( &self, manager: &Discovery, root: [u8; 32], size: u64, disk_bytes: u64, ) -> Result<Session>
+Client::download_batch	pub fn download_batch( &self, ns: &str, passport: &str, hashes: &[[u8; 32]], ) -> BatchResult
+Client::download_parallel	pub fn download_parallel( &self, mirrors: &[Client], root: [u8; 32], size: u64, destination: &Path, progress: impl FnMut(u64, u64) -> bool, ) -> Result<ParallelReport>
+Client::file	pub fn file(&self, file: &File) -> Result<Blob<'_>>
+Client::history	pub fn history( &self, ns: &str, passport: &str, branch: &str, before: Option<u64>, ) -> Result<Page<Snapshot, u64>>
+Client::local_index	pub fn local_index( &self, paths: &[&Path], opts: IndexOptions, access: Access<'_>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<(LocalIndex, IndexReport)>
+Client::manifest	pub fn manifest(&self, root: [u8; 32]) -> Result<Manifest>
+Client::new	pub fn new(base: &str) -> Result<Self>
+Client::plan_set	pub fn plan_set( &self, snapshot: [u8; 32], build: &str, selected: &[Component], have: &[[u8; 32]], ) -> Result<SetPlan>
+Client::private_manifest	pub fn private_manifest( &self, ns: &str, passport: &str, root: [u8; 32], ) -> Result<Manifest>
+Client::protocol_counts	pub fn protocol_counts(&self) -> [u64; 2]
+Client::publish	pub fn publish( &self, ns: &str, passport: &str, branch: &str, expected: u64, operation: &str, target: Target, ) -> Result<Publication>
+Client::release	pub fn release( &self, issuer: &str, namespace: &str, name: &str, minimum: u64, ) -> Result<(Pointer, Manifest)>
+Client::resolve_set	pub fn resolve_set( &self, snapshot: [u8; 32], build: &str, selected: &[Component], ) -> Result<ResolvedSet>
+Client::snapshot	pub fn snapshot( &self, ns: &str, passport: &str, branch: &str, revision: Option<u64>, ) -> Result<Snapshot>
+Client::source_stats	pub fn source_stats(&self) -> Vec<MirrorStats>
+Client::source_stats_for	pub fn source_stats_for(&self, class: MirrorClass) -> Vec<MirrorStats>
+Client::subscribe	pub fn subscribe( &self, ns: &str, passport: &str, branch: &str, after: Option<u64>, ) -> Result<Subscription>
+Client::upload	pub fn upload(&self, ns: &str, passport: &str, data: &[u8]) -> Result<[u8; 32]>
+Client::upload_batch	pub fn upload_batch( &self, ns: &str, passport: &str, items: &[&[u8]], max_bytes: usize, ) -> BatchResult
+Client::with_cache	pub fn with_cache(self, directory: impl Into<PathBuf>) -> Self
+Client::with_discovery	pub fn with_discovery(&self, manager: &Discovery) -> Result<Self>
+Client::with_get_window	pub fn with_get_window(self, window: GetWindow) -> Result<Self>
+Client::with_http2	pub fn with_http2(&self, pem: Option<&[u8]>) -> Result<Self>
+Client::with_mirrors	pub fn with_mirrors(&self, mirrors: &[&str]) -> Result<Self>
+Client::with_proxy	pub fn with_proxy( &self, endpoint: &str, credentials: Option<(&str, &str)>, ) -> Result<Client>
+Client::with_recovery	pub fn with_recovery(&self, attempts: u32, budget_ms: u32) -> Result<Self>
+Client::wss	pub fn wss(&self, pem: Option<&[u8]>) -> Result<Arc<Wss>>
+GetWindow::acquire	pub fn acquire(&self, budget: Duration) -> Result<(GetPermit, Duration)>
+GetWindow::new	pub fn new(limit: usize) -> Result<Self>
+InstallPlan::chain_steps	pub fn chain_steps(&self) -> Vec<(Object, Object, Object)>
+InstallPlan::coverage	pub fn coverage(&self) -> InstallCoverage
+InstallPlan::estimate	pub fn estimate(&self) -> InstallEstimate
+InstallPlan::execute	pub fn execute( &self, s: &Session, destination: Option<&Path>, token: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+PeerRoute::report	pub fn report(&self) -> PeerReport
+Session::adaptive_stats	pub fn adaptive_stats(&self) -> AdaptiveStats
+Session::announce_udp	pub fn announce_udp( &self, tracker: SocketAddr, o: PeerOptions, a: UdpAnnounce, ) -> Result<UdpReply>
+Session::apply_bootstrap	pub fn apply_bootstrap( &self, patch: Object, path: &Path, dest: &Path, passport: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Session::apply_delta	pub fn apply_delta( &self, previous: Object, patch: Object, paths: Paths<'_>, passport: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Session::apply_range_patch	pub fn apply_range_patch( &self, at: u64, source: &[u8], patch: Object, path: &Path, budget: u64, passport: Option<&str>, ) -> Result<ImportReport>
+Session::cancel_source	pub fn cancel_source(&self) -> Result<()>
+Session::decode_update	pub fn decode_update(&self, bytes: &[u8], previous: Object) -> Result<Update>
+Session::download	pub fn download( &self, destination: &Path, passport: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Session::execute_plan	pub fn execute_plan( &self, ranges: &[Extent], opts: ScanOptions, passport: Option<&str>, reader: &mut impl ScanReader, approved: &ScanReport, dest: &Path, ) -> Result<ScanReport>
+Session::from_files	pub fn from_files( root: [u8; 32], size: u64, data: &Path, outboard: Option<&Path>, cache: Option<(&Path, u64)>, ) -> Result<Self>
+Session::from_source	pub fn from_source( root: [u8; 32], size: u64, source: Arc<dyn RangeSource>, cache: Option<(&Path, u64)>, ) -> Result<Self>
+Session::import_range	pub fn import_range( &self, at: u64, data: &[u8], budget: u64, passport: Option<&str>, ) -> Result<ImportReport>
+Session::outboard_len	pub fn outboard_len(&self) -> u64
+Session::pause	pub fn pause(&self, paused: bool)
+Session::plan_chain	pub fn plan_chain( &self, options: InstallOptions, previous: Object, source: &Path, intermediates: &[Object], token: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<InstallPlan>
+Session::plan_chain_resumable	pub fn plan_chain_resumable( &self, journal: &Journal, target: Target, options: InstallOptions, previous: Object, source: &Path, intermediates: &[Object], progress: impl FnMut(u64, u64) -> bool, ) -> Result<InstallPlan>
+Session::plan_install	pub fn plan_install( &self, options: InstallOptions, profile: Option<(&StartupProfile, u64)>, previous: Option<(Object, &Path)>, token: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<InstallPlan>
+Session::prefetch_adaptive	pub fn prefetch_adaptive( &self, sources: AdaptiveSources<'_>, ranges: &[Extent], r: &mut AdaptiveReport, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Session::prefetch_adaptive_parallel	pub fn prefetch_adaptive_parallel( &self, sources: AdaptiveSources<'_>, ranges: &[Extent], parallelism: usize, r: &mut AdaptiveReport, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Session::prefetch_bootstrap	pub fn prefetch_bootstrap( &self, range: Range<u64>, budget: u64, token: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<BootstrapReport>
+Session::prefetch_peers	pub fn prefetch_peers( &self, o: PeerOptions, src: Peers<'_>, ranges: &[Extent], report: &mut PeerReport, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Session::prefetch_peers_parallel	pub fn prefetch_peers_parallel( &self, o: PeerOptions, src: Peers<'_>, ranges: &[Extent], parallelism: usize, report: &mut PeerReport, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Session::prefetch_profile	pub fn prefetch_profile( &self, profile: &StartupProfile, budget: u64, token: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<u64>
+Session::prefetch_ranges	pub fn prefetch_ranges( &self, ranges: &[Extent], token: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<()>
+Session::prepare_import	pub fn prepare_import( &self, budget: u64, passport: Option<&str>, ) -> Result<ImportReport>
+Session::prepare_peer_route	pub fn prepare_peer_route( &self, target: Target, options: PeerOptions, addr: SocketAddr, ranges: &[Extent], bps: u64, latency_us: u64, cost: &mut MetadataCost, ) -> Result<PeerRoute>
+Session::range_stats	pub fn range_stats(&self) -> RangeStats
+Session::read	pub fn read(&self, range: Range<u64>, passport: Option<&str>) -> Result<Vec<u8>>
+Session::read_item	pub fn read_item( &self, offset: u64, len: u64, expected: [u8; 32], passport: Option<&str>, ) -> Result<Vec<u8>>
+Session::readahead	pub fn readahead(&self, wait_ms: u32, token: Option<&str>) -> Result<u64>
+Session::readahead_stats	pub fn readahead_stats(&self) -> ReadaheadStats
+Session::repair	pub fn repair( &self, source: &Path, destination: &Path, budget: u64, passport: Option<&str>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<ImportReport>
+Session::restore_tuning	pub fn restore_tuning( &self, queue: &InstallQueue, dir: &Path, ttl_seconds: u32, ) -> Result<u32>
+Session::reuse_stats	pub fn reuse_stats(&self) -> ReuseReport
+Session::save_tuning	pub fn save_tuning(&self, queue: &InstallQueue, dir: &Path) -> Result<u32>
+Session::scan_update	pub fn scan_update( &self, map: &Update, opts: ScanOptions, passport: Option<&str>, reader: &mut impl ScanReader, execution: Option<(&ScanReport, &Path)>, ) -> Result<ScanReport>
+Session::set_adaptive_ranges	pub fn set_adaptive_ranges(&self, maximum: u64, target_ms: u32) -> Result<()>
+Session::set_readahead	pub fn set_readahead(&self, max_window: u64, budget: u64) -> Result<()>
+Session::set_source_timeout	pub fn set_source_timeout(&self, ms: u32) -> Result<()>
+Session::stats	pub fn stats(&self) -> SessionStats
+Session::track	pub fn track(&self, profile: Option<&StartupProfile>)
+Session::verify_local	pub fn verify_local( &self, ranges: &[Extent], opts: ScanOptions, passport: Option<&str>, reader: &mut impl ScanReader, cost: &mut MetadataCost, ) -> Result<ScanReport>
+Session::verify_ranges	pub fn verify_ranges( &self, ranges: &[Extent], opts: ScanOptions, passport: Option<&str>, reader: &mut impl ScanReader, ) -> Result<ScanReport>
+SnapshotEvent::revision	pub fn revision(&self) -> u64
+StartupProfile::begin_run	pub fn begin_run(&self) -> Result<()>
+StartupProfile::dropped	pub fn dropped(&self) -> u64
+StartupProfile::end_run	pub fn end_run(&self) -> u64
+StartupProfile::load	pub fn load(path: &Path, limit: usize) -> Result<Self>
+StartupProfile::new	pub fn new(limit: usize) -> Result<Self>
+StartupProfile::plan	pub fn plan(&self, budget: u64) -> Vec<StartupRange>
+StartupProfile::save	pub fn save(&self, path: &Path) -> Result<()>
+Subscription::ack	pub fn ack(&mut self, revision: u64) -> Result<()>
+Subscription::cursor	pub fn cursor(&self) -> Option<u64>
+Subscription::poll	pub fn poll(&mut self, timeout: Duration) -> Result<Option<SnapshotEvent>>
+Subscription::renew	pub fn renew(&mut self, passport: &str) -> Result<()>
+catalog::Catalog::export	pub fn export(&self) -> Result<Vec<u8>>
+catalog::Catalog::import	pub fn import(&self, raw: &[u8]) -> Result<()>
+catalog::Catalog::inspect	pub fn inspect(&self, policy: &Policy<'_>) -> Result<(Pointer, Sources)>
+catalog::Catalog::new	pub fn new( dir: impl AsRef<Path>, issuer: &str, namespace: &str, name: &str, ) -> Result<Self>
+catalog::Catalog::refresh	pub fn refresh(&self, client: &Client) -> Result<()>
+catalog::Catalog::refresh_sources	pub fn refresh_sources(&self, client: &Client) -> Result<()>
+catalog::Catalog::resolve	pub fn resolve( &self, template: &Client, policy: &Policy<'_>, ) -> Result<Resolved>
+confidential::Attachment::backup	pub fn backup( &self, store: &impl Backup, method: Method, id: &Context, ) -> Result<VerifiedBackup>
+confidential::Attachment::ciphertext_size	pub fn ciphertext_size(&self) -> u64
+confidential::Attachment::recover	pub fn recover( provider: &dyn Provider, method: Method, id: &Context, envelope: &[u8], ) -> Result<Self>
+confidential::Attachment::restore	pub fn restore( store: &impl Backup, method: Method, id: &Context, ) -> Result<Self>
+confidential::Attachment::root	pub fn root(&self) -> [u8; 32]
+confidential::Attachment::seal	pub fn seal(input: impl Read, size: u64, output: impl Write) -> Result<Self>
+confidential::Attachment::session	pub fn session<'a>( &'a self, client: &Client, access: Access<'_>, disk_bytes: u64, ) -> Result<Reader<'a>>
+confidential::Attachment::size	pub fn size(&self) -> u64
+confidential::Attachment::wrap	pub fn wrap( &self, provider: &dyn Provider, method: Method, id: &Context, ) -> Result<Vec<u8>>
+confidential::Backup::load	fn load(&self, method: Method, id: &Context) -> Result<Vec<u8>>
+confidential::Backup::save_new	fn save_new(&self, method: Method, id: &Context, envelope: &[u8]) -> Result<()>
+confidential::Method::code	pub fn code(self) -> u8
+confidential::Provider::unlock	fn unlock(&self, method: Method) -> Result<VaultKey>
+confidential::Reader::read	pub fn read( &self, range: Range<u64>, passport: &str, ) -> Result<Zeroizing<Vec<u8>>>
+confidential::VaultKey::for_storage	pub fn for_storage(&self) -> &[u8; 32]
+confidential::VaultKey::from_secret	pub fn from_secret(secret: [u8; 32]) -> Self
+confidential::VaultKey::generate	pub fn generate() -> Result<Self>
+confidential::VerifiedBackup::root	pub fn root(&self) -> [u8; 32]
+confidential::VerifiedBackup::upload	pub fn upload( &self, client: &Client, namespace: &str, passport: &str, ciphertext: &[u8], ) -> Result<[u8; 32]>
+confidential::stored_size	pub fn stored_size(size: u64) -> Result<u64>
+confidential::vault::Vault::confirm	pub fn confirm(&self, id: &Context, root: [u8; 32]) -> Result<VerifiedBackup>
+confidential::vault::Vault::connect	pub fn connect( base: &Path, account: Context, method: Method, provider: &dyn Provider, ) -> Result<Self>
+confidential::vault::Vault::export	pub fn export(&self, password: &[u8]) -> Result<[u8; 84]>
+confidential::vault::Vault::import	pub fn import( base: &Path, account: Context, password: &[u8], package: &[u8], ) -> Result<Self>
+confidential::vault::Vault::keychain	pub fn keychain(base: &Path, account: Context, create: bool) -> Result<Self>
+confidential::vault::Vault::open	pub fn open( base: &Path, account: Context, method: Method, key: VaultKey, ) -> Result<Self>
+confidential::vault::Vault::restore	pub fn restore(&self, id: &Context, expected: [u8; 32]) -> Result<Attachment>
+confidential::vault::Vault::seal	pub fn seal( &self, id: &Context, source: impl Read, size: u64, sink: impl Write, ) -> Result<VerifiedBackup>
+confidential::vault::Vault::transfer	pub fn transfer( &self, id: &Context, root: [u8; 32], target: &Vault, ) -> Result<()>
+confidential::vault::Vault::verify	pub fn verify(&self, manifest: &[(Context, [u8; 32])]) -> Result<()>
+delta::Offer::new	pub fn new(cost: &Cost, temp_bytes: u64) -> Offer
+delta::Offer::score	pub fn score(&self, p: Policy) -> u128
+delta::Patch::cost	pub fn cost(&self, previous_size: u64) -> Cost
+delta::bootstrap_index	pub fn bootstrap_index( target: ([u8; 32], u64), patch: ([u8; 32], u64), input: impl Read + Seek, out: impl Write, ) -> Result<(), Error>
+delta::bootstrap_record	pub fn bootstrap_record( record: &[u8], expected: usize, ) -> Result<Vec<u8>, Error>
+delta::build	pub fn build( map: &Update, old: impl Read + Seek, new: impl Read, output: impl Write, ) -> Result<Patch, Error>
+delta::build_with_spans	pub fn build_with_spans( previous: ([u8; 32], u64), target: ([u8; 32], u64), spans: impl IntoIterator<Item = Span>, old: impl Read + Seek, new: impl Read, output: impl Write, ) -> Result<Patch, Error>
+delta::choose	pub fn choose(offers: &[Offer], policy: Policy) -> Result<usize, Error>
+delta::compare	pub fn compare( analysis: &Analysis, delta: &Cost, policy: Policy, ) -> Result<(&'static str, Offer), Error>
+delta::replay	pub fn replay( previous: ([u8; 32], u64), target: ([u8; 32], u64), patch: ([u8; 32], u64), old: impl Read + Seek, delta: impl Read + Seek, output: impl Write, progress: impl FnMut(u64, u64) -> bool, ) -> Result<(), Error>
+discovery::Discovery::cancel	pub fn cancel(&self)
+discovery::Discovery::from_catalog	pub fn from_catalog( catalog: &Catalog, policy: &Policy<'_>, budget: Duration, ) -> Result<Self>
+discovery::Discovery::new	pub fn new(allowed: &[&str], budget: Duration) -> Result<Self>
+discovery::Discovery::offer	pub fn offer(&self, provider: Provider, url: &str, ttl: Duration) -> Result<()>
+discovery::Discovery::snapshot	pub fn snapshot(&self) -> Result<Vec<String>>
+discovery::Discovery::wait_first	pub fn wait_first(&self) -> Result<String>
+lan::Advertisement::bound	pub fn bound(names: &[&str], host: &str, port: u16, ip: IpAddr) -> Result<Self>
+lan::Advertisement::start	pub fn start(names: &[&str], host: &str, port: u16) -> Result<Self>
+lan::Browser::attach	pub fn attach(&mut self, manager: &Discovery) -> Result<()>
+lan::Browser::candidates	pub fn candidates(&self) -> impl Iterator<Item = &Candidate>
+lan::Browser::detach	pub fn detach(&mut self)
+lan::Browser::download_nearby	pub fn download_nearby( &mut self, peers: &[(PairedNode, SocketAddr)], root: [u8; 32], size: u64, destination: &Path, progress: impl FnMut(u64, u64) -> bool, ) -> Result<usize>
+lan::Browser::poll	pub fn poll(&mut self, wait: Duration) -> Result<bool>
+lan::Browser::start	pub fn start(names: &[&str]) -> Result<Self>
+lan::PairedNode::direct_session	pub fn direct_session( &self, address: SocketAddr, root: [u8; 32], size: u64, ) -> Result<Session>
+lan::PairedNode::load	pub fn load(dir: &Path, host: &str, port: u16) -> Result<Self>
+lan::PairedNode::pair	pub fn pair( dir: &Path, host: &str, port: u16, card: &Path, expected: &str, ) -> Result<Self>
+lan::PairedNode::session	pub fn session( &self, candidate: &Candidate, address: SocketAddr, root: [u8; 32], size: u64, ) -> Result<Session>
+lan::PairedNode::url	pub fn url(&self) -> String
+lan::ScopedIp::is_ipv4	pub const fn is_ipv4(&self) -> bool
+lan::ScopedIp::is_ipv6	pub const fn is_ipv6(&self) -> bool
+lan::ScopedIp::is_loopback	pub const fn is_loopback(&self) -> bool
+lan::ScopedIp::to_ip_addr	pub const fn to_ip_addr(&self) -> IpAddr
+portable::Assembly::checkpoint	pub fn checkpoint(&self) -> Result<()>
+portable::Assembly::deliver	pub fn deliver( &mut self, plan: Plan<'_>, progress: impl FnMut(Report) -> bool, ) -> Result<Outcome>
+portable::Assembly::fill	pub fn fill( &mut self, session: &Session, progress: impl FnMut(Report) -> bool, ) -> Result<Report>
+portable::Assembly::new	pub fn new(target: &Path, root: [u8; 32], size: u64) -> Result<Self>
+portable::Assembly::publish	pub fn publish(self, progress: impl FnMut(u64, u64) -> bool) -> Result<Report>
+portable::Assembly::recover	pub fn recover( &mut self, sources: &[Source<'_>], progress: impl FnMut(Report) -> bool, ) -> Result<Recovery>
+portable::Assembly::recovery_needs	pub fn recovery_needs(&self) -> impl Iterator<Item = Need> + '_
+portable::Assembly::report	pub fn report(&self) -> Report
+portable::Assembly::restore_proofs	pub fn restore_proofs( &mut self, session: &Session, metadata_budget: u64, progress: impl FnMut(u64, u64) -> bool, ) -> Result<ImportReport>
+portable::Assembly::resume	pub fn resume( dest: &Path, t: Target, journal: Journal, progress: impl FnMut(u64, u64) -> bool, ) -> Result<Self>
+portable::Assembly::retain_proofs	pub fn retain_proofs(&mut self, budget: u64) -> Result<()>
+portable::Assembly::scan	pub fn scan( &mut self, dir: &Path, progress: impl FnMut(Report) -> bool, ) -> Result<Report>
+portable::Exporter::identity	pub fn identity(&self) -> ([u8; 32], u64)
+portable::Exporter::open	pub fn open( path: &Path, metadata_budget: u64, progress: impl FnMut(u64, u64) -> bool, ) -> Result<Self>
+portable::Exporter::write	pub fn write( &mut self, path: &Path, range: Range<u64>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<u64>
+portable::Exporter::write_recovery	pub fn write_recovery( &mut self, dir: &Path, budget: u64, progress: impl FnMut(u64, u64) -> bool, ) -> Result<Vec<Lane>>
+portable::exchange::Exchange::sync	pub fn sync( &self, carrier: &Path, cancel: impl FnMut() -> bool, ) -> Result<Stats>
+portable::exchange::relay::Relay::heal_groups	pub fn heal_groups( &self, dir: &Path, assembly: &mut Assembly, sources: &[Source<'_>], cancel: impl FnMut() -> bool, ) -> Result<Meeting>
+portable::exchange::relay::Relay::meet	pub fn meet(&self, dir: &Path, cancel: impl FnMut() -> bool) -> Result<Meeting>
+portable::exchange::relay::Relay::meet_groups	pub fn meet_groups( &self, dir: &Path, assembly: &mut Assembly, cancel: impl FnMut() -> bool, ) -> Result<Meeting>
+portable::exchange::relay::Relay::place_groups	pub fn place_groups( &self, dir: &Path, assembly: &mut Assembly, assignment: &Assignment, policy: Preservation, cancel: impl FnMut() -> bool, ) -> Result<Meeting>
+portable::exchange::relay::Relay::preserve_groups	pub fn preserve_groups( &self, dir: &Path, assembly: &mut Assembly, policy: Preservation, cancel: impl FnMut() -> bool, ) -> Result<Meeting>
+portable::exchange::relay::Relay::receive	pub fn receive( &self, peer: &str, file: &Path, cancel: impl FnMut() -> bool, ) -> Result<Report>
+portable::exchange::relay::Relay::request	pub fn request(&self, h: [u8; 32], n: u64, urgent: Option<bool>) -> Result<()>
+portable::exchange::relay::Relay::send	pub fn send( &self, peer: &str, dest: &Path, cancel: impl FnMut() -> bool, ) -> Result<Report>
+portable::exchange::relay::Relay::share_groups	pub fn share_groups( &self, dir: &Path, assembly: &Assembly, cancel: impl FnMut() -> bool, ) -> Result<Meeting>
+portable::exchange::relay::Relay::swarm_groups	pub fn swarm_groups( &self, dir: &Path, assembly: &mut Assembly, cancel: impl FnMut() -> bool, ) -> Result<Meeting>
+portable::recovery::encoded_bytes	pub fn encoded_bytes(size: u64) -> Result<u64>
+portable::recovery::placement::Archive::new	pub fn new(root: [u8; 32], size: u64, lanes: &[Lane]) -> Result<Self>
+portable::recovery::placement::Archive::objects	pub fn objects(&self) -> &[([u8; 32], u64); 5]
+portable::recovery::placement::Archive::volunteer	pub fn volunteer( &self, id: &str, domain: &str, storage_bytes: u64, ) -> Result<Volunteer>
+portable::recovery::placement::Assignment::archive	pub fn archive(&self) -> &Archive
+portable::recovery::placement::Assignment::groups	pub fn groups(&self, k: usize) -> impl Iterator<Item = u64> + '_
+portable::recovery::placement::Assignment::object_bytes	pub fn object_bytes(&self, k: usize) -> Option<u64>
+portable::recovery::placement::Assignment::participant	pub fn participant(&self) -> &str
+portable::recovery::placement::Assignment::storage_bytes	pub fn storage_bytes(&self) -> u64
+portable::recovery::placement::Risk::meets	pub fn meets(&self, goal: Goal) -> bool
+portable::recovery::placement::Volunteer::import_snapshot	pub fn import_snapshot(&mut self, round: u64, bytes: &[u8]) -> Result<()>
+portable::recovery::placement::Volunteer::observe	pub fn observe( &mut self, a: &Assembly, cancel: impl FnMut() -> bool, ) -> Result<()>
+portable::recovery::placement::Volunteer::snapshot	pub fn snapshot(&self, round: u64) -> Result<Vec<u8>>
+portable::recovery::placement::distributed::Campaign::announce	pub fn announce( &self, relay: &Relay<'_>, dir: &Path, site: &Keeper, cancel: impl FnMut() -> bool, ) -> Result<()>
+portable::recovery::placement::distributed::Campaign::seal	pub fn seal( &self, relay: &Relay<'_>, dir: &Path, cancel: impl FnMut() -> bool, ) -> Result<Work>
+portable::recovery::placement::distributed::Work::absent	pub fn absent(&self) -> &[String]
+portable::recovery::placement::distributed::Work::assignment	pub fn assignment(&self, id: &str) -> Option<&Assignment>
+portable::recovery::placement::distributed::Work::copies_only	pub fn copies_only(&self) -> bool
+portable::recovery::placement::distributed::Work::expires	pub fn expires(&self) -> i64
+portable::recovery::placement::distributed::Work::fingerprint	pub fn fingerprint(&self) -> [u8; 32]
+portable::recovery::placement::distributed::Work::helper	pub fn helper(&self) -> Option<&Assignment>
+portable::recovery::placement::distributed::Work::meet	pub fn meet( &self, relay: &Relay<'_>, dir: &Path, a: &mut Assembly, policy: Preservation, cancel: impl FnMut() -> bool, ) -> Result<Meeting>
+portable::recovery::placement::distributed::Work::placement	pub fn placement(&self) -> &Placement
+portable::recovery::placement::distributed::Work::rebuild	pub fn rebuild( &self, relay: &Relay<'_>, dir: &Path, site: &mut Keeper, budget: Budget, open: impl FnMut(&str, usize) -> Result<Assembly>, cancel: impl FnMut() -> bool, ) -> Result<Progress>
+portable::recovery::placement::distributed::gossip::Gossip::allow_balance	pub fn allow_balance(&self, head: [u8; 32]) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::allow_handoff	pub fn allow_handoff(&self, head: [u8; 32]) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::allow_handoff_to	pub fn allow_handoff_to(&self, head: [u8; 32], retain: u64) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::announce	pub fn announce( &self, relay: &Relay<'_>, site: &Keeper, key: &SigningKey, cancel: impl FnMut() -> bool, ) -> Result<u64>
+portable::recovery::placement::distributed::gossip::Gossip::apply_update	pub fn apply_update(&mut self, relay: &Relay<'_>, bytes: &[u8]) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::authorize	pub fn authorize( &self, relay: &Relay<'_>, actor: &SigningKey, right: Right, ) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::balancing	pub fn balancing(&self) -> Result<bool>
+portable::recovery::placement::distributed::gossip::Gossip::can_leave	pub fn can_leave(&self, relay: &Relay<'_>, site: &Keeper) -> Result<bool>
+portable::recovery::placement::distributed::gossip::Gossip::cancel_handoff	pub fn cancel_handoff(&self) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::exchange	pub fn exchange( &self, relay: &Relay<'_>, medium: &Path, cancel: impl FnMut() -> bool, ) -> Result<Exchange>
+portable::recovery::placement::distributed::gossip::Gossip::grant_read	pub fn grant_read( &self, relay: &Relay<'_>, manager: &SigningKey, recipient: &VerifyingKey, source: &Vault, target: &Vault, id: &Context, ) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::handoff	pub fn handoff(&self) -> Option<&Handoff>
+portable::recovery::placement::distributed::gossip::Gossip::handoff_allowed	pub fn handoff_allowed(&self) -> Result<bool>
+portable::recovery::placement::distributed::gossip::Gossip::handoff_target	pub fn handoff_target(&self) -> Result<Option<u64>>
+portable::recovery::placement::distributed::gossip::Gossip::lease	pub fn lease( &self, relay: &Relay<'_>, cancel: impl FnMut() -> bool, ) -> Result<Work>
+portable::recovery::placement::distributed::gossip::Gossip::member	pub fn member(&self, id: &str) -> Option<Enrollment>
+portable::recovery::placement::distributed::gossip::Gossip::members	pub fn members(&self) -> impl Iterator<Item = &str>
+portable::recovery::placement::distributed::gossip::Gossip::open	pub fn open( campaign: &'a Campaign, relay: &Relay<'_>, state: &Path, keys: &BTreeMap<String, [u8; 32]>, ttl: u32, ) -> Result<Self>
+portable::recovery::placement::distributed::gossip::Gossip::open_restricted	pub fn open_restricted( campaign: &'a Campaign, relay: &Relay<'_>, state: &Path, keys: &BTreeMap<String, [u8; 32]>, ttl: u32, permissions: Permissions, ) -> Result<Self>
+portable::recovery::placement::distributed::gossip::Gossip::permissions	pub fn permissions(&self) -> Option<&Permissions>
+portable::recovery::placement::distributed::gossip::Gossip::policy_head	pub fn policy_head(&self) -> [u8; 32]
+portable::recovery::placement::distributed::gossip::Gossip::quorum_status	pub fn quorum_status(&self, now: i64) -> Result<Option<QuorumStatus>>
+portable::recovery::placement::distributed::gossip::Gossip::refresh_permissions	pub fn refresh_permissions(&mut self) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::require_checkpoint	pub fn require_checkpoint(&self, revision: u32, head: [u8; 32]) -> Result<()>
+portable::recovery::placement::distributed::gossip::Gossip::revision	pub fn revision(&self) -> u32
+portable::recovery::placement::distributed::gossip::Gossip::seal_for_readers	pub fn seal_for_readers( &self, relay: &Relay<'_>, manager: &SigningKey, source: &Vault, id: &Context, input: impl Read, size: u64, output: impl Write, readers: &[(VerifyingKey, &Vault)], ) -> Result<VerifiedBackup>
+portable::recovery::placement::distributed::gossip::Handoff::quorum	pub fn quorum(&self) -> bool
+portable::recovery::placement::distributed::gossip::Permissions::allows	pub fn allows(&self, key: &[u8; 32], right: Right) -> bool
+portable::recovery::placement::distributed::gossip::Permissions::check_manager	pub fn check_manager(&self, key: &VerifyingKey) -> Result<()>
+portable::recovery::placement::distributed::gossip::Permissions::sign_change	pub fn sign_change( self, parent: [u8; 32], manager: &SigningKey, membership: Option<Membership>, ) -> Result<Vec<u8>>
+portable::recovery::placement::distributed::gossip::Permissions::sign_update	pub fn sign_update( self, parent: [u8; 32], manager: &SigningKey, ) -> Result<Vec<u8>>
+portable::recovery::placement::distributed::gossip::Permissions::validate	pub fn validate(&self) -> Result<()>
+portable::recovery::placement::distributed::gossip::SigningKey::as_bytes	pub fn as_bytes(&self) -> &[u8; 32]
+portable::recovery::placement::distributed::gossip::SigningKey::from_bytes	pub fn from_bytes(secret_key: &[u8; 32]) -> SigningKey
+portable::recovery::placement::distributed::gossip::SigningKey::from_keypair_bytes	pub fn from_keypair_bytes(bytes: &[u8; 64]) -> Result<SigningKey, Error>
+portable::recovery::placement::distributed::gossip::SigningKey::to_bytes	pub fn to_bytes(&self) -> [u8; 32]
+portable::recovery::placement::distributed::gossip::SigningKey::to_keypair_bytes	pub fn to_keypair_bytes(&self) -> [u8; 64]
+portable::recovery::placement::distributed::gossip::SigningKey::to_scalar	pub fn to_scalar(&self) -> Scalar
+portable::recovery::placement::distributed::gossip::SigningKey::to_scalar_bytes	pub fn to_scalar_bytes(&self) -> [u8; 32]
+portable::recovery::placement::distributed::gossip::SigningKey::verify	pub fn verify(&self, message: &[u8], signature: &Signature) -> Result<(), Error>
+portable::recovery::placement::distributed::gossip::SigningKey::verify_strict	pub fn verify_strict( &self, message: &[u8], signature: &Signature, ) -> Result<(), Error>
+portable::recovery::placement::distributed::gossip::SigningKey::verifying_key	pub fn verifying_key(&self) -> VerifyingKey
+portable::recovery::placement::distributed::gossip::tcp::Node::advance	pub fn advance( &mut self, site: &mut Keeper, open: impl FnMut(&str, usize) -> Result<Assembly>, cancel: impl FnMut() -> bool, ) -> Result<bool>
+portable::recovery::placement::distributed::gossip::tcp::Node::exchange	pub fn exchange( &mut self, stream: TcpStream, expected: Option<&str>, cancel: impl FnMut() -> bool, ) -> Result<String>
+portable::recovery::placement::distributed::gossip::tcp::Node::new	pub fn new( gossip: &'a Gossip<'a>, signing: &'a SigningKey, routes: [Relay<'a>; 5], dir: &Path, limits: Limits, ) -> Result<Self>
+portable::recovery::placement::distributed::gossip::tcp::Node::require_tls	pub fn require_tls(self) -> Result<Self>
+portable::recovery::placement::distributed::gossip::tcp::Node::run	pub fn run( &mut self, listener: &TcpListener, endpoints: &BTreeMap<String, SocketAddr>, site: &mut Keeper, open: impl FnMut(&str, usize) -> Result<Assembly>, clock: impl FnMut() -> i64, stop: impl FnMut() -> bool, ) -> Result<()>
+portable::recovery::placement::distributed::gossip::tcp::Node::run_observed	pub fn run_observed( &mut self, listener: &TcpListener, endpoints: &BTreeMap<String, SocketAddr>, site: &mut Keeper, open: impl FnMut(&str, usize) -> Result<Assembly>, clock: impl FnMut() -> i64, stop: impl FnMut() -> bool, observe: impl FnMut(&Stats, bool) -> Result<()>, ) -> Result<()>
+portable::recovery::placement::distributed::gossip::tcp::Node::set_time	pub fn set_time(&mut self, now: i64)
+portable::recovery::placement::distributed::gossip::tcp::Node::temporary_helper	pub fn temporary_helper(self) -> Result<Self>
+portable::recovery::placement::maintenance::Keeper::assembly	pub fn assembly(&self, slot: usize) -> Option<&Assembly>
+portable::recovery::placement::maintenance::Keeper::assembly_mut	pub fn assembly_mut(&mut self, slot: usize) -> Option<&mut Assembly>
+portable::recovery::placement::maintenance::Keeper::attach	pub fn attach(&mut self, assembly: Assembly) -> Result<()>
+portable::recovery::placement::maintenance::Keeper::attach_from	pub fn attach_from(&mut self, source: &mut Option<Assembly>) -> Result<usize>
+portable::recovery::placement::maintenance::Keeper::detach	pub fn detach(&mut self, slot: usize) -> Option<Assembly>
+portable::recovery::placement::maintenance::Keeper::id	pub fn id(&self) -> &str
+portable::recovery::placement::maintenance::Keeper::into_assemblies	pub fn into_assemblies(self) -> BTreeMap<usize, Assembly>
+portable::recovery::placement::maintenance::Keeper::new	pub fn new(member: Volunteer) -> Self
+portable::recovery::placement::maintenance::Keeper::packed_bytes	pub fn packed_bytes(&self) -> Result<u64>
+portable::recovery::placement::maintenance::Keeper::seed_file	pub fn seed_file( &mut self, slot: usize, path: &Path, cancel: impl FnMut() -> bool, ) -> Result<u64>
+portable::recovery::placement::maintenance::maintain	pub fn maintain( sites: &mut [Keeper], goal: Goal, budget: Budget, open: impl FnMut(&str, usize) -> Result<Assembly>, cancel: impl FnMut() -> bool, ) -> Result<Round>
+portable::recovery::placement::plan	pub fn plan( members: Vec<Volunteer>, goal: Goal, cancel: impl FnMut() -> bool, ) -> Result<Placement>
+queue::InstallQueue::adaptive_stats	pub fn adaptive_stats(&self) -> AdaptiveStats
+queue::InstallQueue::balance_stats	pub fn balance_stats(&self) -> BalanceStats
+queue::InstallQueue::cancel	pub fn cancel(&self)
+queue::InstallQueue::freeze	pub fn freeze(&self) -> u64
+queue::InstallQueue::new	pub fn new(parallel: u64, budget: u64, rate: u64) -> Result<Self>
+queue::InstallQueue::new_adaptive	pub fn new_adaptive( parallel: u64, budget: u64, rate: u64, minimum: u64, ) -> Result<Self>
+queue::InstallQueue::pause	pub fn pause(&self, paused: bool)
+queue::InstallQueue::read	pub fn read( &self, session: &Session, j: Job, token: Option<&str>, ) -> Result<Vec<u8>>
+queue::InstallQueue::readahead	pub fn readahead(&self, session: &Session, token: Option<&str>) -> Result<u64>
+queue::InstallQueue::resume	pub fn resume(&self, generation: u64) -> Result<()>
+queue::InstallQueue::set_balance	pub fn set_balance( &self, interactive_rate: u64, hold_ms: u32, ramp_ms: u32, ) -> Result<()>
+queue::InstallQueue::stage	pub fn stage( &self, session: &Session, j: Job, token: Option<&str>, path: &Path, ) -> Result<()>
+queue::InstallQueue::stats	pub fn stats(&self) -> QueueStats
+scan::ScanReader::progress	fn progress(&mut self, _done: u64, _total: u64) -> Result<(), Error>
+scan::ScanReader::read_at	fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error>
+scan::ScanReader::run	fn run(&mut self, range: Extent, needs_download: bool) -> Result<(), Error>
+selection::ResolvedSet::delivery_requests	pub fn delivery_requests( &self, rev: Revision, scope: [u8; 32], representation: u32, ) -> Result<Vec<Request>>
+selection::ResolvedSet::files	pub fn files(&self) -> &[ResolvedFile]
+selection::ResolvedSet::summary	pub fn summary(&self, have: &[[u8; 32]]) -> Result<SetPlan>
+selection::delivery::Cancellation::cancel	pub fn cancel(&self)
+selection::delivery::Cancellation::cancelled	pub fn cancelled(&self) -> bool
+selection::delivery::Executor::execute	pub fn execute( &self, plan: &Plan, tokens: &BTreeMap<u64, Cancellation>, write: impl FnMut(Target, Slice, &[u8]) -> Result<()>, ) -> Result<Report>
+selection::delivery::Executor::execute_routed	pub fn execute_routed( &self, original: &Plan, route: Routing<'_>, tokens: &BTreeMap<u64, Cancellation>, report: &mut RoutedReport, write: impl FnMut(Target, Slice, &[u8]) -> Result<()>, ) -> Result<()>
+selection::delivery::Executor::execute_set	pub fn execute_set( &self, plan: &Plan, routes: &[Routing<'_>], limits: Limits, tokens: &BTreeMap<u64, Cancellation>, report: &mut SetReport, write: impl FnMut(Target, Slice, &[u8]) -> Result<()>, ) -> Result<()>
+selection::delivery::Executor::execute_set_adaptive	pub fn execute_set_adaptive( &self, plan: &Plan, routes: &[Routing<'_>], options: Adaptive, tokens: &BTreeMap<u64, Cancellation>, report: &mut AdaptiveReport, write: impl FnMut(Target, Slice, &[u8]) -> Result<()> + Send, ) -> Result<()>
+selection::delivery::Executor::execute_set_parallel	pub fn execute_set_parallel( &self, plan: &Plan, routes: &[Routing<'_>], options: Parallel, tokens: &BTreeMap<u64, Cancellation>, report: &mut ParallelReport, write: impl FnMut(Target, Slice, &[u8]) -> Result<()> + Send, ) -> Result<()>
+selection::delivery::Executor::joins	pub fn joins(&self) -> u64
+selection::delivery::Executor::new	pub fn new( queue: &'a InstallQueue, revision: Revision, bindings: impl IntoIterator<Item = (Target, &'a Session)>, ) -> Result<Self>
+selection::delivery::Executor::preview_routed	pub fn preview_routed( &self, original: &Plan, route: &Routing<'_>, ) -> Result<Comparison>
+selection::delivery::Executor::preview_set	pub fn preview_set( &self, plan: &Plan, routes: &[Routing<'_>], limits: Limits, ) -> Result<Preview>
+selection::delivery::Executor::stage_set	pub fn stage_set( &self, journal: &Journal, resumed: &Plan, routes: &[Routing<'_>], options: Adaptive, journal_budget: u64, tokens: &BTreeMap<u64, Cancellation>, report: &mut AdaptiveReport, ) -> Result<()>
+selection::delivery::Executor::with_history	pub fn with_history(self, history: &'a History) -> Self
+selection::delivery::History::open	pub fn open(dir: &Path, ttl_seconds: u32) -> Result<Self>
+selection::delivery::History::save	pub fn save(&self) -> Result<usize>
+selection::delivery::Journal::migrate	pub fn migrate( &self, queue: &InstallQueue, revision: Revision, t: Target, cancel: Option<&Cancellation>, ) -> Result<()>
+selection::delivery::Journal::open	pub fn open(directory: &Path, installation: u64, key: [u8; 32]) -> Result<Self>
+selection::delivery::Journal::open_compact	pub fn open_compact( directory: &Path, installation: u64, key: [u8; 32], ) -> Result<Self>
+selection::delivery::Journal::open_packed	pub fn open_packed( directory: &Path, installation: u64, key: [u8; 32], capacity: u64, ) -> Result<Self>
+selection::delivery::Journal::promote	pub fn promote( &self, packed: &Journal, queue: &InstallQueue, request: &Plan, cancel: Option<&Cancellation>, ) -> Result<Plan>
+selection::delivery::Journal::publish	pub fn publish( &self, queue: &InstallQueue, revision: Revision, t: Target, dest: &Path, cancel: Option<&Cancellation>, ) -> Result<()>
+selection::delivery::Journal::read_group	pub fn read_group(&self, t: Target, at: u64) -> Result<Vec<u8>>
+selection::delivery::Journal::resume	pub fn resume( &self, request: &Plan, cancel: Option<&Cancellation>, ) -> Result<Plan>
+selection::delivery::Plan::compare_routes	pub fn compare_routes( &self, target: Target, p: Policy, offers: &[Offer], ) -> Result<Comparison>
+selection::delivery::Plan::estimate	pub fn estimate(&self) -> Estimate
+selection::delivery::Plan::optimize_set	pub fn optimize_set( &self, comparisons: &[Comparison], limits: Limits, ) -> Result<Preview>
+selection::delivery::Plan::requests	pub fn requests(&self) -> &[Request]
+selection::delivery::Plan::revision	pub fn revision(&self) -> Revision
+selection::delivery::Plan::runs	pub fn runs(&self) -> &[Run]
+selection::delivery::Plan::window	pub fn window( &self, run: usize, first: u64, limit: usize, ) -> Result<impl Iterator<Item = Work<'_>>>
+selection::delivery::Work::slices	pub fn slices(&self) -> impl Iterator<Item = Slice> + '_
+selection::delivery::cost::Comparison::best	pub fn best(&self) -> Option<&Quote>
+selection::delivery::cost::Comparison::reason	pub fn reason(&self) -> Reason
+selection::delivery::cost::Offer::frames	pub fn frames( revision: Revision, target: Target, patch_size: u64, frames: &[Frame], ) -> Result<Self>
+selection::delivery::cost::Offer::installation	pub fn installation( revision: Revision, target: Target, e: InstallEstimate, disk_read: u64, seeks: u64, ) -> Result<Self>
+selection::delivery::cost::Offer::local	pub fn local( revision: Revision, target: Target, source: Source, ranges: Vec<Range<u64>>, ) -> Result<Self>
+selection::delivery::cost::Work::network	pub fn network(self) -> Result<u64>
+selection::delivery::plan	pub fn plan( revision: Revision, requests: &[Request], coverage: Coverage<'_>, ) -> Result<Plan>
+source::Control::check	pub fn check(&self) -> Result<()>
+source::FileSource::new	pub fn new(data: &Path, outboard: Option<&Path>, size: u64) -> Result<Self>
+source::RangeSource::open	fn open(&self, request: RangeRequest) -> Result<Box<dyn Read + '_>>
+source::RangeSource::outboard	fn outboard(&self, _dst: &mut [u8], _control: &Control) -> Result<()>
+source::ReadAt::read_at	fn read_at(&self, part: Part, offset: u64, dst: &mut [u8]) -> Result<usize>
+update::Analysis::choose	pub fn choose( &self, per_request: u64, per_mib_read: u64, ) -> (&'static str, &Cost)
+update::Cost::full	pub fn full(size: u64) -> Cost
+update::Cost::score	pub fn score(&self, per_request: u64, per_mib_read: u64) -> u128
+update::Update::analyze	pub fn analyze( &self, old: impl Read + Seek, new: impl Read, ) -> Result<Analysis, Error>
+update::Update::build	pub fn build(old: impl Read, new: impl Read) -> Result<Update, Error>
+update::Update::decode	pub fn decode( b: &[u8], previous: ([u8; 32], u64), target: ([u8; 32], u64), ) -> Result<Update, Error>
+update::Update::encode	pub fn encode(&self) -> Vec<u8> ⓘ
+update::Update::from_indexes	pub fn from_indexes( previous: ([u8; 32], u64), target: ([u8; 32], u64), old: impl Read, new: impl Read, ) -> Result<Update, Error>
+update::Update::previous	pub fn previous(&self) -> ([u8; 32], u64)
+update::Update::ranges	pub fn ranges(&self) -> Vec<Extent>
+update::Update::reader	pub fn reader<'a, R>(&'a self, reader: &'a mut R) -> impl ScanReader + 'awhere R: ScanReader,
+update::Update::refine	pub fn refine( &mut self, old: impl Read + Seek, new: impl Read + Seek, ) -> Result<(), Error>
+update::Update::run_count	pub fn run_count(&self) -> usize
+update::Update::target	pub fn target(&self) -> ([u8; 32], u64)

@@ -476,3 +476,4 @@ extern "C" fn kn_delivery_set_update_get(
 }
 
 mod journal;
+mod parity;

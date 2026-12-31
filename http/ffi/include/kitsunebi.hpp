@@ -59,6 +59,11 @@ public:
     }
     const kn_profile* get() const { return handle_.get(); }
     void begin_run() { detail::check(kn_profile_begin(get())); }
+    uint64_t dropped() const {
+        uint64_t n = 0;
+        detail::check(kn_profile_dropped(get(), &n));
+        return n;
+    }
     uint64_t end_run() {
         uint64_t dropped = 0;
         detail::check(kn_profile_end(get(), &dropped));
@@ -232,6 +237,7 @@ public:
     }
 };
 
+class ResolvedSet;
 class Client {
     friend class Update;
     friend class Attachment;
@@ -328,9 +334,21 @@ public:
 #endif
         friend class Client;
     public:
+        struct RangeSource {
+            using Pull = std::function<size_t(uint8_t*,size_t,const kn_control*)>;
+            std::function<Pull(kn_blob,uint64_t,uint64_t,const kn_control*)> open;
+            Pull outboard;
+            static void check(const kn_control* c) { detail::check(kn_control_check(c)); }
+        };
         using SourceReader = std::function<int64_t(uint32_t,uint64_t,uint8_t*,size_t)>;
     private:
+        std::unique_ptr<RangeSource> source_;
         std::unique_ptr<SourceReader> reader_;
+        template<class F> static uint32_t wire_call(F f) noexcept {
+            try { f(); return KN_OK; }
+            catch (const Error& e) { return e.result.code ? e.result.code : uint32_t(KN_INVALID); }
+            catch (...) { return KN_IO; }
+        }
         static int64_t invoke_source(void* ctx,uint32_t part,uint64_t offset,
                                      uint8_t* dst,size_t capacity) noexcept {
             try { return (*static_cast<SourceReader*>(ctx))(part,offset,dst,capacity); }
@@ -351,6 +369,33 @@ public:
                 outboard.empty()?nullptr:detail::text(outboard),
                 cache.empty()?nullptr:detail::text(cache),disk_bytes,&raw));
             return Session(raw);
+        }
+        static Session from_source(const kn_blob& blob, RangeSource source,
+                                   const std::string& cache={}, uint64_t disk_bytes=0) {
+            if (!source.open) throw Error({KN_INVALID,0,0});
+            auto owner = std::make_unique<RangeSource>(std::move(source));
+            using Pull = RangeSource::Pull;
+            kn_range_source cb{};
+            cb.ctx = owner.get();
+            cb.open = [](void* ctx,kn_blob b,uint64_t start,uint64_t end,const kn_control* c,void** out) noexcept {
+                return wire_call([&]{
+                    auto stream = static_cast<RangeSource*>(ctx)->open(b,start,end,c);
+                    if (!stream) throw Error({KN_INVALID,0,0});
+                    *out = new Pull(std::move(stream));
+                });
+            };
+            cb.read = [](void* stream,uint8_t* dst,size_t cap,const kn_control* c,size_t* n) noexcept {
+                return wire_call([&]{ *n = (*static_cast<Pull*>(stream))(dst,cap,c); });
+            };
+            cb.close = [](void* stream) noexcept { delete static_cast<Pull*>(stream); };
+            if (owner->outboard) cb.outboard = [](void* ctx,uint8_t* dst,size_t cap,const kn_control* c,size_t* n) noexcept {
+                return wire_call([&]{ *n = static_cast<RangeSource*>(ctx)->outboard(dst,cap,c); });
+            };
+            kn_session* raw = nullptr;
+            detail::check(kn_session_from_source(&blob,&cb,cache.empty()?nullptr:detail::text(cache),disk_bytes,&raw));
+            Session result(raw);
+            result.source_ = std::move(owner);
+            return result;
         }
         static Session from_reader(const kn_blob& blob,SourceReader read,
                                    const std::string& cache={},uint64_t disk_bytes=0) {
@@ -792,6 +837,8 @@ public:
         return Session(raw);
     }
 
+    ResolvedSet resolve_set(kn_hash snapshot, const std::string& build,
+                            const std::vector<kn_component>& selected = {}) const;
     kn_set_plan plan_set(const kn_hash& snapshot,const std::string& build,
                          const std::vector<kn_component>& selected,const std::vector<kn_hash>& have) const {
         kn_set_plan plan{};
@@ -1385,6 +1432,7 @@ public:
 #endif
 };
 class InstallQueue {
+    friend class DeliveryExecutor;
     friend class DeliveryJournal;
     friend class DeliveryPlan;
     std::unique_ptr<kn_queue,decltype(&kn_queue_free)> q_{nullptr,kn_queue_free};
@@ -1463,6 +1511,11 @@ public:
         token_.reset(p);
     }
     void cancel() const { detail::check(kn_delivery_cancel_request(token_.get())); }
+    bool cancelled() const {
+        uint32_t flag = 0;
+        detail::check(kn_delivery_cancelled(token_.get(), &flag));
+        return flag != 0;
+    }
     kn_delivery_token bind(uint64_t consumer) const & { return {consumer, token_.get()}; }
     kn_delivery_token bind(uint64_t) const && = delete;
 };
@@ -1519,6 +1572,16 @@ public:
         detail::check(kn_placement_loss(handle_.get(),projected,domains,&out));
         return out;
     }
+    kn_blob object(size_t index, size_t slot) const {
+        kn_blob out{};
+        detail::check(kn_placement_object(handle_.get(), index, slot, &out));
+        return out;
+    }
+    bool meets(bool projected, uint8_t participants, uint8_t domains) const {
+        uint32_t out = 0;
+        detail::check(kn_placement_meets(handle_.get(), projected, participants, domains, &out));
+        return out != 0;
+    }
     kn_assignment assignment(size_t i) const {
         kn_assignment out{};
         detail::check(kn_placement_assignment(handle_.get(),i,&out));
@@ -1539,6 +1602,7 @@ public:
 #endif
 
 class DeliveryReport {
+    friend class DeliveryExecutor;
     friend class DeliverySetReport;
     friend class DeliveryPlan;
     std::unique_ptr<kn_delivery_report, decltype(&kn_delivery_report_free)>
@@ -1553,6 +1617,16 @@ public:
     kn_delivery_quote quote(size_t i) const {
         kn_delivery_quote out{};
         detail::check(kn_delivery_quote_get(report_.get(), i, &out));
+        return out;
+    }
+    uint64_t joins() const {
+        uint64_t count = 0;
+        detail::check(kn_delivery_report_joins(report_.get(), &count));
+        return count;
+    }
+    kn_quote_detail quote_detail(size_t i) const {
+        kn_quote_detail out{};
+        detail::check(kn_delivery_quote_detail(report_.get(), i, &out));
         return out;
     }
     kn_delivery_consumer consumer(size_t i) const {
@@ -1662,6 +1736,7 @@ public:
 };
 
 class DeliveryPlan {
+    friend class DeliveryExecutor;
     friend class DeliveryJournal;
 public:
     using SetWriter = std::function<uint32_t(kn_delivery_target, kn_delivery_piece,
@@ -1705,6 +1780,47 @@ public:
         detail::check(kn_delivery_plan_new(revision, requests.data(), requests.size(),
                                            coverage, verified.data(), verified.size(), &p));
         plan_.reset(p);
+    }
+    kn_delivery_revision revision() const {
+        kn_delivery_revision v{};
+        detail::check(kn_delivery_revision_get(plan_.get(), &v));
+        return v;
+    }
+    std::vector<kn_delivery_request> requests() const {
+        size_t n = 0;
+        detail::check(kn_delivery_request_count(plan_.get(), &n));
+        std::vector<kn_delivery_request> requests(n);
+        for (size_t i = 0; i < n; ++i)
+            detail::check(kn_delivery_request_get(plan_.get(), i, &requests[i]));
+        return requests;
+    }
+    using Visitor = std::function<bool(kn_delivery_span, kn_delivery_piece, uint64_t)>;
+    void window(size_t run, uint64_t first, size_t limit, const Visitor& visit) const {
+        if (!visit) throw Error({KN_INVALID,0,0});
+        struct State { const Visitor& visit; std::exception_ptr error; } state{visit,{}};
+        auto r = kn_delivery_window(plan_.get(), run, first, limit,
+            [](void* ctx, kn_delivery_span group, kn_delivery_piece piece, uint64_t len) noexcept -> int32_t {
+                auto& s = *static_cast<State*>(ctx);
+                try { return s.visit(group, piece, len); }
+                catch (...) { s.error = std::current_exception(); return 0; }
+            }, &state);
+        if (state.error) std::rethrow_exception(state.error);
+        detail::check(r);
+    }
+    DeliveryReport compare_offline(const kn_delivery_offline& input) const {
+        kn_delivery_report* p = nullptr;
+        detail::check(kn_delivery_compare_offline(plan_.get(), &input, &p));
+        DeliveryReport r;
+        r.report_.reset(p);
+        return r;
+    }
+    DeliverySetReport optimize_set(const std::vector<kn_delivery_offline>& inputs,
+                                   const kn_delivery_set_options& options) const {
+        kn_delivery_set_report* p = nullptr;
+        detail::check(kn_delivery_optimize_set(plan_.get(), inputs.data(), inputs.size(), &options, &p));
+        DeliverySetReport r;
+        r.report_.reset(p);
+        return r;
     }
     kn_delivery_estimate estimate() const {
         kn_delivery_estimate out{};
@@ -2039,6 +2155,7 @@ public:
     }
 };
 
+#include "kitsunebi_selection.hpp"
 #include "kitsunebi_publisher.hpp"
 #ifdef KN_CONFIDENTIAL
 #include "kitsunebi_confidential.hpp"

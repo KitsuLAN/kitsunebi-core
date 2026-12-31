@@ -447,3 +447,8 @@ extern "C" fn kn_install_chain_step(
         })
     })
 }
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_profile_dropped(p: Option<&StartupProfile>, out: Out<'_, u64>) -> Status {
+    output(out, || Ok(p.ok_or(Error::Invalid)?.dropped()))
+}

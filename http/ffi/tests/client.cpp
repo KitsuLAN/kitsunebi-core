@@ -38,6 +38,48 @@ int main(int argc, char **argv) {
         assert(release.sequence == 1 && doc.sequence == 0);
         assert(doc.files.at(0).path == "demo.txt");
         auto blob = doc.files.at(0).blob;
+        auto set = client.resolve_set(release.root, doc.version);
+        assert(set.size() == 1 && set.file(0).file.path == "demo.txt" && set.file(0).required);
+        assert(set.summary().required_delta == 13 && set.summary({blob.root}).complete);
+        auto demands = set.delivery_requests({release.root,2,3}, {}, 7);
+        assert(demands.size()==1 && demands[0].target.representation==7 && demands[0].consumer==0);
+        try { set.delivery_requests({}, {}); assert(false); }
+        catch (const Error& e) { assert(e.result.code==KN_STALE); }
+        StartupProfile profile(8);
+        profile.begin_run();
+        assert(profile.dropped()==0 && profile.end_run()==0);
+        using Source = Client::Session::RangeSource;
+        Source wire;
+        std::weak_ptr<int> active;
+        bool corrupt = false;
+        wire.open = [&](kn_blob id,uint64_t start,uint64_t end,const kn_control* control) {
+            assert(id.size==13 && start==0 && end==13);
+            Source::check(control);
+            auto owned=std::make_shared<int>(0);
+            active=owned;
+            std::string body(8,'\0');
+            body[0]=13;
+            body+="Kitsunebi v1\n";
+            if (corrupt) body.back()^=1;
+            return [body,owned](uint8_t* dst,size_t cap,const kn_control* c) {
+                Source::check(c);
+                const auto n=std::min({size_t(3),cap,body.size()-*owned});
+                std::copy_n(body.data()+*owned,n,dst);
+                *owned+=int(n);
+                return n;
+            };
+        };
+        auto streamed=Client::Session::from_source(blob,wire);
+        auto part=streamed.read(1,4);
+        assert(std::string(part.begin(),part.end())=="itsu" && active.expired());
+        corrupt=true;
+        try { Client::Session::from_source(blob,wire).read(0,13); assert(false); }
+        catch (const Error& e) { assert(e.result.code==KN_INTEGRITY && active.expired()); }
+        wire.open = [](kn_blob,uint64_t,uint64_t,const kn_control*) {
+            return [](uint8_t*,size_t,const kn_control*)->size_t { throw Error({KN_CANCELLED,0,0}); };
+        };
+        try { Client::Session::from_source(blob,wire).read(0,13); assert(false); }
+        catch (const Error& e) { assert(e.result.code==KN_CANCELLED); }
         GetWindow window(1);
         { auto permit=window.acquire(100); assert(permit.remaining_ns>0); }
         auto limited=client.with_get_window(window);

@@ -2,6 +2,10 @@
 #include "kitsunebi.hpp"
 #include <cassert>
 #include <fstream>
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <thread>
 #include <type_traits>
 using namespace kitsunebi;
 
@@ -32,6 +36,41 @@ int main(int argc, char** argv) {
     cfg.input_count = 1;
     DeliveryPlan plan(cfg.revision, {{t,0,13,1,1,0},{t,0,13,2,0,0}});
     assert(plan.estimate().unique_payload == 13 && plan.run(0).required);
+    assert(plan.requests().size()==2 && plan.revision().generation==cfg.revision.generation);
+    size_t pieces=0;
+    plan.window(0,0,64,[&](auto group, auto piece, uint64_t len) {
+        assert(group.len==13 && len==13 && piece.offset==0);
+        ++pieces;
+        return true;
+    });
+    assert(pieces==2);
+    try { plan.window(0,0,1,[](auto,auto,auto){ return false; }); assert(false); }
+    catch (const Error& e) { assert(e.result.code==KN_CANCELLED); }
+    try { plan.window(0,0,1,[](auto,auto,auto)->bool{ throw 7; }); assert(false); }
+    catch (int n) { assert(n==7); }
+    kn_delivery_candidate local{};
+    local.origin=KN_ORIGIN_LOCAL;
+    local.ranges=&span;
+    local.count=1;
+    kn_delivery_offline offline{cfg,&local,1};
+    offline.config.input_count=0;
+    offline.config.inputs=nullptr;
+    auto shadow=plan.compare_offline(offline);
+    assert(shadow.quote(shadow.summary().selected).source==KN_ORIGIN_LOCAL);
+    assert(shadow.quote_detail(shadow.summary().selected).network==0);
+    kn_delivery_frame frame{{0,13},{84,18}};
+    kn_delivery_candidate compressed{};
+    compressed.origin=KN_ORIGIN_KBI1;
+    compressed.frames=&frame;
+    compressed.frame_count=1;
+    compressed.patch_size=102;
+    kn_delivery_offline bootstrap{offline.config,&compressed,1};
+    bootstrap.config.network_budget=1000;
+    auto quotes=plan.compare_offline(bootstrap);
+    assert(quotes.quote(1).source==KN_ORIGIN_KBI1 && quotes.quote_detail(1).network==110);
+    frame.encoded.len=19;
+    try { plan.compare_offline(bootstrap); assert(false); }
+    catch (const Error& e) { assert(e.result.code==KN_INVALID); }
     auto preview = plan.compare(queue,session,cfg);
     assert(preview.quote(preview.summary().selected).source == KN_ORIGIN_LOCAL);
     DeliveryReport report;
@@ -88,6 +127,9 @@ int main(int argc, char** argv) {
     kn_delivery_set_options opts{0,32768,0,100,2,0,0,KN_GOAL_COMPLETE,KN_SET_PARALLEL};
     const auto one = DeliveryPlan::bind(session,cfg);
     const auto two = DeliveryPlan::bind(second,cfg2);
+    auto offline2=offline;
+    offline2.config.target=cfg2.target;
+    assert(pair.optimize_set({offline,offline2},opts).summary().routes==2);
     auto set_preview = pair.preview_set(parallel,{two,one},opts);
     assert(set_preview.summary().routes == 2 && set_preview.route(1).target.scope.bytes[0] == 1);
     assert(set_preview.route(0).quote.source == KN_ORIGIN_LOCAL);
@@ -109,7 +151,9 @@ int main(int argc, char** argv) {
     try { group.sample(0); assert(false); }
     catch (const Error& e) { assert(e.result.code == KN_INVALID); }
     DeliveryCancel stop;
+    assert(!stop.cancelled());
     stop.cancel();
+    assert(stop.cancelled());
     auto write_set = [&](auto,auto piece,auto bytes,size_t n) { return ok(piece,bytes,n); };
     try {
         retry.execute_set(parallel,{one},opts,group,write_set,{stop.bind(2)});
@@ -141,6 +185,37 @@ int main(int argc, char** argv) {
     queue.resume(1);
     try { plan.execute(queue,session,cfg,report,ok); assert(false); }
     catch (const Error& e) { assert(e.result.code == KN_STALE); }
+    std::vector<DeliveryExecutor::Binding> bound;
+    bound.emplace_back(t,Client::Session::from_files({t.root,t.size},argv[3]));
+    DeliveryExecutor shared(InstallQueue(1,16384),cfg.revision,std::move(bound));
+    auto direct=shared.execute(plan,write_set);
+    assert(direct.consumer(0).delivered==13 && direct.consumer(1).delivered==13 && shared.joins()==0);
+    // Hold the leader inside the source until the second call has joined.
+    std::promise<void> entered, resume;
+    auto ready=entered.get_future();
+    auto release=resume.get_future().share();
+    std::atomic<unsigned> calls{0};
+    std::vector<DeliveryExecutor::Binding> streams;
+    streams.emplace_back(t,Client::Session::from_reader({t.root,t.size},
+        [&](uint32_t part,uint64_t offset,uint8_t* dst,size_t n) -> int64_t {
+            assert(part==KN_SOURCE_DATA && offset+n<=13);
+            if (++calls==1) entered.set_value();
+            release.wait();
+            std::copy_n(&"Kitsunebi v1\n"[offset],n,dst);
+            return int64_t(n);
+        }));
+    DeliveryExecutor joined(InstallQueue(2,32768),cfg.revision,std::move(streams));
+    auto fetch=[&]{ return joined.execute(plan,write_set); };
+    auto leader=std::async(std::launch::async,fetch);
+    assert(ready.wait_for(std::chrono::seconds(5))==std::future_status::ready);
+    auto waiter=std::async(std::launch::async,fetch);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while (!joined.joins() && std::chrono::steady_clock::now()<deadline) std::this_thread::yield();
+    resume.set_value();
+    auto first=leader.get(), second_result=waiter.get();
+    assert(first.summary().reads==1 && first.joins()==0 && first.consumer(0).delivered==13);
+    assert(second_result.summary().reads==0 && second_result.joins()==1 && second_result.consumer(1).delivered==13);
+    assert(calls==1 && joined.joins()==1);
     auto moved = std::move(preview);
     assert(moved.summary().quotes == 2);
 }

@@ -185,6 +185,7 @@ type Writer = extern "C" fn(*mut c_void, Piece, *const u8, usize) -> u32;
 
 #[derive(Clone)]
 struct Receipt {
+    joins: u64,
     summary: Summary,
     prices: Vec<Quote>,
     consumers: Vec<Consumer>,
@@ -397,32 +398,36 @@ unsafe extern "C" fn kn_delivery_compare(
         let ex = executor(queue, session, c)?;
         let p = plan.ok_or(Error::Invalid)?;
         let cmp = unsafe { c.with_route(|r| ex.preview_routed(p, &r))? };
-        let reason = match cmp.reason() {
-            Reason::NoFeasibleRoute => 1,
-            Reason::OnlyFeasibleRoute => 2,
-            Reason::FasterCompletion => 3,
-            Reason::EarlierLaunch => 4,
-            Reason::LessTraffic => 5,
-            Reason::TieBreak => 6,
-        };
-        Ok(Receipt {
-            summary: Summary {
-                charged: cmp.paid_metadata,
-                needed: 0,
-                reads: 0,
-                replans: 0,
-                has_needed: 0,
-                reason,
-                selected: cmp.selected.unwrap_or(usize::MAX),
-                quotes: cmp.alternatives.len(),
-                consumers: 0,
-                completed: 0,
-            },
-            prices: cmp.alternatives,
-            consumers: vec![],
-            completed: vec![],
-        })
+        Ok(comparison_receipt(cmp))
     })
+}
+fn comparison_receipt(cmp: cost::Comparison) -> Receipt {
+    let reason = match cmp.reason() {
+        Reason::NoFeasibleRoute => 1,
+        Reason::OnlyFeasibleRoute => 2,
+        Reason::FasterCompletion => 3,
+        Reason::EarlierLaunch => 4,
+        Reason::LessTraffic => 5,
+        Reason::TieBreak => 6,
+    };
+    Receipt {
+        joins: 0,
+        summary: Summary {
+            charged: cmp.paid_metadata,
+            needed: 0,
+            reads: 0,
+            replans: 0,
+            has_needed: 0,
+            reason,
+            selected: cmp.selected.unwrap_or(usize::MAX),
+            quotes: cmp.alternatives.len(),
+            consumers: 0,
+            completed: 0,
+        },
+        prices: cmp.alternatives,
+        consumers: vec![],
+        completed: vec![],
+    }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kn_delivery_execute(
@@ -590,9 +595,15 @@ fn receipt(report: RoutedReport) -> Receipt {
         })
         .collect();
     Receipt {
+        joins: report.delivery.joins,
         summary,
         prices: report.choices,
         consumers,
         completed: report.completed,
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_delivery_report_joins(r: Option<&Receipt>, out: Out<'_, u64>) -> Status {
+    output(out, || Ok(r.ok_or(Error::Invalid)?.joins))
 }

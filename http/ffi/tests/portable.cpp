@@ -51,6 +51,9 @@ int main(int argc,char** argv) {
     expect(KN_CANCELLED,[&]{Placement cancelled({&a,&b},1,1,&stop);});
     Placement plan({&a,&b},1,1);
     assert(plan.summary().assignments==2 && plan.summary().additional_bytes>=blob.size);
+    assert(!plan.meets(false,1,1) && plan.meets(true,1,1));
+    assert(plan.object(0,0).size==blob.size && plan.object(1,4).size==lanes.lanes[3].size);
+    expect(KN_INVALID,[&]{plan.object(0,5);});
     assert(!plan.loss(false,false).count && plan.loss(true,true).count==2);
     size_t groups=0;
     for(size_t i=0;i<2;++i) {

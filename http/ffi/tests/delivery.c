@@ -17,6 +17,14 @@ static uint32_t write_set(void *ctx, kn_delivery_target t, kn_delivery_piece p,
     return write_slice(ctx, p, bytes, n);
 }
 
+static int32_t visit(void *ctx, kn_delivery_span group, kn_delivery_piece piece, uint64_t len) {
+    assert(group.offset==0 && group.len==13);
+    assert((piece.consumer==19 && len==4 && piece.offset==1) ||
+           (piece.consumer==10 && len==3 && !piece.offset));
+    ++*(int*)ctx;
+    return 1;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3 && strlen(argv[2]) == 64);
     kn_delivery_config cfg = {0};
@@ -34,6 +42,10 @@ int main(int argc, char **argv) {
     assert(kn_delivery_plan_new(cfg.revision,jobs,2,rev,NULL,0,&plan).code == KN_STALE && !plan);
     assert(kn_delivery_plan_new(cfg.revision,NULL,1,cfg.revision,NULL,0,&plan).code == KN_INVALID);
     assert(kn_delivery_plan_new(cfg.revision,jobs,2,cfg.revision,NULL,0,&plan).code == KN_OK);
+    int visited=0;
+    assert(!kn_delivery_window(plan,0,0,1,visit,&visited).code && visited==2);
+    assert(kn_delivery_window(plan,0,0,65,visit,&visited).code==KN_INVALID);
+    assert(kn_delivery_window(plan,0,2,1,visit,&visited).code==KN_INVALID);
     memset(jobs, 0, sizeof jobs);
     kn_delivery_estimate estimate;
     assert(kn_delivery_estimate_get(plan,&estimate).code == KN_OK);

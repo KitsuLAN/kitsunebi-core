@@ -10,7 +10,9 @@ StartupProfile begin_run dropped end_run load new plan save
 Subscription ack cursor poll renew
 catalog::Catalog export import inspect new refresh refresh_sources resolve
 confidential::Attachment backup ciphertext_size recover restore root seal session size wrap
+confidential::Backup load save_new
 confidential::Method code
+confidential::Provider unlock
 confidential::Reader read
 confidential::VaultKey for_storage from_secret generate
 confidential::VerifiedBackup root upload
@@ -50,7 +52,7 @@ portable::recovery::placement::maintenance::Keeper assembly assembly_mut attach 
 portable::recovery::placement::maintenance::maintain()
 portable::recovery::placement::plan()
 queue::InstallQueue adaptive_stats balance_stats cancel freeze new new_adaptive pause read readahead resume set_balance stage stats
-scan::ScanReader progress
+scan::ScanReader progress read_at run
 selection::ResolvedSet delivery_requests files summary
 selection::delivery::Cancellation cancel cancelled
 selection::delivery::Executor execute execute_routed execute_set execute_set_adaptive execute_set_parallel joins new preview_routed preview_set stage_set with_history
@@ -64,7 +66,8 @@ selection::delivery::cost::Work network
 selection::delivery::plan()
 source::Control check
 source::FileSource new
-source::RangeSource outboard
+source::RangeSource open outboard
+source::ReadAt read_at
 update::Analysis choose
 update::Cost full score
 update::Update analyze build decode encode from_indexes previous ranges reader refine run_count target
