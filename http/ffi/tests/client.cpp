@@ -2,6 +2,7 @@
 #include "kitsunebi.hpp"
 #include <cassert>
 #include <fstream>
+#include <filesystem>
 #include <cstdlib>
 #include <type_traits>
 using namespace kitsunebi;
@@ -14,6 +15,25 @@ int main(int argc, char **argv) {
     if (std::string(argv[3]) == "private") {
         const char* token = std::getenv("KN_TEST_TICKET");
         assert(token);
+        auto queue = client.upload_queue("demo", token);
+        static_assert(!std::is_copy_constructible_v<UploadQueue>);
+        assert(queue.push({'a','b','c'}) == 0);
+        auto rows = queue.flush();
+        assert(rows.size() == 1 && rows[0].result.code == KN_OK && rows[0].status == 201);
+        assert(queue.flush().empty());
+        const std::filesystem::path tree(std::getenv("KN_TEST_PACK_TREE"));
+        auto dest = tree.string() + ".knf";
+        auto root = FilePack::create(tree.string(), dest);
+        FilePack pack(dest, root);
+        assert(pack.size() == 2 && pack.entry(0).name == "a");
+        assert(pack.entry(0).offset == pack.entry(1).offset);
+        assert(pack.read(1) == std::vector<uint8_t>({'a','b','c'}));
+        try {
+            client.unpack(pack, "demo", token);
+            assert(false);
+        } catch (const Error& e) { assert(e.result.code == KN_INTEGRITY); }
+        auto imported = client.import_pack(pack, "demo", token, 32);
+        assert(imported.unique == 1 && imported.uploaded_bytes == 3 && imported.uploaded == 1);
         Access access{argv[2], "1", "pagucha:demo", "demo.txt", token};
         kn_blob blob{};
         blob.size = 13;

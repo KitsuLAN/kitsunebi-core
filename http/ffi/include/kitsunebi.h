@@ -684,6 +684,41 @@ size_t kn_batch_count(const kn_batch *); /* NULL yields 0 */
 kn_result kn_batch_get(const kn_batch *, size_t index, kn_batch_item *out);
 void kn_batch_free(kn_batch *); /* NULL allowed */
 
+/* KNH1: 1..4096 hashes, out has count bytes (0/1). Both grants required. */
+kn_result kn_present_batch(const kn_client *, const char *ns, const char *read_token,
+                           const char *write_token, const kn_hash *hashes, size_t count, uint8_t *out);
+
+/* KNF1: UTF-8 paths, serial use. Entry name borrowed until free, no trailing NUL.
+   Read requires exactly entry.size bytes (NULL only if zero). A NULL read_token
+   disables preflight on import. Upload stores the entire file as one CAS blob. */
+typedef struct kn_pack kn_pack;
+typedef struct { const char *name; size_t name_len; uint64_t offset; uint32_t size; kn_hash hash; } kn_pack_entry;
+typedef struct { uint64_t unique, present, uploaded, uploaded_bytes; } kn_pack_report;
+kn_result kn_pack_create(const char *dir, const char *dest, kn_hash *root);
+kn_result kn_pack_open(const char *path, const kn_hash *root, kn_pack **out);
+void kn_pack_free(kn_pack *);
+size_t kn_pack_count(const kn_pack *);
+kn_result kn_pack_entry_at(const kn_pack *, size_t index, kn_pack_entry *out);
+kn_result kn_pack_read(kn_pack *, size_t index, uint8_t *out, size_t size);
+kn_result kn_pack_unpack(kn_pack *, const kn_client *, const char *ns, const char *write_token, kn_hash *out);
+kn_result kn_pack_upload(kn_pack *, const kn_client *, const char *ns, const char *write_token, kn_hash *out);
+kn_result kn_pack_import(kn_pack *, const kn_client *, const char *ns, const char *read_token,
+                         const char *write_token, size_t budget, kn_pack_report *out);
+
+/* Automatic KNB1 upload. Serial calls only. Credentials and data are copied.
+   workers 1..16, wait_ms 1..1000. push may block; index is relative to flush.
+   KN_LIMIT rejects an item > min(max_bytes,65536) or a 4097th pending item.
+   flush returns ordered rows borrowed until the next flush or free (NULL if empty).
+   Only result.code == KN_OK AND status == 201 confirms an upload.
+   free waits for queued work and discards results. It does not cancel writes. */
+typedef struct kn_upload_queue kn_upload_queue;
+typedef struct { kn_result result; kn_hash hash; uint16_t status; } kn_upload_row;
+kn_result kn_upload_queue_new(const kn_client *, const char *ns, const char *passport,
+                              size_t max_bytes, uint32_t wait_ms, size_t workers, kn_upload_queue **out);
+kn_result kn_upload_queue_push(kn_upload_queue *, const uint8_t *data, size_t len, size_t *index);
+kn_result kn_upload_queue_flush(kn_upload_queue *, const kn_upload_row **rows, size_t *count);
+void kn_upload_queue_free(kn_upload_queue *);
+
 /* Optional delivery API. Opaque handles own their output data. All input arrays,
    strings, session, queue, install plans and tokens are borrowed for one call.
    Zero counts allow NULL. Flags must be 0 or 1. Indices start at zero. */

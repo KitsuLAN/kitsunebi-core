@@ -22,6 +22,7 @@ Client::local_index	pub fn local_index( &self, paths: &[&Path], opts: IndexOptio
 Client::manifest	pub fn manifest(&self, root: [u8; 32]) -> Result<Manifest>
 Client::new	pub fn new(base: &str) -> Result<Self>
 Client::plan_set	pub fn plan_set( &self, snapshot: [u8; 32], build: &str, selected: &[Component], have: &[[u8; 32]], ) -> Result<SetPlan>
+Client::present_batch	pub fn present_batch( &self, ns: &str, read: &str, write: &str, hashes: &[[u8; 32]], ) -> Result<Vec<bool>>
 Client::private_manifest	pub fn private_manifest( &self, ns: &str, passport: &str, root: [u8; 32], ) -> Result<Manifest>
 Client::protocol_counts	pub fn protocol_counts(&self) -> [u64; 2]
 Client::publish	pub fn publish( &self, ns: &str, passport: &str, branch: &str, expected: u64, operation: &str, target: Target, ) -> Result<Publication>
@@ -33,6 +34,7 @@ Client::source_stats_for	pub fn source_stats_for(&self, class: MirrorClass) -> V
 Client::subscribe	pub fn subscribe( &self, ns: &str, passport: &str, branch: &str, after: Option<u64>, ) -> Result<Subscription>
 Client::upload	pub fn upload(&self, ns: &str, passport: &str, data: &[u8]) -> Result<[u8; 32]>
 Client::upload_batch	pub fn upload_batch( &self, ns: &str, passport: &str, items: &[&[u8]], max_bytes: usize, ) -> BatchResult
+Client::upload_queue	pub fn upload_queue( &self, ns: &str, passport: &str, max_bytes: usize, wait_ms: u32, workers: usize, ) -> Result<UploadQueue>
 Client::with_cache	pub fn with_cache(self, directory: impl Into<PathBuf>) -> Self
 Client::with_discovery	pub fn with_discovery(&self, manager: &Discovery) -> Result<Self>
 Client::with_get_window	pub fn with_get_window(self, window: GetWindow) -> Result<Self>
@@ -41,6 +43,13 @@ Client::with_mirrors	pub fn with_mirrors(&self, mirrors: &[&str]) -> Result<Self
 Client::with_proxy	pub fn with_proxy( &self, endpoint: &str, credentials: Option<(&str, &str)>, ) -> Result<Client>
 Client::with_recovery	pub fn with_recovery(&self, attempts: u32, budget_ms: u32) -> Result<Self>
 Client::wss	pub fn wss(&self, pem: Option<&[u8]>) -> Result<Arc<Wss>>
+FilePack::create	pub fn create(dir: &Path, dst: &Path) -> Result<[u8; 32]>
+FilePack::entries	pub fn entries(&self) -> &[PackEntry]
+FilePack::import	pub fn import( &mut self, client: &Client, ns: &str, read: Option<&str>, write: &str, budget: usize, ) -> Result<PackReport>
+FilePack::open	pub fn open(path: &Path, root: [u8; 32]) -> Result<Self>
+FilePack::read	pub fn read(&mut self, index: usize) -> Result<Vec<u8>>
+FilePack::unpack	pub fn unpack( &mut self, client: &Client, ns: &str, write: &str, ) -> Result<[u8; 32]>
+FilePack::upload	pub fn upload( &mut self, client: &Client, ns: &str, write: &str, ) -> Result<[u8; 32]>
 GetWindow::acquire	pub fn acquire(&self, budget: Duration) -> Result<(GetPermit, Duration)>
 GetWindow::new	pub fn new(limit: usize) -> Result<Self>
 InstallPlan::chain_steps	pub fn chain_steps(&self) -> Vec<(Object, Object, Object)>
@@ -103,6 +112,8 @@ Subscription::ack	pub fn ack(&mut self, revision: u64) -> Result<()>
 Subscription::cursor	pub fn cursor(&self) -> Option<u64>
 Subscription::poll	pub fn poll(&mut self, timeout: Duration) -> Result<Option<SnapshotEvent>>
 Subscription::renew	pub fn renew(&mut self, passport: &str) -> Result<()>
+UploadQueue::flush	pub fn flush(&mut self) -> Vec<UploadOutcome> ⓘ
+UploadQueue::push	pub fn push(&mut self, bytes: &[u8]) -> Result<usize>
 catalog::Catalog::archive_view	pub fn archive_view(&self, permit: &[u8]) -> Result<Self>
 catalog::Catalog::export	pub fn export(&self) -> Result<Vec<u8>>
 catalog::Catalog::import	pub fn import(&self, raw: &[u8]) -> Result<()>

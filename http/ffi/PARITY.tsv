@@ -23,6 +23,7 @@ Client::local_index	api	kn_local_index
 Client::manifest	api	kn_manifest_get
 Client::new	api	kn_client_new
 Client::plan_set	api	kn_plan_set
+Client::present_batch	api	kn_present_batch
 Client::private_manifest	api	kn_private_manifest
 Client::protocol_counts	api	kn_client_protocol_counts
 Client::publish	api	kn_publish
@@ -34,6 +35,7 @@ Client::source_stats_for	api	kn_client_source_stats_for
 Client::subscribe	api	kn_subscribe
 Client::upload	api	kn_upload
 Client::upload_batch	api	kn_upload_batch
+Client::upload_queue	api	kn_upload_queue_new
 Client::with_cache	composed	kn_client_new
 Client::with_discovery	api	kn_client_with_discovery
 Client::with_get_window	api	kn_client_with_get_window
@@ -42,6 +44,13 @@ Client::with_mirrors	api	kn_client_with_mirrors
 Client::with_proxy	api	kn_client_with_proxy
 Client::with_recovery	api	kn_client_with_recovery
 Client::wss	api	kn_client_wss
+FilePack::create	api	kn_pack_create
+FilePack::entries	api	kn_pack_count kn_pack_entry_at
+FilePack::import	api	kn_pack_import
+FilePack::open	api	kn_pack_open
+FilePack::read	api	kn_pack_read
+FilePack::unpack	api	kn_pack_unpack
+FilePack::upload	api	kn_pack_upload
 GetWindow::acquire	api	kn_get_window_acquire
 GetWindow::new	api	kn_get_window_new
 InstallPlan::chain_steps	composed	kn_install_chain_count kn_install_chain_step
@@ -104,6 +113,8 @@ Subscription::ack	api	kn_subscription_ack
 Subscription::cursor	api	kn_subscription_cursor
 Subscription::poll	api	kn_subscription_poll
 Subscription::renew	api	kn_subscription_renew
+UploadQueue::flush	api	kn_upload_queue_flush
+UploadQueue::push	api	kn_upload_queue_push
 catalog::Catalog::archive_view	api	kn_archive_view
 catalog::Catalog::preserved_release	api	kn_archive_preserved_release
 catalog::Catalog::sign_archive_permit	api	kn_archive_sign_permit

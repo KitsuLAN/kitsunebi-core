@@ -253,6 +253,61 @@ public:
 };
 
 class ResolvedSet;
+struct PackEntry {
+    std::string name;
+    uint64_t offset;
+    uint32_t size;
+    kn_hash hash;
+};
+
+class FilePack {
+    friend class Client;
+    std::unique_ptr<kn_pack, decltype(&kn_pack_free)> pack_{nullptr, kn_pack_free};
+public:
+    static kn_hash create(const std::string& dir, const std::string& dest) {
+        kn_hash hash{};
+        detail::check(kn_pack_create(detail::text(dir), detail::text(dest), &hash));
+        return hash;
+    }
+    FilePack(const std::string& path, const kn_hash& root) {
+        kn_pack* raw = nullptr;
+        detail::check(kn_pack_open(detail::text(path), &root, &raw));
+        pack_.reset(raw);
+    }
+    size_t size() const { return kn_pack_count(pack_.get()); }
+    PackEntry entry(size_t i) const {
+        kn_pack_entry row{};
+        detail::check(kn_pack_entry_at(pack_.get(), i, &row));
+        return {std::string(row.name, row.name_len), row.offset, row.size, row.hash};
+    }
+    std::vector<uint8_t> read(size_t i) {
+        std::vector<uint8_t> data(entry(i).size);
+        detail::check(kn_pack_read(pack_.get(), i, data.data(), data.size()));
+        return data;
+    }
+};
+
+class UploadQueue {
+    friend class Client;
+    std::unique_ptr<kn_upload_queue, decltype(&kn_upload_queue_free)> queue_;
+    explicit UploadQueue(kn_upload_queue* q) : queue_(q, kn_upload_queue_free) {}
+public:
+    size_t push(const uint8_t* data, size_t len) {
+        size_t index = 0;
+        detail::check(kn_upload_queue_push(queue_.get(), data, len, &index));
+        return index;
+    }
+    size_t push(const std::vector<uint8_t>& bytes) { return push(bytes.data(), bytes.size()); }
+
+    std::vector<kn_upload_row> flush() {
+        const kn_upload_row* rows = nullptr;
+        size_t count = 0;
+        detail::check(kn_upload_queue_flush(queue_.get(), &rows, &count));
+        if (!count) return {};
+        return {rows, rows + count};
+    }
+};
+
 class Client {
     friend class Update;
     friend class Attachment;
@@ -965,6 +1020,43 @@ public:
         kn_client* raw = nullptr;
         detail::check(kn_client_new(detail::text(base), cache.empty() ? nullptr : detail::text(cache), &raw));
         client_.reset(raw);
+    }
+
+    std::vector<uint8_t> present_batch(const std::string& ns, const std::string& read_token,
+                                        const std::string& write_token, const std::vector<kn_hash>& hashes) const {
+        std::vector<uint8_t> found(hashes.size());
+        detail::check(kn_present_batch(client_.get(), detail::text(ns), detail::text(read_token),
+                                       detail::text(write_token), hashes.data(), hashes.size(), found.data()));
+        return found;
+    }
+    kn_hash unpack(FilePack& pack, const std::string& ns, const std::string& write_token) const {
+        kn_hash hash{};
+        detail::check(kn_pack_unpack(pack.pack_.get(), client_.get(), detail::text(ns),
+                                     detail::text(write_token), &hash));
+        return hash;
+    }
+    kn_hash upload_pack(FilePack& pack, const std::string& ns, const std::string& write_token) const {
+        kn_hash hash{};
+        detail::check(kn_pack_upload(pack.pack_.get(), client_.get(), detail::text(ns),
+                                     detail::text(write_token), &hash));
+        return hash;
+    }
+    kn_pack_report import_pack(FilePack& pack, const std::string& ns, const std::string& write_token,
+                               size_t budget, const std::string& read_token = {}) const {
+        kn_pack_report result{};
+        detail::check(kn_pack_import(pack.pack_.get(), client_.get(), detail::text(ns),
+                                     read_token.empty() ? nullptr : detail::text(read_token),
+                                     detail::text(write_token), budget, &result));
+        return result;
+    }
+
+    UploadQueue upload_queue(const std::string& ns, const std::string& passport,
+                             size_t max_bytes = 2097152, uint32_t wait_ms = 10,
+                             size_t workers = 4) const {
+        kn_upload_queue* raw = nullptr;
+        detail::check(kn_upload_queue_new(client_.get(), detail::text(ns), detail::text(passport),
+                                          max_bytes, wait_ms, workers, &raw));
+        return UploadQueue(raw);
     }
 
     std::vector<BatchItem> upload_batch(const std::string& ns, const std::string& passport,

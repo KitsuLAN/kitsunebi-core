@@ -18,6 +18,31 @@ work = Path(sys.argv[1])
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_PUT(self):
+        assert self.path.startswith("/v1/ns/demo/packs/") and self.path.endswith("/unpack")
+        assert self.headers["Authorization"] == "Bearer fixture"
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        assert body.startswith(b"KNF1") and body.endswith(b"abc")
+        # Echo the correct container and count but substitute the manifest.
+        result = json.dumps({"pack": self.path.split("/")[-2], "files": 2,
+                             "manifest": "0"*64, "unique": 1}).encode()
+        self.send_response(201)
+        self.send_header("Content-Length", str(len(result)))
+        self.end_headers()
+        self.wfile.write(result)
+
+    def do_POST(self):
+        assert self.path == "/v1/ns/demo/batch/upload"
+        assert self.headers["Authorization"] == "Bearer fixture"
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        assert body == b"KNB1\0\1" + bytes.fromhex(abc) + struct.pack(">I", 3) + b"abc"
+        result = body[:38] + struct.pack(">HI", 201, 0)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(result)))
+        self.send_header("Content-Type", "application/octet-stream")
+        self.end_headers()
+        self.wfile.write(result)
+
     def do_GET(self):
         if getattr(self.server, "staging", False):
             self.server.received.append(self.path.split("/")[-2])
@@ -71,6 +96,11 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server, HTTPServer(("127.0.0.1", 0
         subprocess.run([work / "relay", work / "relay-state", f"http://127.0.0.1:{server.server_port}",
                         contacts["issuer"]], check=True, timeout=30)
         digest = json.loads(sample["manifest"])["files"][0]["blake3"]
+        tree = work / "pack-fixture"
+        tree.mkdir()
+        (tree / "a").write_bytes(b"abc")
+        (tree / "b").write_bytes(b"abc")
+        os.environ["KN_TEST_PACK_TREE"] = str(tree)
         subprocess.run([work / "cpp", f"http://127.0.0.1:{server.server_port}",
                         sample["issuer"], "private", digest, mirror], check=True, timeout=30,
                        env=dict(os.environ, KN_TEST_TICKET="fixture"))

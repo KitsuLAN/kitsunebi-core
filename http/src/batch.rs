@@ -272,3 +272,63 @@ mod tests {
         assert!(c.download_batch("test", "p", &[]).unwrap().is_empty());
     }
 }
+
+mod queue;
+pub use queue::{UploadOutcome, UploadQueue};
+
+impl Client {
+    /// KNH1 membership hint for up to 4096 hashes. Both credentials must
+    /// authorize the same namespace and issuer. No object data is transferred.
+    pub fn present_batch(
+        &self,
+        ns: &str,
+        read: &str,
+        write: &str,
+        hashes: &[Hash],
+    ) -> Result<Vec<bool>> {
+        if hashes.is_empty() || hashes.len() > 4096 || write.trim().is_empty() {
+            return Err(Error::Invalid);
+        }
+        let ep = Endpoint::new(self, ns, read, "present")?;
+        let mut upload = ureq::http::HeaderValue::from_str(write).map_err(|_| Error::Invalid)?;
+        upload.set_sensitive(true);
+        let mut body = b"KNH1".to_vec();
+        body.extend_from_slice(&(hashes.len() as u16).to_be_bytes());
+        for h in hashes {
+            body.extend_from_slice(h);
+        }
+        let response = self
+            .agent
+            .post(&ep.url)
+            .header("Authorization", ep.auth)
+            .header("Kitsunebi-Passport", upload)
+            .header("Content-Type", MIME)
+            .send(body.as_slice())
+            .map_err(|_| Error::Transport)?;
+        if response.status() != 200 {
+            return Err(Error::Status(response.status().as_u16()));
+        }
+        if response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            != Some(MIME)
+        {
+            return Err(Error::Integrity);
+        }
+        let size = 38 + hashes.len().div_ceil(8);
+        let raw = Self::body(response, size as u64)?;
+        let padding = (8 - hashes.len() % 8) % 8;
+        if raw.len() != size
+            || raw[..6] != body[..6]
+            || raw[6..38] != *blake3::hash(&body).as_bytes()
+            || raw[size - 1] & ((1u8 << padding) - 1) != 0
+        {
+            return Err(Error::Integrity);
+        }
+        Ok((0..hashes.len())
+            .map(|i| raw[38 + i / 8] & (128 >> (i % 8)) != 0)
+            .collect())
+    }
+}

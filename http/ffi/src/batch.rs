@@ -112,3 +112,88 @@ unsafe extern "C" fn kn_batch_free(batch: *mut Batch) {
         });
     }
 }
+
+#[repr(C)]
+struct UploadRow {
+    result: Status,
+    hash: Hash,
+    status: u16,
+}
+
+struct UploadQueue {
+    queue: kitsunebi_http::UploadQueue,
+    rows: Vec<UploadRow>,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_upload_queue_new(
+    client: Option<&Client>,
+    ns: *const c_char,
+    token: *const c_char,
+    max_bytes: usize,
+    wait_ms: u32,
+    workers: usize,
+    out: Out<*mut UploadQueue>,
+) -> Status {
+    handle(out, || unsafe {
+        Ok(UploadQueue {
+            queue: client.ok_or(Error::Invalid)?.upload_queue(
+                string(ns)?,
+                string(token)?,
+                max_bytes,
+                wait_ms,
+                workers,
+            )?,
+            rows: Vec::new(),
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_upload_queue_push(
+    q: Option<&mut UploadQueue>,
+    data: *const u8,
+    len: usize,
+    index: Out<usize>,
+) -> Status {
+    output(index, || {
+        q.ok_or(Error::Invalid)?
+            .queue
+            .push(unsafe { array(data, len)? })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kn_upload_queue_flush(
+    q: Option<&mut UploadQueue>,
+    rows: Out<*const UploadRow>,
+    count: Out<usize>,
+) -> Status {
+    run(|| {
+        let q = q.ok_or(Error::Invalid)?;
+        let rows = rows.ok_or(Error::Invalid)?;
+        let count = count.ok_or(Error::Invalid)?;
+        q.rows.clear();
+        q.rows
+            .extend(q.queue.flush().into_iter().map(|item| match item {
+                Ok(item) => UploadRow {
+                    result: status_of(None),
+                    hash: Hash { bytes: item.hash },
+                    status: item.status,
+                },
+                Err(e) => UploadRow {
+                    result: status_of(Some(&e)),
+                    hash: Hash { bytes: [0; 32] },
+                    status: 0,
+                },
+            }));
+        rows.write(if q.rows.is_empty() {
+            ptr::null()
+        } else {
+            q.rows.as_ptr()
+        });
+        count.write(q.rows.len());
+        Ok(())
+    })
+}
+release!(kn_upload_queue_free, UploadQueue);

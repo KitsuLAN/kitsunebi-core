@@ -1,6 +1,7 @@
 BatchItem ok
 Blob download download_streaming download_update read session session_from session_from_directory session_from_index session_from_many session_from_shifted stage_variant updates
-Client blob branches discovered_session download_batch download_parallel file history local_index manifest new plan_set private_manifest protocol_counts publish release resolve_set snapshot source_stats source_stats_for subscribe upload upload_batch with_cache with_discovery with_get_window with_http2 with_mirrors with_proxy with_recovery wss
+Client blob branches discovered_session download_batch download_parallel file history local_index manifest new plan_set present_batch private_manifest protocol_counts publish release resolve_set snapshot source_stats source_stats_for subscribe upload upload_batch upload_queue with_cache with_discovery with_get_window with_http2 with_mirrors with_proxy with_recovery wss
+FilePack create entries import open read unpack upload
 GetWindow acquire new
 InstallPlan chain_steps coverage estimate execute
 PeerRoute report
@@ -8,6 +9,7 @@ Session adaptive_stats announce_udp apply_bootstrap apply_delta apply_range_patc
 SnapshotEvent revision
 StartupProfile begin_run dropped end_run load new plan save
 Subscription ack cursor poll renew
+UploadQueue flush push
 catalog::Catalog archive_view export import inspect new preserved_release refresh refresh_sources resolve sign_archive_permit
 confidential::Attachment backup ciphertext_size recover restore root seal session size wrap
 confidential::Backup load save_new

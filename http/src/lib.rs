@@ -6,6 +6,8 @@ use std::{io::Read, path::PathBuf, time::Duration};
 use ureq::{Agent, http::Uri};
 
 mod batch;
+mod pack;
+pub use pack::{FilePack, PackEntry, PackReport};
 mod get_window;
 pub use get_window::{GetPermit, GetWindow};
 pub mod catalog;
@@ -29,7 +31,7 @@ pub use sources::{MirrorClass, MirrorStats};
 mod events;
 pub use events::{SnapshotEvent, Subscription};
 mod snapshots;
-pub use batch::{BatchError, BatchItem, BatchResult};
+pub use batch::{BatchError, BatchItem, BatchResult, UploadOutcome, UploadQueue};
 pub use download::{
     Access, Blob, BootstrapReport, DownloadBlock, ImportReport, IndexOptions, IndexReport,
     InstallCoverage, InstallEstimate, InstallOptions, InstallPlan, LocalIndex, LocalSource,

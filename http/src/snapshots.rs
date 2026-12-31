@@ -85,13 +85,34 @@ impl Snapshot {
 impl Client {
     /// Upload one in-memory object using a separate cas:upload passport.
     pub fn upload(&self, ns: &str, passport: &str, data: &[u8]) -> Result<[u8; 32]> {
-        let response = self
+        self.send_object(
+            ns,
+            passport,
+            data,
+            data.len() as u64,
+            *blake3::hash(data).as_bytes(),
+            None,
+        )
+    }
+
+    pub(crate) fn send_object(
+        &self,
+        ns: &str,
+        passport: &str,
+        data: impl ureq::AsSendBody,
+        size: u64,
+        hash: [u8; 32],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<[u8; 32]> {
+        let mut request = self
             .agent
             .put(format!("{}/v1/ns/{}/blob", self.base, segment(ns)?))
             .header("Authorization", bearer(passport)?)
-            .header("Content-Type", "application/octet-stream")
-            .send(data)
-            .map_err(|_| Error::Transport)?;
+            .header("Content-Type", "application/octet-stream");
+        if timeout.is_some() {
+            request = request.config().timeout_global(timeout).build();
+        }
+        let response = request.send(data).map_err(|_| Error::Transport)?;
         if response.status() != 201 {
             return Err(Error::Status(response.status().as_u16()));
         }
@@ -102,7 +123,7 @@ impl Client {
             size: u64,
         }
         let item: Uploaded = decode(&Self::body(response, META)?)?;
-        if item.size != data.len() as u64 || item.blake3 != *blake3::hash(data).as_bytes() {
+        if item.size != size || item.blake3 != hash {
             return Err(Error::Integrity);
         }
         Ok(item.blake3)

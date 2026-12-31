@@ -19,6 +19,7 @@ mod batch;
 mod confidential;
 mod delivery;
 mod install;
+mod pack;
 mod portable;
 mod publisher;
 mod routing;
