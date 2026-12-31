@@ -1269,6 +1269,7 @@ public:
 };
 
 class Assembly {
+    friend class KeeperSet;
     friend class Volunteer;
     friend class PortablePlan;
     friend class PublicExchange;
@@ -1464,6 +1465,7 @@ public:
 
 #ifdef KN_RECOVERY
 class Volunteer {
+    friend class KeeperSet;
     friend class Placement;
     std::unique_ptr<kn_volunteer,decltype(&kn_volunteer_free)> handle_{nullptr,kn_volunteer_free};
 public:
@@ -1488,6 +1490,8 @@ public:
     }
 };
 class Placement {
+    friend class Work;
+    explicit Placement(kn_placement* p) { handle_.reset(p); }
     friend class PublicExchange;
     std::unique_ptr<kn_placement,decltype(&kn_placement_free)> handle_{nullptr,kn_placement_free};
 public:
@@ -1870,6 +1874,7 @@ public:
 };
 
 class Meeting {
+    friend class Work;
     friend class PublicExchange;
     std::unique_ptr<kn_meeting,decltype(&kn_meeting_free)> handle_;
     explicit Meeting(kn_meeting* p) : handle_(p,kn_meeting_free) {}
@@ -1907,6 +1912,8 @@ struct RelaySettings {
 
 // The catalog must outlive the exchange. Update policy.now before each round.
 class PublicExchange {
+    friend class Campaign;
+    friend class Work;
     friend class PortablePlan;
     const Catalog& catalog_;
     struct View {
@@ -1988,6 +1995,10 @@ public:
     }
 #endif
 };
+
+#ifdef KN_RECOVERY
+#include "kitsunebi_upkeep.hpp"
+#endif
 
 // Bound sessions and peers must outlive the plan.
 class PortablePlan {

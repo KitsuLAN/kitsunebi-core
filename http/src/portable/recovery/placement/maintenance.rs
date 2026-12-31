@@ -10,6 +10,16 @@ pub struct Keeper {
 }
 
 impl Keeper {
+    /// Length of the packed data files, excluding proof tables and filesystem overhead.
+    pub fn packed_bytes(&self) -> Result<u64> {
+        self.slots.values().try_fold(0u64, |sum, a| {
+            sum.checked_add(a.packed.as_ref().ok_or(Error::Invalid)?.0.packed_usage()?.0)
+                .ok_or(Error::Limit)
+        })
+    }
+}
+
+impl Keeper {
     pub fn new(mut member: Volunteer) -> Self {
         member.coverage = Default::default();
         Self {
@@ -24,6 +34,12 @@ impl Keeper {
 
     /// Attach every existing journal before running a round.
     pub fn attach(&mut self, assembly: Assembly) -> Result<()> {
+        self.attach_from(&mut Some(assembly)).map(|_| ())
+    }
+
+    /// Take ownership only after checking identity, proof retention and slot availability.
+    pub fn attach_from(&mut self, source: &mut Option<Assembly>) -> Result<usize> {
+        let assembly = source.as_ref().ok_or(Error::Invalid)?;
         let k = self
             .member
             .archive
@@ -34,8 +50,15 @@ impl Keeper {
         if assembly.proofs.is_none() || self.slots.contains_key(&k) {
             return Err(Error::Invalid);
         }
-        self.slots.insert(k, assembly);
-        Ok(())
+        self.slots.insert(k, source.take().ok_or(Error::Invalid)?);
+        Ok(k)
+    }
+
+    /// Return a journal to its owner. Reattach all existing journals before the next round.
+    pub fn detach(&mut self, slot: usize) -> Option<Assembly> {
+        let a = self.slots.remove(&slot)?;
+        self.member.coverage[slot] = Default::default();
+        Some(a)
     }
 
     /// Seed an explicitly selected local file into packed storage. Validate the

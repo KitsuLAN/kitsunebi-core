@@ -1013,6 +1013,7 @@ enum { KN_MEET_OBJECTS=0, KN_MEET_RECEIVE=1, KN_MEET_SHARE=2, KN_MEET_SWARM=3, K
 kn_result kn_relay_meet(const kn_relay *, const char *dir, uint32_t mode, kn_assembly *,
                         const kn_preservation *, const kn_delivery_cancel *, kn_meeting **);
 #ifdef KN_RECOVERY
+#include "kitsunebi_upkeep.h"
 /* Valid only on the result of kn_relay_heal. */
 kn_result kn_meeting_recovery(const kn_meeting *, kn_recovery_report *);
 kn_result kn_relay_place(const kn_relay *, const char *dir, kn_assembly *, const kn_placement *,

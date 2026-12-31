@@ -11,16 +11,6 @@ const BATCH: usize = 16;
 const AUTO_BATCH: usize = 128;
 const MAX_RECORD: usize = 32768;
 
-impl Keeper {
-    /// Length of the packed data files, excluding proof tables and filesystem overhead.
-    pub fn packed_bytes(&self) -> Result<u64> {
-        self.slots.values().try_fold(0u64, |sum, a| {
-            sum.checked_add(a.packed.as_ref().ok_or(Error::Invalid)?.0.packed_usage()?.0)
-                .ok_or(Error::Limit)
-        })
-    }
-}
-
 impl Gossip<'_> {
     /// Local consent for this policy head only. The manager cannot opt in for a keeper.
     pub fn allow_handoff(&self, head: [u8; 32]) -> Result<()> {

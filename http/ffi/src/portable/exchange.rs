@@ -513,3 +513,6 @@ unsafe extern "C" fn kn_assembly_deliver(
         })
     })
 }
+
+#[cfg(feature = "recovery")]
+mod upkeep;

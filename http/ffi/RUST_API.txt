@@ -46,7 +46,7 @@ portable::recovery::placement::distributed::gossip::Handoff quorum
 portable::recovery::placement::distributed::gossip::Permissions allows check_manager sign_change sign_update validate
 portable::recovery::placement::distributed::gossip::SigningKey as_bytes from_bytes from_keypair_bytes to_bytes to_keypair_bytes to_scalar to_scalar_bytes verify verify_strict verifying_key
 portable::recovery::placement::distributed::gossip::tcp::Node advance exchange new require_tls run run_observed set_time temporary_helper
-portable::recovery::placement::maintenance::Keeper assembly assembly_mut attach id into_assemblies new packed_bytes seed_file
+portable::recovery::placement::maintenance::Keeper assembly assembly_mut attach attach_from detach id into_assemblies new packed_bytes seed_file
 portable::recovery::placement::maintenance::maintain()
 portable::recovery::placement::plan()
 queue::InstallQueue adaptive_stats balance_stats cancel freeze new new_adaptive pause read readahead resume set_balance stage stats

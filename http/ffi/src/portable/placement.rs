@@ -136,7 +136,7 @@ extern "C" fn kn_placement_summary(p: Option<&Placement>, out: Out<'_, Summary>)
     })
 }
 #[repr(C)]
-struct Loss {
+pub(super) struct Loss {
     stripe: u64,
     n: usize,
     names: [[u8; 129]; 33],
@@ -160,16 +160,19 @@ extern "C" fn kn_placement_loss(
             1 => &r.domains,
             _ => return Err(Error::Invalid),
         };
-        let mut loss = Loss {
-            stripe: f.stripe,
-            n: f.lost.len(),
-            names: [[0; 129]; 33],
-        };
-        for (dst, s) in loss.names.iter_mut().zip(&f.lost) {
-            dst[..s.len()].copy_from_slice(s.as_bytes());
-        }
-        Ok(loss)
+        Ok(loss(f))
     })
+}
+pub(super) fn loss(f: &Failure) -> Loss {
+    let mut loss = Loss {
+        stripe: f.stripe,
+        n: f.lost.len(),
+        names: [[0; 129]; 33],
+    };
+    for (dst, s) in loss.names.iter_mut().zip(&f.lost) {
+        dst[..s.len()].copy_from_slice(s.as_bytes());
+    }
+    loss
 }
 #[repr(C)]
 struct Assignment {

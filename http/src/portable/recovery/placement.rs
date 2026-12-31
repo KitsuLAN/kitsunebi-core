@@ -235,6 +235,7 @@ impl Volunteer {
     }
 }
 
+#[derive(Clone)]
 pub struct Assignment(Volunteer);
 impl Assignment {
     pub fn participant(&self) -> &str {
@@ -261,6 +262,7 @@ impl Assignment {
     }
 }
 
+#[derive(Clone)]
 pub struct Placement {
     pub observed: Risk,
     pub projected: Risk,

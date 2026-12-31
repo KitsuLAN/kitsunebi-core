@@ -42,7 +42,7 @@ lib = target / "debug" / ("libkitsunebi_http_ffi.dylib" if mac else "libkitsuneb
 cmd = ["nm", "-gU"] if mac else ["nm", "-D", "--defined-only"]
 symbols = subprocess.check_output([*cmd, lib], text=True)
 exported = set(re.findall(r"\s_?(kn_\w+)$", symbols, re.M))
-header = Path("ffi/include/kitsunebi.h").read_text()
+header = "\n".join(p.read_text() for p in Path("ffi/include").glob("kitsunebi*.h"))
 header = re.sub(r"/\*.*?\*/", "", header, flags=re.S)
 declared = set(re.findall(r"\b(kn_\w+)\s*\(", header))
 if not mac:

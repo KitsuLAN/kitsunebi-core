@@ -32,6 +32,33 @@ fn main() {
         "kitsunebi-sources",
         json!({"iss":issuer,"namespace":"public","seq":3,"iat":100,"sources":[base]}),
     );
+    // Optional offline fixture with a pinned original and all four KNE1 lanes.
+    if let Some(dir) = std::env::args_os().nth(2) {
+        use std::{fs, path::PathBuf};
+        let dir = PathBuf::from(dir);
+        let files = ["0.kne1", "1.kne1", "2.kne1", "3.kne1", "original"].map(|path| {
+            let bytes = fs::read(dir.join(path)).unwrap();
+            json!({"size":bytes.len(),"path":path,"blake3":blake3::hash(&bytes).to_string()})
+        });
+        let manifest =
+            json!({"name":"demo","version":"1","format":"kitsunebi-release/1","files":files})
+                .to_string();
+        let root = blake3::hash(manifest.as_bytes()).to_string();
+        let pointer = sign(
+            "kitsunebi-release",
+            json!({"iss":issuer,"namespace":"public","name":"demo","seq":7,"iat":90,"withdrawn":false,"manifest":root}),
+        );
+        fs::create_dir(dir.join("objects")).unwrap();
+        fs::write(dir.join("objects").join(root), manifest).unwrap();
+        fs::write(dir.join("issuer"), issuer).unwrap();
+        fs::write(
+            dir.join("contacts"),
+            json!({"format":"kitsunebi-contacts/1","pointer":pointer,"sources":sources})
+                .to_string(),
+        )
+        .unwrap();
+        return;
+    }
     println!(
         "{}",
         json!({"issuer":issuer,"pointer":pointer,"sources":sources})
