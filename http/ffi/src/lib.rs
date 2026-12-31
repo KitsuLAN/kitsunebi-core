@@ -15,6 +15,8 @@ macro_rules! release {
     };
 }
 mod batch;
+#[cfg(feature = "confidential")]
+mod confidential;
 mod delivery;
 mod install;
 mod portable;

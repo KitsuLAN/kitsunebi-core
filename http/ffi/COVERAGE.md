@@ -12,6 +12,8 @@
 | KNX1, KNX2, обмен и сохранение групп роя | базовая | — | [Два участника](tests/relay.cpp) |
 | KNE1, план размещения, восстановление, KNX2 place и heal | recovery | KN_RECOVERY | [Ремонт и повторный запуск](tests/portable.cpp) |
 | KeeperSet, Campaign, Work | recovery | KN_RECOVERY | [Обслуживание хранилищ](KEEPERS.md) |
+| Вложения KNC1, ключи и собственные службы восстановления | confidential | KN_CONFIDENTIAL | [C11 и C++17](CONFIDENTIAL.md) |
+| Хранилище, проверка копии и перенос доступа | vault | KN_VAULT | [Vault](VAULT.md) |
 | DNS-SD, привязка узла к сертификату, выбор адреса | lan-pair | KN_LAN_PAIR | [Закрепление сертификата](tests/lan.cpp) |
 | Маршрут через подготовленного пира | bittorrent | KN_BITTORRENT | [Доставка](DELIVERY.md) |
 
@@ -116,6 +118,7 @@ Python 3, OpenSSL и nm выполните
 ```sh
 sh ffi/tests/run.sh
 sh ffi/tests/portable.sh
+sh ffi/tests/confidential.sh
 KN_TEST_ALL=1 sh ffi/tests/run.sh
 cargo doc --locked --no-deps --all-features -p kitsunebi-http
 cargo build --locked --all-features -p kitsunebi-http-ffi
@@ -133,6 +136,5 @@ cargo test --locked --workspace --all-features -- --test-threads=2
 | Следующий этап | Что остаётся проверить или открыть через C |
 |---|---|
 | Управление роем | Gossip, полномочия, смена состава, передача ответственности, TCP и TLS |
-| Восстановление доступа | Низкоуровневые Attachment, Reader, VaultKey, Provider и Backup. Готовый сценарий через [Vault](VAULT.md) доступен сейчас |
 | Генерация обновлений | Прямые операции delta и update, анализ, построение и воспроизведение патчей |
 | Проверка паритета | Сопоставление отдельных методов Client, Session, очереди, источников, планировщика и журнала с существующими составными операциями C и C++ |

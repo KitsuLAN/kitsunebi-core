@@ -29,6 +29,9 @@ class Node(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/v1/ns/closed/blob/" + self.server.root + "/verified"
+        if self.headers["Authorization"] == "Bearer revoked":
+            self.reply(401, b"")
+            return
         assert self.headers["Authorization"] == "Bearer synthetic"
         self.reply(200, (747).to_bytes(8, "little") + self.server.ciphertext)
 
@@ -45,13 +48,16 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
 
     try:
         run("send")
-        shutil.copytree(work/"phone", work/"restored")
-        shutil.rmtree(work/"phone")
-        run("password")
-        (work/"key").unlink()
-        run("personal")
-        shutil.rmtree(work/"restored")
-        (work/"replacement").unlink()
-        run("account")
+        if sys.argv[2:] == ["confidential"]:
+            run("restore")
+        else:
+            shutil.copytree(work/"phone", work/"restored")
+            shutil.rmtree(work/"phone")
+            run("password")
+            (work/"key").unlink()
+            run("personal")
+            shutil.rmtree(work/"restored")
+            (work/"replacement").unlink()
+            run("account")
     finally:
         server.shutdown()

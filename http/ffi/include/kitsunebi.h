@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 
+#if defined(KN_VAULT) && !defined(KN_CONFIDENTIAL)
+#define KN_CONFIDENTIAL 1
+#endif
 #define KN_ABI_VERSION 1
 #define KN_MAX_READ 1048576u
 uint32_t kn_abi_version(void);
@@ -1055,7 +1058,6 @@ kn_result kn_assembly_deliver(kn_assembly *, const kn_portable_plan *, kn_assemb
    values. Only use fresh attachment IDs. All byte spans are borrowed, disjoint.
    Store KNV1 and the envelope directory off-device. Never persist raw secrets. */
 typedef struct kn_vault kn_vault;
-enum { KN_PERSONAL=1, KN_ACCOUNT_SERVER=2, KN_EXTERNAL_SERVICE=3 };
 #define KN_VAULT_PACKAGE 84u
 kn_result kn_vault_open(const char *dir, const kn_hash *account, uint32_t method,
                         const uint8_t secret[32], kn_vault **out);
@@ -1080,6 +1082,9 @@ kn_result kn_vault_upload(const kn_vault *, const kn_client *, const kn_hash *id
 /* Up to 64 records per call. Private credentials required. */
 kn_result kn_vault_read(const kn_vault *, const kn_client *, const kn_hash *id, const kn_hash *root,
                         const kn_access *, uint64_t disk_bytes, uint64_t start, uint8_t *dst, size_t n);
+#endif
+#ifdef KN_CONFIDENTIAL
+#include "kitsunebi_confidential.h"
 #endif
 #ifdef __cplusplus
 }

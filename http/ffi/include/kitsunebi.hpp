@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "kitsunebi.h"
+#include <algorithm>
 #include <array>
 #include <exception>
 #include <functional>
@@ -232,6 +233,8 @@ public:
 };
 
 class Client {
+    friend class Attachment;
+    friend class VerifiedBackup;
     friend class LanBrowser;
     friend class Exporter;
     friend class Assembly;
@@ -2034,6 +2037,9 @@ public:
     }
 };
 
+#ifdef KN_CONFIDENTIAL
+#include "kitsunebi_confidential.hpp"
+#endif
 #ifdef KN_VAULT
 class Vault {
     std::unique_ptr<kn_vault, decltype(&kn_vault_free)> handle_{nullptr, kn_vault_free};
@@ -2043,6 +2049,22 @@ public:
     using Package = std::array<uint8_t, KN_VAULT_PACKAGE>;
     using Bytes = std::vector<uint8_t>;
     struct Sealed { kn_blob blob; Bytes ciphertext; };
+    static Vault connect(const std::string& dir, kn_hash account, uint32_t method, Provider& provider) {
+        detail::KeyCallbacks cb(provider);
+        kn_vault* p = nullptr;
+        cb.check(kn_vault_connect(detail::text(dir), &account, method, &cb.source, &p));
+        return Vault(p);
+    }
+    Attachment restore_attachment(kn_hash id, kn_hash root) const {
+        kn_attachment* p = nullptr;
+        detail::check(kn_vault_restore_attachment(handle_.get(), &id, &root, &p));
+        return Attachment(p);
+    }
+    VerifiedBackup confirm(kn_hash id, kn_hash root) const {
+        kn_verified_backup* p = nullptr;
+        detail::check(kn_vault_confirm(handle_.get(), &id, &root, &p));
+        return VerifiedBackup(p);
+    }
     static Vault open(const std::string& dir, kn_hash account, uint32_t method, const Secret& secret) {
         kn_vault* p = nullptr;
         detail::check(kn_vault_open(detail::text(dir), &account, method, secret.data(), &p));
@@ -2072,6 +2094,17 @@ public:
         detail::check(kn_vault_seal(handle_.get(), backup ? backup->handle_.get() : nullptr, &id,
                                    data.data(), data.size(), s.ciphertext.data(), s.ciphertext.size(), &s.blob));
         return s;
+    }
+    VerifiedBackup seal_stream(kn_hash id, uint64_t size, const ByteSource& read,
+                               const ByteConsumer& write, const std::function<void()>& flush = {}) const {
+        detail::AttachmentIO io(write, &read, &flush);
+        kn_attachment_io callbacks{&io, io.read, io.write, io.finish};
+        kn_verified_backup* p = nullptr;
+        io.check(kn_vault_seal_stream(handle_.get(), &id, size, &callbacks, &p));
+        return VerifiedBackup(p);
+    }
+    void verify(const std::vector<kn_vault_entry>& entries) const {
+        detail::check(kn_vault_verify_many(handle_.get(), entries.data(), entries.size()));
     }
     void verify(kn_hash id, kn_hash root) const {
         detail::check(kn_vault_verify(handle_.get(), &id, &root));

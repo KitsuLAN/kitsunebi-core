@@ -1,62 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
+use crate::confidential::{create, method, req};
+pub(crate) use crate::confidential::{input, invoke};
 use kitsunebi_http::confidential::{
-    Failure, Method, VaultKey, stored_size,
+    VaultKey, stored_size,
     vault::{PACKAGE_SIZE, Vault},
 };
-type VResult<T> = Result<T, Failure>;
-
-fn invoke(f: impl FnOnce() -> VResult<()>) -> Status {
-    let code = match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => 0,
-        Ok(Err(Failure::Sdk(e))) => return status_of(Some(&e)),
-        Ok(Err(Failure::Io(_))) => 10,
-        Ok(Err(Failure::Unavailable)) => 15,
-        Ok(Err(Failure::Denied)) => 16,
-        Ok(Err(Failure::Random)) => 17,
-        Err(_) => 11,
-    };
-    Status {
-        code,
-        http_status: 0,
-        sequence: 0,
-    }
-}
-fn create(out: Out<'_, *mut Vault>, f: impl FnOnce() -> VResult<Vault>) -> Status {
-    invoke(|| {
-        let slot = out.ok_or(Error::Invalid)?;
-        slot.write(ptr::null_mut());
-        slot.write(Box::into_raw(Box::new(f()?)));
-        Ok(())
-    })
-}
-fn req<T>(p: Option<&T>) -> VResult<&T> {
-    Ok(p.ok_or(Error::Invalid)?)
-}
-unsafe fn input<'a>(p: *const u8, n: usize) -> VResult<&'a [u8]> {
-    if n == 0 {
-        return Ok(&[]);
-    }
-    if p.is_null() || n > isize::MAX as usize {
-        return Err(Error::Invalid.into());
-    }
-    Ok(unsafe { std::slice::from_raw_parts(p, n) })
-}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kn_vault_open(
     dir: *const c_char,
     account: Option<&Hash>,
-    method: u32,
+    method_code: u32,
     secret: *const u8,
     out: Out<'_, *mut Vault>,
 ) -> Status {
     create(out, || {
-        let method = match method {
-            1 => Method::DeviceOrPersonalVault,
-            2 => Method::AccountServer,
-            3 => Method::ExternalService,
-            _ => return Err(Error::Invalid.into()),
-        };
+        let method = method(method_code)?;
         let raw = unsafe { input(secret, 32)? };
         if raw == [0; 32] {
             return Err(Error::Invalid.into());
