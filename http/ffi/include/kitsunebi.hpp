@@ -233,6 +233,7 @@ public:
 };
 
 class Client {
+    friend class Update;
     friend class Attachment;
     friend class VerifiedBackup;
     friend class LanBrowser;
@@ -2037,6 +2038,7 @@ public:
     }
 };
 
+#include "kitsunebi_publisher.hpp"
 #ifdef KN_CONFIDENTIAL
 #include "kitsunebi_confidential.hpp"
 #endif

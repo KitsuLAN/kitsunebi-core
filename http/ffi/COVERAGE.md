@@ -8,6 +8,7 @@
 | Возможность | Cargo | Макрос | Пример |
 |---|---|---|---|
 | Потоковая загрузка, окно GET, подписанный каталог и поиск | базовая | — | [C11](tests/client.c), [C++17](tests/client.cpp) |
+| Генерация KNM1 и KND1, анализ, локальное воспроизведение и KBI1 | базовая | — | [Подготовка обновлений](PUBLISHER.md) |
 | KNT1, KNJ1, смешанная доставка | базовая | — | [Перенос файла](examples/portable.cpp) |
 | KNX1, KNX2, обмен и сохранение групп роя | базовая | — | [Два участника](tests/relay.cpp) |
 | KNE1, план размещения, восстановление, KNX2 place и heal | recovery | KN_RECOVERY | [Ремонт и повторный запуск](tests/portable.cpp) |
@@ -119,6 +120,7 @@ Python 3, OpenSSL и nm выполните
 sh ffi/tests/run.sh
 sh ffi/tests/portable.sh
 sh ffi/tests/confidential.sh
+sh ffi/tests/publisher.sh
 KN_TEST_ALL=1 sh ffi/tests/run.sh
 cargo doc --locked --no-deps --all-features -p kitsunebi-http
 cargo build --locked --all-features -p kitsunebi-http-ffi
@@ -136,5 +138,4 @@ cargo test --locked --workspace --all-features -- --test-threads=2
 | Следующий этап | Что остаётся проверить или открыть через C |
 |---|---|
 | Управление роем | Gossip, полномочия, смена состава, передача ответственности, TCP и TLS |
-| Генерация обновлений | Прямые операции delta и update, анализ, построение и воспроизведение патчей |
 | Проверка паритета | Сопоставление отдельных методов Client, Session, очереди, источников, планировщика и журнала с существующими составными операциями C и C++ |

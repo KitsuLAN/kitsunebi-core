@@ -11,6 +11,8 @@ name = "kitsunebi_http_ffi"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
+blake3 = "1.8"
+tempfile = "3"
 kitsunebi-http = { path = ".." }
 kitsunebi-core = { path = "../.." }
 

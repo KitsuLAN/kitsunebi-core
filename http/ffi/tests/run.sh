@@ -39,3 +39,4 @@ python3 ffi/tests/server.py "$work" "$lib/examples/ffi-contacts"
 cargo build --locked -p kitsunebi-http --bin kn-update --target-dir "${CARGO_TARGET_DIR:-target}"
 build "${CXX:-c++}" -std=c++17 ffi/tests/delta.cpp -o "$work/apply"
 python3 ffi/tests/delta.py "$work" "$lib"
+sh ffi/tests/publisher.sh --built

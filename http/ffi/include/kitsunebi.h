@@ -1083,6 +1083,7 @@ kn_result kn_vault_upload(const kn_vault *, const kn_client *, const kn_hash *id
 kn_result kn_vault_read(const kn_vault *, const kn_client *, const kn_hash *id, const kn_hash *root,
                         const kn_access *, uint64_t disk_bytes, uint64_t start, uint8_t *dst, size_t n);
 #endif
+#include "kitsunebi_publisher.h"
 #ifdef KN_CONFIDENTIAL
 #include "kitsunebi_confidential.h"
 #endif

@@ -20,6 +20,7 @@ mod confidential;
 mod delivery;
 mod install;
 mod portable;
+mod publisher;
 mod routing;
 mod session;
 mod snapshots;
