@@ -22,6 +22,7 @@ Client::history	api	kn_history
 Client::local_index	api	kn_local_index
 Client::manifest	api	kn_manifest_get
 Client::new	api	kn_client_new
+Client::new_with_ca_file	api	kn_client_new_with_ca_file
 Client::plan_set	api	kn_plan_set
 Client::present_batch	api	kn_present_batch
 Client::private_manifest	api	kn_private_manifest

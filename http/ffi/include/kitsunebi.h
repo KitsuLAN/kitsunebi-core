@@ -72,6 +72,8 @@ typedef int32_t (*kn_progress)(void *context, uint64_t done, uint64_t total);
    Outputs must be writable and must not overlap inputs. Except for batches, on failure handles
    are set to NULL. Release each handle once, after all calls using it return.
    Passing NULL to any free function is allowed. */
+/* Specific PEM roots for the HTTPS agent. HTTP/2 trust is configured separately. */
+kn_result kn_client_new_with_ca_file(const char *base, const char *ca_file, const char *cache_or_null, kn_client **out);
 kn_result kn_client_new(const char *base, const char *cache_or_null, kn_client **out);
 #ifdef KN_HTTP2
 /* Build the library with --features http2. Optional additional root for GET/KNR1/KNP1. */

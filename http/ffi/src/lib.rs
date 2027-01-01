@@ -262,6 +262,29 @@ unsafe extern "C" fn kn_client_new(
     })
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kn_client_new_with_ca_file(
+    base: *const c_char,
+    ca_file: *const c_char,
+    cache: *const c_char,
+    out: Out<'_, *mut Client>,
+) -> Status {
+    handle(out, || {
+        let client = Client::new_with_ca_file(
+            unsafe { string(base)? },
+            std::path::Path::new(unsafe { string(ca_file)? }),
+        )?;
+        if cache.is_null() {
+            return Ok(client);
+        }
+        let dir = unsafe { string(cache)? };
+        if dir.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Ok(client.with_cache(dir))
+    })
+}
+
 #[cfg(feature = "http2")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kn_client_with_http2(

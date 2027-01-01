@@ -10,6 +10,11 @@ using namespace kitsunebi;
 int main(int argc, char **argv) {
     static_assert(!std::is_copy_constructible_v<Client>);
     assert(argc == 6);
+    try {
+        auto invalid = Client::with_ca_file("https://localhost", "");
+        (void)invalid;
+        assert(false);
+    } catch (const Error& e) { assert(e.result.code != KN_OK); }
     Client original(argv[1]);
     Client client(std::move(original));
     if (std::string(argv[3]) == "private") {

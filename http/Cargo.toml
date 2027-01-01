@@ -43,6 +43,7 @@ default-members = ["."]
 resolver = "3"
 
 [features]
+archive = ["dep:ed25519-dalek", "ed25519-dalek/zeroize", "dep:getrandom", "dep:zeroize", "dep:sha2"]
 vault = ["confidential", "dep:scrypt", "dep:security-framework", "dep:core-foundation"]
 confidential = ["dep:ring", "dep:zeroize"]
 swarm-tcp = ["dep:base64", "dep:socket2", "recovery", "dep:getrandom", "dep:rustls", "ed25519-dalek/pkcs8", "ed25519-dalek/alloc"]
@@ -77,3 +78,8 @@ path = "ffi/tests/fixtures/contacts.rs"
 [[example]]
 name = "ffi-stress"
 path = "ffi/tests/fixtures/stress.rs"
+
+[[bin]]
+name = "kn-archive"
+path = "src/bin/kn-archive.rs"
+required-features = ["archive"]

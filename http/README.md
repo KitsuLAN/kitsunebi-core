@@ -1,5 +1,7 @@
 # kitsunebi-http
 
+[Подписанные коллекции KAC1, инкрементальные KAC2 и офлайн-восстановление](COLLECTION.md)
+
 [Контейнер KNF1, прямой HTTP и проверка наличия KNH1](PACK.md)
 
 [Очередь загрузки KNB1 для Rust, C11 и C++17](UPLOAD_QUEUE.md)

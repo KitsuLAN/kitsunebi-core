@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use kitsunebi_http::{Client, FilePack};
+use kitsunebi_http::FilePack;
 use serde_json::json;
 use std::io::{self, Write};
 use std::path::Path;
@@ -50,7 +50,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [mode @ ("mount" | "unpack"), file, root, base, ns] => {
             let mut p = open(file, root)?;
-            let client = Client::new(base)?;
+            let client = shared::client(base)?;
             let write = token()?;
             let manifest = if *mode == "mount" {
                 let h = blake3::Hash::from(p.upload(&client, ns, &write)?).to_string();
@@ -67,7 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut p = open(file, root)?;
             println!(
                 "{}",
-                blake3::Hash::from(p.upload(&Client::new(base)?, ns, &token()?)?)
+                blake3::Hash::from(p.upload(&shared::client(base)?, ns, &token()?)?)
             );
         }
         ["import", file, root, base, ns, budget, options @ ..]
@@ -77,7 +77,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let write = token()?;
             let read = (!options.is_empty()).then(token).transpose()?;
             let r = p.import(
-                &Client::new(base)?,
+                &shared::client(base)?,
                 ns,
                 read.as_deref(),
                 &write,
@@ -94,7 +94,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 fn main() {
     if let Err(e) = run() {
-        eprintln!("{e}");
+        shared::report(e.as_ref());
         std::process::exit(1);
     }
 }
+
+mod shared;

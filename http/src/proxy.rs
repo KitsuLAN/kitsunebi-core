@@ -48,7 +48,11 @@ impl Client {
     /// New mandatory route for all requests, including existing mirrors.
     /// Both SOCKS5 spellings delegate destination DNS to the proxy.
     pub fn with_proxy(&self, endpoint: &str, credentials: Option<(&str, &str)>) -> Result<Client> {
-        let mut routed = Self::build(&self.base, Some(parse(endpoint, credentials)?))?;
+        let mut routed = Self::build(
+            &self.base,
+            Some(parse(endpoint, credentials)?),
+            self.agent.config().tls_config().clone(),
+        )?;
         #[cfg(feature = "http2")]
         if let Some(h) = &self.h2 {
             routed = h.reroute(&routed)?;
@@ -65,7 +69,11 @@ impl Client {
         Ok(routed)
     }
     pub(crate) fn mirror_client(&self, base: &str) -> Result<Self> {
-        let mut mirror = Self::build(base, self.agent.config().proxy().cloned())?;
+        let mut mirror = Self::build(
+            base,
+            self.agent.config().proxy().cloned(),
+            self.agent.config().tls_config().clone(),
+        )?;
         mirror.get_window = self.get_window.clone();
         #[cfg(feature = "http2")]
         if let Some(h) = &self.h2 {

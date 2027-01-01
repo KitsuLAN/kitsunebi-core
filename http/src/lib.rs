@@ -82,9 +82,42 @@ fn segment(s: &str) -> Result<String> {
 impl Client {
     /// Базовый URL без /v1. HTTP допускается только на loopback для локального узла.
     pub fn new(base: &str) -> Result<Self> {
-        Self::build(base, None)
+        Self::build(base, None, Default::default())
     }
-    fn build(base: &str, route: Option<ureq::Proxy>) -> Result<Self> {
+    /// Use a specific PEM trust store for the HTTPS agent. The optional HTTP/2
+    /// transport has a separate trust configuration (with_http2).
+    pub fn new_with_ca_file(base: &str, path: &std::path::Path) -> Result<Self> {
+        use ureq::tls::{PemItem, TlsConfig, parse_pem};
+        if !base.starts_with("https://") {
+            return Err(Error::Invalid);
+        }
+        let f = std::fs::File::open(path)?;
+        if !f.metadata()?.is_file() {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = Vec::new();
+        const LIMIT: u64 = 8 << 20;
+        f.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(Error::Limit);
+        }
+        let mut roots = Vec::new();
+        for item in parse_pem(&bytes) {
+            match item {
+                Ok(PemItem::Certificate(cert)) => roots.push(cert),
+                _ => return Err(Error::Invalid),
+            }
+        }
+        if roots.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Self::build(
+            base,
+            None,
+            TlsConfig::builder().root_certs(roots.into()).build(),
+        )
+    }
+    fn build(base: &str, route: Option<ureq::Proxy>, tls: ureq::tls::TlsConfig) -> Result<Self> {
         let uri: Uri = base.parse().map_err(|_| Error::Invalid)?;
         let host = uri.host().ok_or(Error::Invalid)?;
         let local =
@@ -99,6 +132,7 @@ impl Client {
         }
         let agent = Agent::config_builder()
             .proxy(route)
+            .tls_config(tls)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)

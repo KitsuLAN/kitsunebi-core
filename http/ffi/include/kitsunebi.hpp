@@ -1014,6 +1014,14 @@ public:
         return {report.sources, report.sources + report.count};
     }
 
+    static Client with_ca_file(const std::string& base, const std::string& ca_file, const std::string& cache = {}) {
+        if (kn_abi_version() != KN_ABI_VERSION)
+            throw std::runtime_error("Kitsunebi ABI mismatch");
+        kn_client* raw = nullptr;
+        detail::check(kn_client_new_with_ca_file(detail::text(base), detail::text(ca_file), cache.empty() ? nullptr : detail::text(cache), &raw));
+        return Client(raw);
+    }
+
     explicit Client(const std::string& base, const std::string& cache = {}) {
         if (kn_abi_version() != KN_ABI_VERSION)
             throw std::runtime_error("Kitsunebi ABI mismatch");

@@ -21,6 +21,7 @@ Client::history	pub fn history( &self, ns: &str, passport: &str, branch: &str, b
 Client::local_index	pub fn local_index( &self, paths: &[&Path], opts: IndexOptions, access: Access<'_>, progress: impl FnMut(u64, u64) -> bool, ) -> Result<(LocalIndex, IndexReport)>
 Client::manifest	pub fn manifest(&self, root: [u8; 32]) -> Result<Manifest>
 Client::new	pub fn new(base: &str) -> Result<Self>
+Client::new_with_ca_file	pub fn new_with_ca_file(base: &str, path: &Path) -> Result<Self>
 Client::plan_set	pub fn plan_set( &self, snapshot: [u8; 32], build: &str, selected: &[Component], have: &[[u8; 32]], ) -> Result<SetPlan>
 Client::present_batch	pub fn present_batch( &self, ns: &str, read: &str, write: &str, hashes: &[[u8; 32]], ) -> Result<Vec<bool>>
 Client::private_manifest	pub fn private_manifest( &self, ns: &str, passport: &str, root: [u8; 32], ) -> Result<Manifest>
